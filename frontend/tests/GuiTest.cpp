@@ -530,6 +530,15 @@ void GuiTest::essentialPaths()
     QVERIFY(!drawer->property("visible").toBool());
     QCOMPARE(diagnostics->property("running").toInt(), 1);
     QCOMPARE(toolbar->height(), toolbarHeight);
+    const int fullWidth = window->width();
+    evaluate(view, "showFilters(); editFilter(3, 'Sample')");
+    for (const int width : {660, 760, 1000}) {
+        window->setWidth(width);
+        QTRY_VERIFY(evaluate(toolbar, "contentItem.children.filter(item => item.visible)"
+                                     ".every(item => item.x + item.width <= contentItem.width + 1)").toBool());
+    }
+    window->setWidth(fullWidth);
+    evaluate(view, "hideFilters(); clearFilters()");
     click(diagnostics);
     QTRY_COMPARE(progress->property("count").toInt(), 1);
     QQuickItem *progressRow = nullptr;
@@ -550,7 +559,22 @@ void GuiTest::essentialPaths()
 
     evaluate(window, "editSettings()");
     QTRY_VERIFY(advanced->property("opened").toBool());
-    evaluate(advanced, "update('deep_scan', true); apply(draft)");
+    auto *settingsTabs = advanced->findChild<QObject *>("settingsTabs");
+    QVERIFY(settingsTabs);
+    settingsTabs->setProperty("currentIndex", 1);
+    evaluate(advanced, "update('probes', draft.probes.concat(["
+                       "{url: 'https://ip.example.invalid/', expect: {type: 'json_ip', value: 'ip'}}]))");
+    auto *probeEditors = advanced->findChild<QObject *>("probeEditors");
+    QVERIFY(probeEditors);
+    QQuickItem *probe = nullptr;
+    QTRY_VERIFY((probe = qvariant_cast<QQuickItem *>(evaluate(probeEditors, "itemAt(1)"))));
+    auto *expectation = probe->findChild<QObject *>("probeExpectation");
+    QVERIFY(expectation);
+    QTRY_COMPARE(expectation->property("currentText").toString(), "JSON IP field");
+    evaluate(advanced, "updateProbe(1, {expect: {type: 'ip'}})");
+    QCOMPARE(expectation->property("currentText").toString(), "Plain IP address");
+    settingsTabs->setProperty("currentIndex", 0);
+    evaluate(advanced, "updateProbe(1, null); update('deep_scan', true); apply(draft)");
     QTRY_VERIFY(!advanced->property("opened").toBool());
     QTRY_VERIFY(backend.state().value("settings").toMap().value("deep_scan").toBool());
 

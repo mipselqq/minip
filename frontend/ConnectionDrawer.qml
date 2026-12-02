@@ -25,6 +25,9 @@ Pane {
     property var sample: ({})
     property string problem: ""
     readonly property bool wide: width >= 640
+    readonly property real minimumLogHeight: currentTab === 0 ? 0
+        : topPadding + bottomPadding + drawerLayout.spacing + tabRow.implicitHeight
+          + (currentTab === 1 ? coreEntries.implicitHeight : applicationEntries.implicitHeight)
 
     ListModel { id: connectionModel }
 
@@ -158,23 +161,25 @@ Pane {
     padding: 5
     background: Rectangle {
         color: drawer.palette.window
-        Rectangle {
-            anchors.top: parent.top
+        ToolSeparator {
+            orientation: Qt.Horizontal
+            verticalPadding: 0
             width: parent.width
-            height: 1
-            color: drawer.palette.mid
         }
     }
 
     ColumnLayout {
+        id: drawerLayout
         anchors.fill: parent
         spacing: 4
         RowLayout {
+            id: tabRow
             Layout.fillWidth: true
             TabBar {
                 id: tabs
                 objectName: "diagnosticsTabs"
-                Layout.preferredWidth: Math.min(350, drawer.availableWidth - closeTab.implicitWidth)
+                Layout.preferredWidth: Math.min(350, parent.width - closeTab.implicitWidth - 2 * parent.spacing)
+                clip: true
                 TabButton { text: qsTr("Connections") }
                 TabButton { text: qsTr("Core") }
                 TabButton { text: qsTr("Application") }
@@ -401,6 +406,7 @@ Pane {
             }
 
             LogView {
+                id: coreEntries
                 model: backend.coreLog.filtered
                 recordsAvailable: backend.coreLog.hasEntries
                 core: true
@@ -420,6 +426,7 @@ Pane {
             }
 
             LogView {
+                id: applicationEntries
                 model: backend.applicationLog.filtered
                 recordsAvailable: backend.applicationLog.hasEntries
                 notice: backend.applicationLog.evicted

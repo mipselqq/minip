@@ -235,6 +235,7 @@ Item {
         PixelListView {
             id: sidebar
             readonly property int rowHeight: Math.ceil(Math.max(view.rowHeight, sidebarMetrics.implicitHeight))
+            readonly property int scrollbarGutter: contentHeight > height ? Math.ceil(sidebarScroll.implicitWidth) : 0
             wheelStep: rowHeight
             objectName: "sidebar"
             SplitView.preferredWidth: 178
@@ -244,12 +245,15 @@ Item {
             reuseItems: true
             cacheBuffer: 80
 
-            ScrollBar.vertical: ScrollBar { policy: ScrollBar.AsNeeded }
+            ScrollBar.vertical: ScrollBar {
+                id: sidebarScroll
+                policy: ScrollBar.AsNeeded
+            }
             delegate: ItemDelegate {
                 id: groupItem
                 required property int index
                 required property var modelData
-                width: sidebar.width
+                width: sidebar.width - sidebar.scrollbarGutter
                 height: sidebar.rowHeight
                 bottomPadding: topPadding
                 text: modelData.name
@@ -611,7 +615,7 @@ Item {
                 id: traffic
                 visible: false
                 Layout.fillWidth: true
-                Layout.preferredHeight: Math.min(290, Math.max(148, view.height * 0.43))
+                Layout.preferredHeight: Math.min(290, Math.max(148, view.height * 0.43, minimumLogHeight))
                 activeWindow: view.foreground
                 onDismissDiagnostic: view.dismissDiagnostic()
                 onAuthorizeTun: view.authorizeTun()

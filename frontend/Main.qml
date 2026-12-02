@@ -322,19 +322,64 @@ ApplicationWindow {
         onActivated: profiles.escapeTable()
     }
 
+    component ToolbarAction: ToolButton {
+        id: action
+        required property string label
+        property string counter: ""
+        property int compactAt: 1
+        property bool showLabel: true
+        readonly property bool compact: toolbar.compactLevel >= compactAt
+        readonly property int fullDisplay: showLabel ? AbstractButton.TextBesideIcon : AbstractButton.IconOnly
+        readonly property int compactDisplay: counter ? AbstractButton.TextBesideIcon : AbstractButton.IconOnly
+
+        function widthFor(level) {
+            return level >= compactAt ? compactSize.implicitWidth : fullSize.implicitWidth
+        }
+
+        text: compact && counter ? counter : label
+        display: compact ? compactDisplay : fullDisplay
+        Accessible.name: label
+        ToolTip.visible: hovered && compact
+        ToolTip.text: label
+
+        ToolButton {
+            id: fullSize
+            visible: false
+            text: action.label
+            display: action.fullDisplay
+            font: action.font
+            icon.name: action.icon.name
+        }
+        ToolButton {
+            id: compactSize
+            visible: false
+            text: action.counter || action.label
+            display: action.compactDisplay
+            font: action.font
+            icon.name: action.icon.name
+        }
+    }
+
     header: ToolBar {
         id: toolbar
         objectName: "mainToolbar"
-        readonly property bool compact: width < 1000
-        readonly property bool narrow: width < 760
+        readonly property int compactLevel: {
+            const items = toolbarRow.children.filter(item => item.visible)
+            const margins = leftPadding + rightPadding + Math.max(0, items.length - 1) * toolbarRow.spacing
+            for (let level = 0; level < 4; ++level) {
+                const total = items.reduce((space, item) => space
+                    + (item.widthFor ? item.widthFor(level) : item.implicitWidth), margins)
+                if (total <= width) return level
+            }
+            return 4
+        }
 
         contentItem: RowLayout {
-            ToolButton {
-                text: qsTr("Add")
+            id: toolbarRow
+            ToolbarAction {
+                label: qsTr("Add")
+                compactAt: 3
                 icon.name: "list-add"
-                display: toolbar.narrow ? AbstractButton.IconOnly : AbstractButton.TextBesideIcon
-                ToolTip.visible: toolbar.narrow && hovered
-                ToolTip.text: text
                 enabled: backend.ready
                 onClicked: addMenu.open()
                 Menu {
@@ -345,14 +390,13 @@ ApplicationWindow {
                     MenuItem { text: qsTr("Create Manual Group…"); onTriggered: groupDialog.edit() }
                 }
             }
-            ToolButton {
-                text: profileTable.grouped ? qsTr("Group View") : qsTr("List View")
+            ToolbarAction {
+                label: profileTable.grouped ? qsTr("Group View") : qsTr("List View")
+                compactAt: 3
                 icon.name: profileTable.grouped ? "view-list-tree" : "view-list-details"
-                display: toolbar.narrow ? AbstractButton.IconOnly : AbstractButton.TextBesideIcon
-                ToolTip.visible: toolbar.narrow && hovered
-                ToolTip.text: text
                 onClicked: profileTable.grouped = !profileTable.grouped
             }
+            ToolSeparator {}
             ModeCheckBox {
                 objectName: "proxyMode"
                 modeKey: "proxy"
@@ -363,9 +407,10 @@ ApplicationWindow {
                 modeKey: "tun"
                 text: qsTr("TUN")
             }
-            ToolButton {
+            ToolbarAction {
                 objectName: "connectionButton"
-                text: window.canDisconnect ? qsTr("Disconnect") : qsTr("Connect")
+                label: window.canDisconnect ? qsTr("Disconnect") : qsTr("Connect")
+                compactAt: 4
                 icon.name: window.canDisconnect ? "network-disconnect" : "network-connect"
                 enabled: backend.ready && (window.canDisconnect || (window.canConnect && !!window.selectedProfile))
                 onClicked: {
@@ -375,16 +420,15 @@ ApplicationWindow {
                         window.activate(window.selectedProfile)
                 }
             }
-            ToolButton {
+            ToolSeparator {}
+            ToolbarAction {
                 objectName: "diagnosticsButton"
                 readonly property int running: window.operations.activeOperations.length
                 readonly property bool attention: window.problem !== "" || !!backend.connection.failure
                     || window.active.health?.state === "verification_failed"
-                readonly property string label: running ? qsTr("Diagnostics · %1 running").arg(running)
-                                                         : qsTr("Diagnostics")
-                text: toolbar.compact ? (running ? String(running) : "") : label
-                display: toolbar.compact && !running ? AbstractButton.IconOnly : AbstractButton.TextBesideIcon
-                Accessible.name: label
+                label: running ? qsTr("Diagnostics · %1 running").arg(running) : qsTr("Diagnostics")
+                counter: running ? String(running) : ""
+                compactAt: 2
                 icon.name: attention ? "dialog-warning" : "network-workgroup"
                 checkable: true
                 checked: profiles.trafficOpen
@@ -395,28 +439,25 @@ ApplicationWindow {
                     profiles.trafficOpen = !profiles.trafficOpen
                     checked = Qt.binding(() => profiles.trafficOpen)
                 }
-                ToolTip.visible: hovered && (toolbar.compact || attention || running > 0)
+                ToolTip.visible: hovered && (compact || attention || running > 0)
                 ToolTip.text: [label, window.problem || (attention ? desktop.status : "")]
                               .filter(Boolean).join(" · ")
             }
-            ToolButton {
+            ToolbarAction {
                 objectName: "verifyButton"
-                text: qsTr("Verify now")
+                label: qsTr("Verify now")
+                compactAt: 2
                 icon.name: "view-refresh"
-                display: toolbar.compact ? AbstractButton.IconOnly : AbstractButton.TextBesideIcon
-                ToolTip.visible: toolbar.compact && hovered
-                ToolTip.text: text
                 enabled: backend.ready && !!window.active.profile && !window.active.checking
                 onClicked: backend.request("verify")
             }
             Item { Layout.fillWidth: true }
-            ToolButton {
-                readonly property string label: profiles.filterCount
-                    ? qsTr("Filters (%1)").arg(profiles.filterCount) : qsTr("Filters")
-                text: toolbar.narrow && profiles.filterCount ? String(profiles.filterCount) : label
+            ToolbarAction {
+                label: profiles.filterCount ? qsTr("Filters (%1)").arg(profiles.filterCount) : qsTr("Filters")
+                counter: profiles.filterCount ? String(profiles.filterCount) : ""
+                compactAt: 2
+                showLabel: profiles.filterCount > 0
                 icon.name: "view-filter"
-                display: profiles.filterCount ? AbstractButton.TextBesideIcon : AbstractButton.IconOnly
-                Accessible.name: label
                 checkable: true
                 checked: profiles.filtersVisible
                 onClicked: {
@@ -438,14 +479,11 @@ ApplicationWindow {
                 ToolTip.visible: hovered
                 ToolTip.text: text
             }
-            ToolButton {
-                text: qsTr("Routing")
+            ToolbarAction {
+                label: qsTr("Routing")
                 icon.name: "network-vpn"
-                display: toolbar.compact ? AbstractButton.IconOnly : AbstractButton.TextBesideIcon
                 enabled: backend.ready
                 onClicked: routingMenu.open()
-                ToolTip.visible: toolbar.compact && hovered
-                ToolTip.text: text
                 Menu {
                     id: routingMenu
                     y: parent.height
@@ -469,14 +507,11 @@ ApplicationWindow {
                     MenuItem { text: qsTr("Edit Routing Profiles…"); onTriggered: routingEditor.edit() }
                 }
             }
-            ToolButton {
-                text: qsTr("Quick Settings")
+            ToolbarAction {
+                label: qsTr("Quick Settings")
                 icon.name: "settings-configure"
-                display: toolbar.compact ? AbstractButton.IconOnly : AbstractButton.TextBesideIcon
                 enabled: backend.ready
                 onClicked: quickMenu.open()
-                ToolTip.visible: toolbar.compact && hovered
-                ToolTip.text: text
                 Menu {
                     id: quickMenu
                     y: parent.height
@@ -787,43 +822,66 @@ ApplicationWindow {
     Dialog {
         id: sourcesDialog
         width: Math.min(520, window.width - 30)
-        height: Math.min(360, window.height - 30)
+        height: Math.min(360, implicitHeight, window.height - 30)
         anchors.centerIn: parent
         title: qsTr("Subscription Sources")
         modal: true
         standardButtons: Dialog.Close
         contentItem: PixelListView {
+            id: sourceList
+            implicitHeight: contentHeight
+            readonly property int scrollbarGutter: contentHeight > height ? Math.ceil(sourceScroll.implicitWidth) : 0
+            wheelStep: count ? contentHeight / count : 24
             model: groupMenu.sources
             clip: true
-            ScrollBar.vertical: ScrollBar { policy: ScrollBar.AsNeeded }
-            delegate: RowLayout {
+            ScrollBar.vertical: ScrollBar {
+                id: sourceScroll
+                policy: ScrollBar.AsNeeded
+            }
+            delegate: Item {
+                id: source
                 required property var modelData
                 required property int index
-                width: ListView.view.width
-                ColumnLayout {
-                    Layout.fillWidth: true
-                    Label {
+                width: sourceList.width - sourceList.scrollbarGutter
+                height: sourceRow.implicitHeight + 2 * sourceRow.spacing
+                RowLayout {
+                    id: sourceRow
+                    anchors.fill: parent
+                    anchors.topMargin: spacing
+                    anchors.bottomMargin: spacing
+                    ColumnLayout {
                         Layout.fillWidth: true
-                        textFormat: Text.PlainText
-                        text: modelData.label || qsTr("Source %1").arg(index + 1)
-                        elide: Text.ElideRight
+                        spacing: 2
+                        Label {
+                            Layout.fillWidth: true
+                            textFormat: Text.PlainText
+                            text: source.modelData.label || qsTr("Source %1").arg(source.index + 1)
+                            elide: Text.ElideRight
+                        }
+                        Label {
+                            Layout.fillWidth: true
+                            text: source.modelData.last_refresh
+                                  ? qsTr("Updated %1").arg(new Date(source.modelData.last_refresh * 1000).toLocaleString(Qt.locale(), Locale.ShortFormat))
+                                  : qsTr("No recorded refresh")
+                            elide: Text.ElideRight
+                        }
                     }
-                    Label {
-                        Layout.fillWidth: true
-                        text: modelData.last_refresh
-                              ? qsTr("Updated %1").arg(new Date(modelData.last_refresh * 1000).toLocaleString(Qt.locale(), Locale.ShortFormat))
-                              : qsTr("No recorded refresh")
-                        elide: Text.ElideRight
+                    CheckBox {
+                        text: qsTr("Automatic updates")
+                        checked: source.modelData.automatic
+                        onToggled: backend.request("source_automatic", {source: source.modelData.id, enabled: checked})
+                    }
+                    Button {
+                        text: qsTr("Refresh")
+                        onClicked: backend.request("refresh", {source: source.modelData.id})
                     }
                 }
-                CheckBox {
-                    text: qsTr("Automatic updates")
-                    checked: modelData.automatic
-                    onToggled: backend.request("source_automatic", {source: modelData.id, enabled: checked})
-                }
-                Button {
-                    text: qsTr("Refresh")
-                    onClicked: backend.request("refresh", {source: modelData.id})
+                ToolSeparator {
+                    orientation: Qt.Horizontal
+                    verticalPadding: 0
+                    anchors.bottom: parent.bottom
+                    width: parent.width
+                    visible: source.index + 1 < sourceList.count
                 }
             }
         }
