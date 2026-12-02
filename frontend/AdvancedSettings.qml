@@ -69,9 +69,23 @@ Dialog {
         textRole: "name"
         valueRole: "value"
         property string value: ""
-        currentIndex: Math.max(0, indexOfValue(value))
+        currentValue: value
         onActivated: valueEdited(currentValue)
         signal valueEdited(string value)
+    }
+
+    component IntervalBox: SpinBox {
+        from: 60
+        to: 31536000
+        stepSize: 60
+        editable: true
+        Layout.fillWidth: true
+    }
+
+    component FormDivider: ToolSeparator {
+        orientation: Qt.Horizontal
+        Layout.fillWidth: true
+        verticalPadding: 0
     }
 
     contentItem: ColumnLayout {
@@ -79,6 +93,7 @@ Dialog {
 
         TabBar {
             id: tabs
+            objectName: "settingsTabs"
             Layout.fillWidth: true
             TabButton { text: qsTr("General") }
             TabButton { text: qsTr("Verification") }
@@ -93,78 +108,84 @@ Dialog {
             enabled: dialog.requestId === 0
 
             ScrollView {
+                id: generalPage
                 contentWidth: availableWidth
                 ColumnLayout {
-                    width: parent.width
-                    spacing: 8
-                    CheckBox {
-                        text: qsTr("Autostart")
-                        checked: !!dialog.draft.autostart
-                        onToggled: dialog.update("autostart", checked)
-                    }
-                    CheckBox {
-                        text: qsTr("Deep Scan")
-                        checked: !!dialog.draft.deep_scan
-                        onToggled: dialog.update("deep_scan", checked)
-                    }
-                    RowLayout {
-                        Label { text: qsTr("Preferred core") }
+                    width: generalPage.availableWidth
+                    GridLayout {
+                        columns: 2
+                        rowSpacing: 8
+                        columnSpacing: 8
+                        Layout.fillWidth: false
+                        Layout.alignment: Qt.AlignLeft
+                        Layout.maximumWidth: generalPage.availableWidth
+                        CheckBox {
+                            Layout.columnSpan: 2
+                            text: qsTr("Autostart")
+                            checked: !!dialog.draft.autostart
+                            onToggled: dialog.update("autostart", checked)
+                        }
+                        CheckBox {
+                            Layout.columnSpan: 2
+                            text: qsTr("Deep Scan")
+                            checked: !!dialog.draft.deep_scan
+                            onToggled: dialog.update("deep_scan", checked)
+                        }
+                        Label { text: qsTr("Preferred core"); wrapMode: Text.Wrap }
                         ChoiceBox {
+                            Layout.fillWidth: true
                             value: dialog.draft.preferred_core || "xray"
                             model: [{name: "Xray", value: "xray"}, {name: "sing-box", value: "sing_box"},
                                     {name: "Mihomo", value: "mihomo"}]
                             Accessible.name: qsTr("Preferred core")
                             onValueEdited: value => dialog.update("preferred_core", value)
                         }
-                    }
-                    Button {
-                        text: qsTr("Restore General Defaults")
-                        onClicked: dialog.restore(["autostart", "deep_scan", "preferred_core"],
-                                                   {autostart: false, deep_scan: false, preferred_core: "xray"})
-                    }
-
-                    CheckBox {
-                        text: qsTr("Refresh subscriptions automatically")
-                        checked: !!dialog.draft.auto_refresh
-                        onToggled: dialog.update("auto_refresh", checked)
-                    }
-                    CheckBox {
-                        text: qsTr("Honor the subscription’s advertised update interval")
-                        checked: !!dialog.draft.honor_source_interval
-                        onToggled: dialog.update("honor_source_interval", checked)
-                    }
-                    RowLayout {
-                        Label { text: qsTr("Subscription refresh interval (seconds)") }
-                        SpinBox {
-                            from: 60
-                            to: 31536000
-                            stepSize: 60
-                            editable: true
+                        Button {
+                            Layout.columnSpan: 2
+                            Layout.alignment: Qt.AlignLeft
+                            text: qsTr("Restore General Defaults")
+                            onClicked: dialog.restore(["autostart", "deep_scan", "preferred_core"],
+                                                       {autostart: false, deep_scan: false, preferred_core: "xray"})
+                        }
+                        FormDivider { Layout.columnSpan: 2 }
+                        CheckBox {
+                            Layout.columnSpan: 2
+                            text: qsTr("Refresh subscriptions automatically")
+                            checked: !!dialog.draft.auto_refresh
+                            onToggled: dialog.update("auto_refresh", checked)
+                        }
+                        CheckBox {
+                            Layout.columnSpan: 2
+                            text: qsTr("Honor the subscription’s advertised update interval")
+                            checked: !!dialog.draft.honor_source_interval
+                            onToggled: dialog.update("honor_source_interval", checked)
+                        }
+                        Label { text: qsTr("Subscription refresh interval (seconds)"); wrapMode: Text.Wrap }
+                        IntervalBox {
                             value: dialog.draft.refresh_interval_secs || 3600
                             onValueModified: dialog.update("refresh_interval_secs", value)
                             Accessible.name: qsTr("Subscription refresh interval in seconds")
                         }
-                    }
-                    Button {
-                        text: qsTr("Restore Subscription Defaults")
-                        onClicked: dialog.restore(["auto_refresh", "honor_source_interval", "refresh_interval_secs"],
-                                                   {auto_refresh: false, honor_source_interval: true, refresh_interval_secs: 3600})
-                    }
-                    RowLayout {
-                        Label { text: qsTr("Routing update interval (seconds)") }
-                        SpinBox {
-                            from: 60
-                            to: 31536000
-                            stepSize: 60
-                            editable: true
+                        Button {
+                            Layout.columnSpan: 2
+                            Layout.alignment: Qt.AlignLeft
+                            text: qsTr("Restore Subscription Defaults")
+                            onClicked: dialog.restore(["auto_refresh", "honor_source_interval", "refresh_interval_secs"],
+                                                       {auto_refresh: false, honor_source_interval: true, refresh_interval_secs: 3600})
+                        }
+                        FormDivider { Layout.columnSpan: 2 }
+                        Label { text: qsTr("Routing update interval (seconds)"); wrapMode: Text.Wrap }
+                        IntervalBox {
                             value: dialog.draft.routing_interval_secs || 3600
                             onValueModified: dialog.update("routing_interval_secs", value)
                             Accessible.name: qsTr("Routing update interval in seconds")
                         }
-                    }
-                    Button {
-                        text: qsTr("Restore Routing Defaults")
-                        onClicked: dialog.restore(["routing_interval_secs"], {routing_interval_secs: 3600})
+                        Button {
+                            Layout.columnSpan: 2
+                            Layout.alignment: Qt.AlignLeft
+                            text: qsTr("Restore Routing Defaults")
+                            onClicked: dialog.restore(["routing_interval_secs"], {routing_interval_secs: 3600})
+                        }
                     }
                 }
             }
@@ -175,12 +196,16 @@ Dialog {
                     width: parent.width
                     spacing: 10
                     Repeater {
+                        objectName: "probeEditors"
                         model: (dialog.draft.probes || []).length
                         ColumnLayout {
                             id: probe
                             required property int index
                             readonly property var value: dialog.draft.probes[index]
                             Layout.fillWidth: true
+                            spacing: 8
+
+                            FormDivider { visible: probe.index > 0 }
 
                             RowLayout {
                                 TextField {
@@ -199,6 +224,7 @@ Dialog {
                             RowLayout {
                                 ChoiceBox {
                                     id: expectation
+                                    objectName: "probeExpectation"
                                     value: probe.value.expect.type
                                     model: [{name: qsTr("Plain IP address"), value: "ip"},
                                             {name: qsTr("JSON IP field"), value: "json_ip"},
@@ -339,13 +365,17 @@ Dialog {
             }
 
             ColumnLayout {
-                Item { Layout.fillHeight: true }
+                spacing: 8
                 Button {
+                    id: importState
+                    Layout.preferredWidth: Math.max(implicitWidth, exportState.implicitWidth)
                     text: qsTr("Import Application State…")
                     enabled: backend.ready
                     onClicked: dialog.openArchive(false)
                 }
                 Button {
+                    id: exportState
+                    Layout.preferredWidth: Math.max(implicitWidth, importState.implicitWidth)
                     text: qsTr("Export Application State…")
                     enabled: backend.ready
                     onClicked: dialog.openArchive(true)

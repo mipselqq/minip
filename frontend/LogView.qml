@@ -5,6 +5,7 @@ import "MeasurementColors.js" as Colors
 
 Item {
     id: view
+    implicitHeight: logLayout.implicitHeight
     property alias model: log.model
     property bool core: false
     property string emptyText: ""
@@ -19,6 +20,8 @@ Item {
                                      {key: "trace", label: qsTr("Trace")},
                                      {key: "unknown", label: qsTr("Unknown")}]) : common
     }
+    readonly property real severityWidth: Math.ceil(Math.max(57, rowMetrics.advanceWidth(severityName("fatal")),
+        ...severityOptions.slice(1).map(option => rowMetrics.advanceWidth(option.label))))
 
     function rememberScroll() {
         follow = log.atYEnd
@@ -101,7 +104,10 @@ Item {
         return text
     }
 
+    FontMetrics { id: rowMetrics; font: logNotice.font }
+
     ColumnLayout {
+        id: logLayout
         anchors.fill: parent
         spacing: 4
 
@@ -149,6 +155,7 @@ Item {
         }
 
         Label {
+            id: logNotice
             Layout.fillWidth: true
             visible: text.length > 0
             text: view.notice
@@ -161,9 +168,11 @@ Item {
             objectName: view.core ? "coreLogRows" : "applicationLogRows"
             Layout.fillWidth: true
             Layout.fillHeight: true
+            Layout.preferredHeight: 2 * Math.ceil(rowMetrics.height + 4)
             clip: true
             reuseItems: true
             cacheBuffer: 80
+            readonly property real scrollbarGutter: contentHeight > height ? logScroll.implicitWidth : 0
             ScrollBar.vertical: ScrollBar {
                 id: logScroll
                 policy: ScrollBar.AsNeeded
@@ -199,7 +208,9 @@ Item {
                     id: line
                     anchors.fill: parent
                     anchors.leftMargin: 5
-                    anchors.rightMargin: 14
+                    anchors.rightMargin: 5 + log.scrollbarGutter
+                    anchors.topMargin: 2
+                    anchors.bottomMargin: 2
                     spacing: 7
 
                     Label {
@@ -211,7 +222,7 @@ Item {
                     Label {
                         id: severity
                         objectName: "logSeverity"
-                        Layout.preferredWidth: 57
+                        Layout.preferredWidth: view.severityWidth
                         Layout.alignment: Qt.AlignTop
                         text: view.severityName(row.entry.severity)
                         textFormat: Text.PlainText
@@ -236,9 +247,10 @@ Item {
                         id: message
                         objectName: "logMessage"
                         Layout.fillWidth: true
+                        Layout.alignment: Qt.AlignTop
                         text: row.entry.message
                         textFormat: Text.PlainText
-                        wrapMode: Text.WrapAnywhere
+                        wrapMode: Text.Wrap
                         font.family: "monospace"
                     }
                 }
