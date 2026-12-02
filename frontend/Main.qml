@@ -323,14 +323,18 @@ ApplicationWindow {
     }
 
     header: ToolBar {
-        RowLayout {
-            anchors.fill: parent
-            anchors.leftMargin: 5
-            anchors.rightMargin: 5
+        id: toolbar
+        objectName: "mainToolbar"
+        readonly property bool compact: width < 1000
+        readonly property bool narrow: width < 760
 
+        contentItem: RowLayout {
             ToolButton {
                 text: qsTr("Add")
                 icon.name: "list-add"
+                display: toolbar.narrow ? AbstractButton.IconOnly : AbstractButton.TextBesideIcon
+                ToolTip.visible: toolbar.narrow && hovered
+                ToolTip.text: text
                 enabled: backend.ready
                 onClicked: addMenu.open()
                 Menu {
@@ -344,6 +348,9 @@ ApplicationWindow {
             ToolButton {
                 text: profileTable.grouped ? qsTr("Group View") : qsTr("List View")
                 icon.name: profileTable.grouped ? "view-list-tree" : "view-list-details"
+                display: toolbar.narrow ? AbstractButton.IconOnly : AbstractButton.TextBesideIcon
+                ToolTip.visible: toolbar.narrow && hovered
+                ToolTip.text: text
                 onClicked: profileTable.grouped = !profileTable.grouped
             }
             ModeCheckBox {
@@ -368,11 +375,48 @@ ApplicationWindow {
                         window.activate(window.selectedProfile)
                 }
             }
+            ToolButton {
+                objectName: "diagnosticsButton"
+                readonly property int running: window.operations.activeOperations.length
+                readonly property bool attention: window.problem !== "" || !!backend.connection.failure
+                    || window.active.health?.state === "verification_failed"
+                readonly property string label: running ? qsTr("Diagnostics · %1 running").arg(running)
+                                                         : qsTr("Diagnostics")
+                text: toolbar.compact ? (running ? String(running) : "") : label
+                display: toolbar.compact && !running ? AbstractButton.IconOnly : AbstractButton.TextBesideIcon
+                Accessible.name: label
+                icon.name: attention ? "dialog-warning" : "network-workgroup"
+                checkable: true
+                checked: profiles.trafficOpen
+                Accessible.description: attention ? qsTr("Connection or operation details need attention") : ""
+                onClicked: {
+                    if (!profiles.trafficOpen && (running || attention))
+                        profiles.trafficTab = 0
+                    profiles.trafficOpen = !profiles.trafficOpen
+                    checked = Qt.binding(() => profiles.trafficOpen)
+                }
+                ToolTip.visible: hovered && (toolbar.compact || attention || running > 0)
+                ToolTip.text: [label, window.problem || (attention ? desktop.status : "")]
+                              .filter(Boolean).join(" · ")
+            }
+            ToolButton {
+                objectName: "verifyButton"
+                text: qsTr("Verify now")
+                icon.name: "view-refresh"
+                display: toolbar.compact ? AbstractButton.IconOnly : AbstractButton.TextBesideIcon
+                ToolTip.visible: toolbar.compact && hovered
+                ToolTip.text: text
+                enabled: backend.ready && !!window.active.profile && !window.active.checking
+                onClicked: backend.request("verify")
+            }
             Item { Layout.fillWidth: true }
             ToolButton {
-                text: profiles.filterCount ? qsTr("Filters (%1)").arg(profiles.filterCount) : qsTr("Filters")
+                readonly property string label: profiles.filterCount
+                    ? qsTr("Filters (%1)").arg(profiles.filterCount) : qsTr("Filters")
+                text: toolbar.narrow && profiles.filterCount ? String(profiles.filterCount) : label
                 icon.name: "view-filter"
                 display: profiles.filterCount ? AbstractButton.TextBesideIcon : AbstractButton.IconOnly
+                Accessible.name: label
                 checkable: true
                 checked: profiles.filtersVisible
                 onClicked: {
@@ -397,8 +441,11 @@ ApplicationWindow {
             ToolButton {
                 text: qsTr("Routing")
                 icon.name: "network-vpn"
+                display: toolbar.compact ? AbstractButton.IconOnly : AbstractButton.TextBesideIcon
                 enabled: backend.ready
                 onClicked: routingMenu.open()
+                ToolTip.visible: toolbar.compact && hovered
+                ToolTip.text: text
                 Menu {
                     id: routingMenu
                     y: parent.height
@@ -425,8 +472,11 @@ ApplicationWindow {
             ToolButton {
                 text: qsTr("Quick Settings")
                 icon.name: "settings-configure"
+                display: toolbar.compact ? AbstractButton.IconOnly : AbstractButton.TextBesideIcon
                 enabled: backend.ready
                 onClicked: quickMenu.open()
+                ToolTip.visible: toolbar.compact && hovered
+                ToolTip.text: text
                 Menu {
                     id: quickMenu
                     y: parent.height
@@ -459,6 +509,8 @@ ApplicationWindow {
                 icon.name: "application-menu"
                 display: AbstractButton.IconOnly
                 onClicked: applicationMenu.open()
+                ToolTip.visible: hovered
+                ToolTip.text: text
                 Menu {
                     id: applicationMenu
                     y: parent.height
@@ -510,43 +562,6 @@ ApplicationWindow {
         function onPreviewReady(data) {
             window.importPreview = data
             if (window.foreground) confirmation.open()
-        }
-    }
-
-    footer: ToolBar {
-        objectName: "mainFooter"
-        RowLayout {
-            anchors.fill: parent
-            anchors.leftMargin: 7
-            anchors.rightMargin: 7
-
-            Item { Layout.fillWidth: true }
-            ToolButton {
-                objectName: "diagnosticsButton"
-                readonly property int running: window.operations.activeOperations.length
-                readonly property bool attention: window.problem !== "" || !!backend.connection.failure
-                    || window.active.health?.state === "verification_failed"
-                text: running ? qsTr("Diagnostics · %1 running").arg(running) : qsTr("Diagnostics")
-                icon.name: attention ? "dialog-warning" : "network-workgroup"
-                checkable: true
-                checked: profiles.trafficOpen
-                Accessible.description: attention ? qsTr("Connection or operation details need attention") : ""
-                onClicked: {
-                    if (!profiles.trafficOpen && (running || attention))
-                        profiles.trafficTab = 0
-                    profiles.trafficOpen = !profiles.trafficOpen
-                    checked = Qt.binding(() => profiles.trafficOpen)
-                }
-                ToolTip.visible: hovered && (attention || running > 0)
-                ToolTip.text: window.problem || (attention ? desktop.status
-                    : qsTr("Open Diagnostics to see progress or cancel an operation."))
-            }
-            ToolButton {
-                objectName: "verifyButton"
-                text: qsTr("Verify now")
-                enabled: backend.ready && !!window.active.profile && !window.active.checking
-                onClicked: backend.request("verify")
-            }
         }
     }
 

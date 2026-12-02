@@ -159,7 +159,7 @@ Item {
     function dropGroup(group, item, point) {
         const p = item.mapToItem(sidebar, point.x, point.y)
         if (p.x >= 0 && p.x < sidebar.width && p.y >= 0 && p.y < sidebar.height) {
-            const target = Math.floor((p.y + sidebar.contentY - sidebar.originY) / rowHeight)
+            const target = sidebar.indexAt(p.x + sidebar.contentX, p.y + sidebar.contentY)
             if (groups[target]) reorder(group, groups[target].id)
         } else if (profileTable.grouped) {
             const t = item.mapToItem(table, point.x, point.y)
@@ -204,6 +204,12 @@ Item {
 
     FontMetrics { id: tableMetrics; font: prototype.font }
     Label { id: prototype; visible: false }
+    ItemDelegate {
+        id: sidebarMetrics
+        visible: false
+        text: "M"
+        bottomPadding: topPadding
+    }
 
     Connections {
         target: profileTable
@@ -228,7 +234,8 @@ Item {
 
         PixelListView {
             id: sidebar
-            wheelStep: view.rowHeight
+            readonly property int rowHeight: Math.ceil(Math.max(view.rowHeight, sidebarMetrics.implicitHeight))
+            wheelStep: rowHeight
             objectName: "sidebar"
             SplitView.preferredWidth: 178
             SplitView.minimumWidth: 105
@@ -242,7 +249,8 @@ Item {
                 id: groupItem
                 required property var modelData
                 width: sidebar.width
-                height: view.rowHeight
+                height: sidebar.rowHeight
+                bottomPadding: topPadding
                 text: modelData.name
                 highlighted: view.sidebarGroup === modelData.id
                 readonly property color selection: Colors.selectionSurface(palette.base, palette.highlight)
@@ -261,6 +269,7 @@ Item {
                 contentItem: Label {
                     id: groupLabel
                     text: groupItem.text
+                    font: groupItem.font
                     textFormat: Text.PlainText
                     elide: Text.ElideRight
                     verticalAlignment: Text.AlignVCenter

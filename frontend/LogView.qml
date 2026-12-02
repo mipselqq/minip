@@ -105,11 +105,17 @@ Item {
         anchors.fill: parent
         spacing: 4
 
-        TabBar {
+        Flow {
             id: levelPicker
             objectName: view.core ? "coreLogLevel" : "applicationLogLevel"
             Layout.fillWidth: true
-            currentIndex: 1
+            spacing: 4
+            property int currentIndex: 1
+
+            function moveFocus(offset) {
+                currentIndex = (currentIndex + offset + levels.count) % levels.count
+                levels.itemAt(currentIndex).forceActiveFocus(Qt.TabFocusReason)
+            }
 
             onCurrentIndexChanged: {
                 if (!view.model || !view.severityOptions[currentIndex]) return
@@ -119,12 +125,23 @@ Item {
                 Qt.callLater(view.followLog)
             }
 
+            ButtonGroup { id: levelGroup }
+
             Repeater {
+                id: levels
                 model: view.severityOptions
-                TabButton {
+                ToolButton {
+                    required property int index
                     required property var modelData
                     text: modelData.label
-                    width: implicitWidth
+                    checkable: true
+                    checked: index === levelPicker.currentIndex
+                    ButtonGroup.group: levelGroup
+                    onClicked: levelPicker.currentIndex = index
+                    focusPolicy: checked ? Qt.StrongFocus : Qt.ClickFocus
+                    Accessible.role: Accessible.RadioButton
+                    Keys.onLeftPressed: levelPicker.moveFocus(mirrored ? 1 : -1)
+                    Keys.onRightPressed: levelPicker.moveFocus(mirrored ? -1 : 1)
                     ToolTip.visible: hovered && modelData.key === "error"
                     ToolTip.text: qsTr("Errors and fatal errors")
                 }

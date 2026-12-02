@@ -120,8 +120,7 @@ Pane {
         property string address: counters.ip || ""
         Layout.fillWidth: true
 
-        GridLayout {
-            anchors.fill: parent
+        contentItem: GridLayout {
             columns: 2
             columnSpacing: 8
             rowSpacing: 2
@@ -139,9 +138,6 @@ Pane {
                 }
                 ToolButton {
                     text: qsTr("Copy IP")
-                    implicitWidth: 24
-                    implicitHeight: 24
-                    padding: 2
                     icon.name: "edit-copy"
                     display: AbstractButton.IconOnly
                     visible: !!stats.address
@@ -276,14 +272,25 @@ Pane {
                     spacing: 8
 
                     ColumnLayout {
+                        id: connectionList
                         Layout.fillWidth: true
                         Layout.fillHeight: true
                         spacing: 0
+                        readonly property real columnPadding: connectionHeader.spacing
+                        readonly property real scrollbarGutter: connections.contentHeight > connections.height
+                                                                ? connectionScroll.implicitWidth : 0
 
                         RowLayout {
+                            id: connectionHeader
                             Layout.fillWidth: true
-                            Label { text: qsTr("Destination"); Layout.fillWidth: true }
-                            Label { text: qsTr("Route"); Layout.preferredWidth: 64 }
+                            Layout.leftMargin: connectionList.columnPadding
+                            Layout.rightMargin: connectionList.columnPadding + connectionList.scrollbarGutter
+                            Label { text: qsTr("Destination"); Layout.fillWidth: true; elide: Text.ElideRight }
+                            Label {
+                                id: routeColumn
+                                text: qsTr("Route")
+                                Layout.preferredWidth: drawer.wide ? 64 : implicitWidth + 2 * connectionHeader.spacing
+                            }
                             Label { text: qsTr("Protocol"); visible: drawer.wide; Layout.preferredWidth: 65 }
                             Label { text: qsTr("Received"); Layout.preferredWidth: 68; horizontalAlignment: Text.AlignRight }
                             Label { text: qsTr("Sent"); Layout.preferredWidth: 68; horizontalAlignment: Text.AlignRight }
@@ -297,7 +304,10 @@ Pane {
                             clip: true
                             reuseItems: true
                             model: connectionModel
-                            ScrollBar.vertical: ScrollBar { policy: ScrollBar.AsNeeded }
+                            ScrollBar.vertical: ScrollBar {
+                                id: connectionScroll
+                                policy: ScrollBar.AsNeeded
+                            }
 
                             delegate: Rectangle {
                                 id: entry
@@ -313,6 +323,8 @@ Pane {
                                 RowLayout {
                                     id: row
                                     anchors.fill: parent
+                                    anchors.leftMargin: connectionList.columnPadding
+                                    anchors.rightMargin: connectionList.columnPadding + connectionList.scrollbarGutter
                                     Label {
                                         Layout.fillWidth: true
                                         text: entry.destination || "—"
@@ -323,7 +335,8 @@ Pane {
                                         HoverHandler { id: destinationHover }
                                     }
                                     Label {
-                                        Layout.preferredWidth: 64
+                                        Layout.preferredWidth: routeColumn.Layout.preferredWidth
+                                        elide: Text.ElideRight
                                         text: entry.route === "proxy" ? qsTr("Proxy")
                                             : entry.route === "direct" ? qsTr("Direct") : "—"
                                     }

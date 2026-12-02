@@ -112,6 +112,7 @@ Dialog {
         ScrollView {
             Layout.fillWidth: true
             Layout.fillHeight: true
+            contentWidth: availableWidth
             TextArea {
                 id: draft
                 textFormat: TextEdit.PlainText
