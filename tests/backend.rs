@@ -298,7 +298,36 @@ async fn frontend_protocol_with_real_core_and_local_https() {
     })
     .await;
 
-    wire.command(json!({"command":"disconnect"})).await;
+    let switched = wire
+        .command(json!({"command":"connect","profile":managed}))
+        .await["operation"]
+        .as_u64()
+        .unwrap();
+    assert_eq!(wire.operation(switched).await["phase"], "completed");
+    fixture.delay_list.store(true, Ordering::Relaxed);
+    let next_list = fixture.lists.load(Ordering::Relaxed) + 1;
+    let refresh = wire
+        .command(json!({"command":"refresh","source":source}))
+        .await["operation"]
+        .as_u64()
+        .unwrap();
+    fixture.wait_for_lists(next_list).await;
+
+    wire.command(json!({"command":"remove_source","source":source}))
+        .await;
+    assert_eq!(wire.operation(refresh).await["phase"], "cancelled");
+    let removed = wire.command(json!({"command":"snapshot"})).await;
+    assert_eq!(removed["sources"], json!([]));
+    assert_eq!(removed["groups"].as_array().unwrap().len(), 1);
+    assert_eq!(removed["groups"][0]["id"], group);
+    assert_eq!(removed["profiles"].as_array().unwrap().len(), 1);
+    assert_eq!(removed["profiles"][0]["id"], profile);
+    assert_eq!(removed["connection"]["phase"], "disconnected");
+    assert_eq!(removed["connection"]["intent"]["requested"], false);
+    assert!(removed["connection"]["intent"]["selected"].is_null());
+    assert!(removed["connection"]["active"].is_null());
+    assert_eq!(removed["ranks"][0]["profile"], profile);
+
     wire.command(json!({"command":"quit"})).await;
     assert!(
         tokio::time::timeout(Duration::from_secs(3), wire.child.wait())

@@ -82,6 +82,9 @@ pub enum Command {
     Refresh {
         source: Id,
     },
+    RemoveSource {
+        source: Id,
+    },
     SourceAutomatic {
         source: Id,
         enabled: bool,
@@ -654,6 +657,7 @@ impl Control {
                 let id = self.start_fetch(FetchTarget::Refresh { source }).await?;
                 return Ok(json!({"operation":id}));
             }
+            Command::RemoveSource { source } => self.remove_source(&source).await?,
             Command::SourceAutomatic { source, enabled } => {
                 let mut state = self.store.state.clone();
                 state
@@ -1448,15 +1452,75 @@ impl Control {
         }
     }
 
-    async fn start_fetch(&mut self, target: FetchTarget) -> Result<u64> {
-        if let FetchTarget::Refresh { source } = &target
-            && let Some(previous) = self.fetches.iter().find_map(|(id, (target, _))| {
-                matches!(target,FetchTarget::Refresh { source:current } if current == source)
-                    .then_some(*id)
-            })
-        {
+    async fn cancel_refresh(&mut self, source: &str) {
+        if let Some(previous) = self.fetches.iter().find_map(|(id, (target, _))| {
+            matches!(target,FetchTarget::Refresh { source:current } if current == source)
+                .then_some(*id)
+        }) {
             self.fetches.remove(&previous);
             self.outcome(previous, Err(Failure::cancelled())).await;
+        }
+    }
+
+    async fn remove_source(&mut self, source: &str) -> Result<()> {
+        let mut state = self.store.state.clone();
+        let removed = state.remove_source(source)?;
+        let affected = |intent: &Intent| {
+            intent
+                .selected
+                .as_ref()
+                .is_some_and(|id| removed.contains(id))
+        };
+        let selected_removed = affected(&self.store.state.intent);
+        let active_removed = self
+            .active
+            .as_ref()
+            .is_some_and(|active| removed.contains(&active.profile));
+        let pending_removed = self
+            .transition
+            .as_ref()
+            .is_some_and(|pending| affected(&pending.intent));
+        let authorization_removed = self
+            .authorization
+            .as_ref()
+            .is_some_and(|(intent, _)| affected(intent));
+        self.store.commit(state)?;
+
+        if active_removed || pending_removed {
+            self.stop_transition(false).await?;
+        } else if let Some(previous) = self
+            .transition
+            .as_mut()
+            .and_then(|pending| pending.previous.as_mut())
+        {
+            previous.clear_removed_profile(&removed);
+        }
+        if active_removed {
+            self.stop_check(Failure::cancelled()).await;
+            self.drop_active();
+        }
+        if authorization_removed || active_removed {
+            self.authorization = None;
+        }
+        if selected_removed || active_removed || authorization_removed {
+            self.connection_error = None;
+            self.recover = None;
+            self.recovery_attempts = 0;
+        }
+        self.attempted_refresh.remove(source);
+        self.health_by_profile
+            .retain(|profile, _| !removed.contains(profile));
+        self.cancel_refresh(source).await;
+        self.changed("subscriptions").await;
+        if selected_removed || active_removed || pending_removed || authorization_removed {
+            self.connection().await;
+        }
+        Ok(())
+    }
+
+    async fn start_fetch(&mut self, target: FetchTarget) -> Result<u64> {
+        if let FetchTarget::Refresh { source } = &target {
+            self.cancel_refresh(source).await;
         }
         ensure!(
             self.fetches.len() < 4,
@@ -1691,9 +1755,20 @@ impl Control {
         }
     }
 
-    async fn publish_scan(&mut self, id: u64, result: ResultSet, outcomes: BTreeMap<Id, Value>) {
+    async fn publish_scan(
+        &mut self,
+        id: u64,
+        result: ResultSet,
+        mut outcomes: BTreeMap<Id, Value>,
+    ) {
         let mut state = self.store.state.clone();
-        for sample in result.samples {
+        let profiles: HashSet<_> = state.profiles.iter().map(|entry| &entry.id).collect();
+        outcomes.retain(|profile, _| profiles.contains(profile));
+        for sample in result
+            .samples
+            .into_iter()
+            .filter(|sample| profiles.contains(&sample.profile))
+        {
             state.measurements.retain(|old| {
                 !(old.profile == sample.profile
                     && old.revision == sample.revision

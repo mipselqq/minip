@@ -61,6 +61,19 @@ pub struct Intent {
     pub modes: Modes,
 }
 
+impl Intent {
+    pub fn clear_removed_profile(&mut self, removed: &HashSet<Id>) {
+        if self
+            .selected
+            .as_ref()
+            .is_some_and(|id| removed.contains(id))
+        {
+            self.selected = None;
+            self.requested = false;
+        }
+    }
+}
+
 #[derive(Deserialize)]
 #[serde(untagged)]
 enum SavedIntent {
@@ -561,6 +574,32 @@ impl State {
         Ok(id)
     }
 
+    pub fn remove_source(&mut self, id: &str) -> Result<HashSet<Id>> {
+        let index = self
+            .sources
+            .iter()
+            .position(|source| source.id == id)
+            .context("unknown subscription source")?;
+        self.sources.remove(index);
+        self.groups
+            .retain(|group| group.managed_by.as_deref() != Some(id));
+
+        let mut removed = HashSet::new();
+        self.profiles.retain(|entry| {
+            let belongs_to_source = entry.source.as_deref() == Some(id);
+            if belongs_to_source {
+                removed.insert(entry.id.clone());
+            }
+            !belongs_to_source
+        });
+        self.measurements
+            .retain(|sample| !removed.contains(&sample.profile));
+        self.scan_outcomes
+            .retain(|profile, _| !removed.contains(profile));
+        self.intent.clear_removed_profile(&removed);
+        Ok(removed)
+    }
+
     pub fn publish_source(
         &mut self,
         id: &str,
@@ -824,6 +863,38 @@ mod tests {
             assert_eq!(archive.schema, SCHEMA);
             assert_eq!(archive.intent, expected);
         }
+    }
+
+    #[test]
+    fn removing_one_subscription_preserves_the_manual_group_and_other_entries() {
+        let mut state = State::default();
+        let group = state.group("Manual".into());
+        let manual = parse(b"socks5://127.0.0.1:1080#manual").profiles.remove(0);
+        state.profiles.push(new_entry(group.clone(), None, manual));
+        let a = state
+            .add_source("https://example.test/a".into(), Some(group.clone()))
+            .unwrap();
+        let b = state
+            .add_source("https://example.test/b".into(), Some(group.clone()))
+            .unwrap();
+        state
+            .publish_source(&a, parse(b"socks5://127.0.0.1:1081#a"), 0, None)
+            .unwrap();
+        state
+            .publish_source(&b, parse(b"socks5://127.0.0.1:1082#b"), 0, None)
+            .unwrap();
+        let profile = state.profiles[1].id.clone();
+        state.intent.selected = Some(state.profiles[0].id.clone());
+
+        assert_eq!(state.remove_source(&a).unwrap(), HashSet::from([profile]));
+        assert_eq!(state.groups[0].id, group);
+        assert_eq!(state.sources[0].id, b);
+        assert_eq!(state.profiles.len(), 2);
+        assert!(state.profiles[0].source.is_none());
+        assert_eq!(state.profiles[1].source.as_ref(), Some(&b));
+        assert_eq!(state.intent.selected.as_ref(), Some(&state.profiles[0].id));
+        assert!(state.remove_source(&a).is_err());
+        state.validate().unwrap();
     }
 
     #[test]

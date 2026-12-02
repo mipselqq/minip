@@ -53,6 +53,8 @@ Entry point regression check: start with both off, exercise Proxy only, TUN only
 
 Importing a subscription creates a source-managed group named after its hostname. Separate subscription URLs retain separate identities even on the same host. Its contents change through refresh. A manual group accepts pasted server profiles and multiple subscription URLs. Track ownership by source so refreshing one URL updates only its own entries. Each URL supports automatic updates and uses the same fetch rules as a standalone subscription.
 
+Explicitly removing a subscription removes its profiles, saved measurements and any group it owns. Removing a source from a manual group preserves that group and its other entries. Cancel an in-flight refresh of the removed source. Clear a removed selection and its reconnect intent and disconnect a session using a removed profile.
+
 ### Fetching a subscription
 
 Use the same route selection for adding a subscription by URL and for manual or automatic refreshes. Choose the route when the fetch starts. With an active profile, use it as the gateway regardless of which entry points are enabled, including for subscription hostname resolution and HTTP redirects. Verification affects only the connection indicator.

@@ -29,6 +29,7 @@ Request a snapshot after hello. Clear all live verification and active-session U
 | `paste` | `group`: manual group ID, `text` | `rejected`, `operations` |
 | `add_subscription` | `url`, optional `group`: manual group ID | `operation` |
 | `refresh` | `source`: ID | `operation` |
+| `remove_source` | `source`: ID | null |
 | `source_automatic` | `source`: ID, `enabled`: boolean | null |
 | `save_routing` | `route`: ID or null, `name`, `text` | `route`: ID |
 | `apply_routing` | `route`: `direct_all`, `proxy_all`, or custom ID | `operation` if asynchronous, otherwise null |
@@ -79,6 +80,8 @@ Operation events contain `operation` and `phase`. Terminal phases are `completed
 Subscription fetches choose their route at operation start. An active session routes the complete GET and redirects through its forced-profile gateway, using proxy-side name resolution. Without an active session the host resolves and dials. Session interruption ends the fetch. The Happ preset uses a pinned 4.8.3 identity with UTC+3 day parity. Device headers and URL basic auth stay within the original origin. Parser diagnostics carry a one-based `entry` and redacted `reason`.
 
 A refresh commits only the affected source, preserving entries that disappeared and marking them missing. A newer refresh supersedes a pending refresh of that source. An exact configuration match or an unambiguous same-name, same-protocol, same-endpoint update retains the existing profile ID. A fresh profile-scoped GET failure on a missing active entry can emit `notification` with `kind:missing_profile_verification_failed`, the failed profile's `profile` ID and `name`, and optional `replacement` with ID and name. Qt displays the desktop notification. Client, network and service failures alone cannot trigger that switch. The replacement is selected from eligible profiles by current-network measurement or by random choice.
+
+`remove_source` removes the source, its profiles and their stored measurements in one revision. It removes the group when that source owns the group. In a manual group, other sources and manually added profiles stay. A refresh of the removed source is cancelled. If one of its profiles is selected, clear that selection and its reconnect intent. An active session using a removed profile stops.
 
 The built-in routing IDs are `direct_all` and `proxy_all`. Profiles store the original text. The backend validates the syntax before accepting an edit or apply and changes the applied ID after startup succeeds. Save an edit of the currently applied policy under a new ID, then apply that ID. Copy Help uses the frontend's current draft and the guide in the routing decision. Saved manual groups treat pasted HTTP(S) lines as subscription URLs. Use `http-proxy://` or `https-proxy://` with an explicit port for an HTTP proxy share link.
 
