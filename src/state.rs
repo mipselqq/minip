@@ -16,7 +16,7 @@ use std::{
 use url::Url;
 
 pub const MAX_STATE_BYTES: u64 = 128 * 1024 * 1024;
-pub const SCHEMA: u32 = 1;
+pub const SCHEMA: u32 = 2;
 
 pub type Id = String;
 
@@ -24,19 +24,91 @@ pub fn new_id() -> Id {
     uuid::Uuid::new_v4().to_string()
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Mode {
-    #[default]
     Proxy,
     Tun,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Modes {
+    pub proxy: bool,
+    pub tun: bool,
+}
+
+impl Modes {
+    pub fn enabled(self) -> bool {
+        self.proxy || self.tun
+    }
+}
+
+impl From<Mode> for Modes {
+    fn from(mode: Mode) -> Self {
+        Self {
+            proxy: matches!(mode, Mode::Proxy),
+            tun: matches!(mode, Mode::Tun),
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(from = "SavedIntent")]
 pub struct Intent {
     pub selected: Option<Id>,
     pub requested: bool,
-    pub mode: Mode,
+    pub modes: Modes,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum SavedIntent {
+    Current(CurrentIntent),
+    Legacy(LegacyIntent),
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CurrentIntent {
+    selected: Option<Id>,
+    requested: bool,
+    modes: Modes,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LegacyIntent {
+    selected: Option<Id>,
+    requested: bool,
+    mode: Mode,
+}
+
+impl From<SavedIntent> for Intent {
+    fn from(intent: SavedIntent) -> Self {
+        match intent {
+            SavedIntent::Current(value) => Self {
+                selected: value.selected,
+                requested: value.requested,
+                modes: value.modes,
+            },
+            SavedIntent::Legacy(value) => {
+                let modes = if value.selected.is_some()
+                    || value.requested
+                    || matches!(value.mode, Mode::Tun)
+                {
+                    value.mode.into()
+                } else {
+                    Modes::default()
+                };
+                Self {
+                    selected: value.selected,
+                    requested: value.requested,
+                    modes,
+                }
+            }
+        }
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -427,7 +499,8 @@ impl State {
                 .selected
                 .as_ref()
                 .is_none_or(|id| ids.contains(id))
-                && (!self.intent.requested || self.intent.selected.is_some()),
+                && (!self.intent.requested
+                    || (self.intent.selected.is_some() && self.intent.modes.enabled())),
             "invalid connection intent"
         );
         let mut sample_keys = HashSet::new();
@@ -671,11 +744,12 @@ fn read_file(file: File) -> Result<State> {
         metadata.is_file() && metadata.len() <= MAX_STATE_BYTES,
         "invalid state file size or type"
     );
-    let state: State = serde_json::from_reader(BufReader::new(file))
+    let mut state: State = serde_json::from_reader(BufReader::new(file))
         .map_err(|_| anyhow::anyhow!("invalid or incomplete state archive"))?;
-    if state.schema != SCHEMA {
+    if !matches!(state.schema, 1 | SCHEMA) {
         bail!("unsupported state archive schema");
     }
+    state.schema = SCHEMA;
     state.validate()?;
     Ok(state)
 }
@@ -715,6 +789,42 @@ pub fn publish(file: tempfile::NamedTempFile, path: &Path) -> Result<()> {
 mod tests {
     use super::*;
     use crate::profile::parse;
+
+    #[test]
+    fn legacy_state_migrates_connection_intent_and_preserves_explicit_choices() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path().join("state");
+        let mut state = Store::open(&dir).unwrap().state;
+        let group = state.group("Manual".into());
+        let profile = parse(b"socks5://127.0.0.1:1080").profiles.remove(0);
+        let entry = new_entry(group, None, profile);
+        let id = entry.id.clone();
+        state.profiles.push(entry);
+        let mut legacy = serde_json::to_value(state).unwrap();
+        legacy["schema"] = 1.into();
+        for (selected, requested, mode, modes) in [
+            (None, false, "proxy", Modes::default()),
+            (Some(&id), false, "proxy", Mode::Proxy.into()),
+            (Some(&id), true, "proxy", Mode::Proxy.into()),
+            (Some(&id), true, "tun", Mode::Tun.into()),
+            (Some(&id), false, "tun", Mode::Tun.into()),
+            (None, false, "tun", Mode::Tun.into()),
+        ] {
+            legacy["intent"] =
+                serde_json::json!({"selected":selected,"requested":requested,"mode":mode});
+            let path = dir.join("state.json");
+            fs::write(&path, serde_json::to_vec(&legacy).unwrap()).unwrap();
+            let expected = Intent {
+                selected: selected.cloned(),
+                requested,
+                modes,
+            };
+            assert_eq!(Store::open(&dir).unwrap().state.intent, expected);
+            let archive = read_archive(&path).unwrap();
+            assert_eq!(archive.schema, SCHEMA);
+            assert_eq!(archive.intent, expected);
+        }
+    }
 
     #[test]
     fn refresh_changes_only_its_source_and_retains_missing_entries() {
@@ -789,6 +899,10 @@ mod tests {
         let entry = new_entry(group, None, profile);
         state.intent.selected = Some(entry.id.clone());
         state.intent.requested = true;
+        state.intent.modes = Modes {
+            proxy: true,
+            tun: true,
+        };
         state.profiles.push(entry);
         state.assets.insert("test".into(), vec![1, 2, 3]);
         store.commit(state).unwrap();

@@ -10,6 +10,8 @@ cmake --install build/frontend --prefix /path/to/install
 
 The installed `bin/minip` launches `minip-backend` from the same directory. Set `MINIP_BACKEND` to an executable path for development. The client uses KDE’s desktop Qt Quick style when present and Fusion otherwise. It uses Qt Wayland in a Wayland session and Qt xcb in an X11 session. Install the corresponding Qt platform module. `QT_QPA_PLATFORM` and Qt’s `-platform` option override session detection.
 
+Select **Proxy**, **TUN**, or both before connecting. The checkboxes save the chosen entry points and apply eligible changes to the current connection. The toolbar offers **Disconnect** as soon as a connection is requested, including while it starts or recovers. Use an operation's **Cancel** to keep the previous connection during a pending change.
+
 ## Profile table
 
 Press `/` or use **Filters** to show the per-column fields and focus the Name filter. Escape clears the group selection and closes the fields while keeping filters applied. The toolbar shows the active filter count and provides a clear action while the fields are open.

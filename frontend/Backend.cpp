@@ -16,6 +16,8 @@ QString activityLabel(const QString &command)
 {
     static const QHash<QString, const char *> labels {
         {"connect", QT_TRANSLATE_NOOP("Backend", "Connect")},
+        {"set_modes", QT_TRANSLATE_NOOP("Backend", "Change connection modes")},
+        {"authorize_tun", QT_TRANSLATE_NOOP("Backend", "Authorize TUN")},
         {"disconnect", QT_TRANSLATE_NOOP("Backend", "Disconnect")},
         {"verify", QT_TRANSLATE_NOOP("Backend", "Verify connection")},
         {"create_group", QT_TRANSLATE_NOOP("Backend", "Create group")},
@@ -40,6 +42,7 @@ QString operationPhase(const QString &phase)
 {
     static const QHash<QString, const char *> phases {
         {"starting_core", QT_TRANSLATE_NOOP("Backend", "Starting VPN core")},
+        {"applying_modes", QT_TRANSLATE_NOOP("Backend", "Applying connection modes")},
         {"authorizing_tun", QT_TRANSLATE_NOOP("Backend", "Requesting TUN authorization")},
         {"verifying", QT_TRANSLATE_NOOP("Backend", "Checking connectivity")},
         {"fetching", QT_TRANSLATE_NOOP("Backend", "Fetching subscription")},
@@ -455,6 +458,14 @@ void Backend::handle(const QJsonObject &message)
     }
 }
 
+QString Backend::proxy() const
+{
+    const auto active = m_connection.value("active").toMap();
+    if (active.contains("proxy"))
+        return active.value("proxy").toString();
+    return active.value("mode").toString() == "proxy" ? m_proxy : QString();
+}
+
 void Backend::setConnection(const QVariantMap &connection)
 {
     if (m_connection == connection)
@@ -553,7 +564,7 @@ QString Backend::statusText(const QVariantMap &connection)
         return phase == "recovering" ? tr("Recovering: %1").arg(detail) : detail;
     }
     if (phase == "starting")
-        return tr("Starting VPN");
+        return active.isEmpty() ? tr("Starting VPN") : tr("Applying connection change");
     if (phase == "recovering")
         return tr("Recovering connection");
     if (phase == "waiting_for_network")

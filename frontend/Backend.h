@@ -17,7 +17,7 @@ class Backend final : public QObject
     Q_PROPERTY(bool foreground READ foreground NOTIFY foregroundChanged)
     Q_PROPERTY(QVariantMap state READ state NOTIFY stateChanged)
     Q_PROPERTY(QVariantMap connection READ connection NOTIFY connectionChanged)
-    Q_PROPERTY(QString proxy READ proxy NOTIFY readyChanged)
+    Q_PROPERTY(QString proxy READ proxy NOTIFY connectionChanged)
     Q_PROPERTY(QVariantMap capabilities READ capabilities NOTIFY readyChanged)
     Q_PROPERTY(QAbstractItemModel *applicationLog READ applicationLog CONSTANT)
     Q_PROPERTY(QAbstractItemModel *coreLog READ coreLog CONSTANT)
@@ -35,7 +35,7 @@ public:
     Q_INVOKABLE void setForeground(bool foreground);
     QVariantMap state() const { return m_state; }
     QVariantMap connection() const { return m_connection; }
-    QString proxy() const { return m_proxy; }
+    QString proxy() const;
     QVariantMap capabilities() const { return m_capabilities; }
     QAbstractItemModel *applicationLog() { return &m_applicationLog; }
     QAbstractItemModel *coreLog() { return &m_coreLog; }

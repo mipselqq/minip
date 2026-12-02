@@ -26,7 +26,7 @@ use std::{
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
     process::Command,
-    sync::watch,
+    sync::{Semaphore, watch},
     time::{sleep, timeout},
 };
 use tokio_util::sync::CancellationToken;
@@ -52,23 +52,60 @@ pub struct Tun {
     done: watch::Receiver<Option<Failure>>,
 }
 
-impl Tun {
-    pub async fn start(
-        proxy: SocketAddr,
-        interface: String,
-        logs: LogHub,
-        context: core_log::Context,
-    ) -> Result<Self, Failure> {
-        if proxy.ip() != Ipv4Addr::LOCALHOST {
-            return Err(tun_failure("TUN requires an IPv4 loopback SOCKS endpoint"));
+#[derive(Clone)]
+pub struct Launcher {
+    slot: Arc<Semaphore>,
+    #[cfg(test)]
+    pub helper: Option<std::path::PathBuf>,
+}
+
+impl Default for Launcher {
+    fn default() -> Self {
+        Self {
+            slot: Arc::new(Semaphore::new(1)),
+            #[cfg(test)]
+            helper: None,
+        }
+    }
+}
+
+impl Launcher {
+    fn command(&self) -> Result<Command, Failure> {
+        #[cfg(test)]
+        if let Some(helper) = &self.helper {
+            return Ok(Command::new(helper));
         }
         if !Path::new(HELPER).is_file() {
             return Err(tun_failure(
                 "the installed TUN authorization helper is unavailable",
             ));
         }
-        let mut child = Command::new("/usr/bin/pkexec")
-            .arg(HELPER)
+        let mut command = Command::new("/usr/bin/pkexec");
+        command.arg(HELPER);
+        Ok(command)
+    }
+
+    pub async fn start(
+        &self,
+        proxy: SocketAddr,
+        interface: String,
+        logs: LogHub,
+        context: core_log::Context,
+        sender: watch::Sender<Option<Failure>>,
+        authorizing: impl AsyncFnOnce(),
+    ) -> Result<Tun, Failure> {
+        if proxy.ip() != Ipv4Addr::LOCALHOST {
+            return Err(tun_failure("TUN requires an IPv4 loopback SOCKS endpoint"));
+        }
+        let lease = self
+            .slot
+            .clone()
+            .acquire_owned()
+            .await
+            .expect("open TUN slot");
+        let mut command = self.command()?;
+        authorizing().await;
+        let mut child = command
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
@@ -82,7 +119,7 @@ impl Tun {
         };
         let mut bytes = serde_json::to_vec(&setup).expect("serializable TUN setup");
         bytes.push(b'\n');
-        let (sender, done) = watch::channel(None);
+        let done = sender.subscribe();
         let stop = CancellationToken::new();
         let process_stop = stop.clone();
         let (ready, status) = tokio::sync::oneshot::channel();
@@ -110,6 +147,7 @@ impl Tun {
             let exit = timeout(Duration::from_secs(3), child.wait()).await;
             if exit.is_err() {
                 let _ = child.start_kill();
+                let _ = child.wait().await;
             }
             let failure = if started {
                 Failure::new(
@@ -133,6 +171,7 @@ impl Tun {
             } else {
                 tun_failure("TUN authorization or interface setup failed")
             };
+            drop(lease);
             sender.send_replace(Some(failure));
             if timeout(Duration::from_millis(250), &mut reader)
                 .await
@@ -141,7 +180,7 @@ impl Tun {
                 reader.abort();
             }
         });
-        let owner = Self { stop, done };
+        let owner = Tun { stop, done };
         if status.await != Ok(true) {
             let mut done = owner.death();
             return Err(done
@@ -153,7 +192,9 @@ impl Tun {
         }
         Ok(owner)
     }
+}
 
+impl Tun {
     pub fn stopped(&self) -> bool {
         self.stop.is_cancelled() || self.done.borrow().is_some()
     }

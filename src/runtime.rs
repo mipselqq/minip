@@ -36,6 +36,7 @@ pub struct Runner {
     slots: Arc<Semaphore>,
     runtime: Option<PathBuf>,
     logs: LogHub,
+    proxy_port: u16,
 }
 
 impl Runner {
@@ -45,11 +46,17 @@ impl Runner {
             slots: Arc::new(Semaphore::new(12)),
             runtime: None,
             logs: LogHub::default(),
+            proxy_port: 0,
         }
     }
 
     pub fn with_runtime(mut self, runtime: PathBuf) -> Self {
         self.runtime = Some(runtime);
+        self
+    }
+
+    pub fn with_proxy_port(mut self, port: u16) -> Self {
+        self.proxy_port = port;
         self
     }
 
@@ -85,7 +92,7 @@ impl Runner {
             .acquire_owned()
             .await
             .map_err(|_| startup("core runner is unavailable"))?;
-        let (traffic, gateway) = reserve_ports()?;
+        let (traffic, gateway) = reserve_ports(self.proxy_port)?;
         let mut config =
             render(profile, core, policy, Listeners { traffic, gateway }).map_err(|message| {
                 Failure::new(Scope::Profile, Stage::Setup, Cause::InvalidInput, message)
@@ -214,9 +221,10 @@ fn bind_outbounds(config: &mut serde_json::Value, core: Core, interface: &str) {
     }
 }
 
-fn reserve_ports() -> Result<(u16, u16), Failure> {
-    let bind =
-        || StdListener::bind(addr(0)).map_err(|_| startup("could not allocate local SOCKS ports"));
+fn reserve_ports(proxy_port: u16) -> Result<(u16, u16), Failure> {
+    let bind = || {
+        loopback_listener(proxy_port).map_err(|_| startup("could not allocate local SOCKS ports"))
+    };
     let first = bind()?;
     let second = bind()?;
     let port = |listener: &StdListener| {
@@ -226,6 +234,14 @@ fn reserve_ports() -> Result<(u16, u16), Failure> {
             .map_err(|_| startup("could not read local SOCKS port"))
     };
     Ok((port(&first)?, port(&second)?))
+}
+
+fn loopback_listener(exclude_port: u16) -> io::Result<StdListener> {
+    let listener = StdListener::bind(addr(0))?;
+    if listener.local_addr()?.port() == exclude_port {
+        return StdListener::bind(addr(0));
+    }
+    Ok(listener)
 }
 
 fn addr(port: u16) -> SocketAddr {
@@ -323,17 +339,11 @@ pub struct Traffic {
     pub tx: AtomicU64,
 }
 
-#[derive(Clone)]
-pub struct Forward {
-    pub addr: SocketAddr,
-    pub lifetime: CancellationToken,
-    pub traffic: Arc<Traffic>,
-}
-
 pub struct Proxy {
     pub endpoint: SocketAddr,
-    pub target: watch::Sender<Option<Forward>>,
-    task: tokio::task::JoinHandle<()>,
+    listener: TcpListener,
+    stop: CancellationToken,
+    limit: Arc<Semaphore>,
 }
 
 impl Proxy {
@@ -341,48 +351,59 @@ impl Proxy {
         if !addr.ip().is_loopback() {
             return Err(io::Error::other("proxy must listen on loopback"));
         }
-        let listener = TcpListener::bind(addr).await?;
+        Self::new(TcpListener::bind(addr).await?)
+    }
+
+    pub fn relay(proxy_port: u16) -> io::Result<Self> {
+        let listener = loopback_listener(proxy_port)?;
+        listener.set_nonblocking(true)?;
+        Self::new(TcpListener::from_std(listener)?)
+    }
+
+    fn new(listener: TcpListener) -> io::Result<Self> {
         let endpoint = listener.local_addr()?;
-        let (target, receiver) = watch::channel(None::<Forward>);
-        let task = tokio::spawn(async move {
-            let limit = Arc::new(Semaphore::new(512));
-            loop {
-                let Ok((mut stream, _)) = listener.accept().await else {
-                    break;
-                };
-                let forward = receiver.borrow().clone();
-                if let Some(forward) = forward
-                    && let Ok(slot) = limit.clone().try_acquire_owned()
-                {
-                    tokio::spawn(async move {
-                        let _slot = slot;
-                        tokio::select! {
-                            _ = forward.lifetime.cancelled() => {}
-                            _ = async {
-                                let mut core = TcpStream::connect(forward.addr).await?;
-                                let (mut user_read, mut user_write) = stream.split();
-                                let (mut core_read, mut core_write) = core.split();
-                                tokio::try_join!(
-                                    counted(&mut user_read, &mut core_write, &forward.traffic.tx),
-                                    counted(&mut core_read, &mut user_write, &forward.traffic.rx)
-                                )
-                            } => {}
-                        }
-                    });
-                }
-            }
-        });
         Ok(Self {
             endpoint,
-            target,
-            task,
+            listener,
+            stop: CancellationToken::new(),
+            limit: Arc::new(Semaphore::new(512)),
         })
+    }
+
+    pub async fn accept(&self) -> io::Result<TcpStream> {
+        self.listener.accept().await.map(|(stream, _)| stream)
+    }
+
+    pub fn forward(&self, mut stream: TcpStream, session: &Session, traffic: Arc<Traffic>) {
+        let Ok(slot) = self.limit.clone().try_acquire_owned() else {
+            return;
+        };
+        let address = session.traffic;
+        let lifetime = session.lifetime();
+        let stop = self.stop.clone();
+        tokio::spawn(async move {
+            let _slot = slot;
+            tokio::select! {
+                biased;
+                _ = stop.cancelled() => {}
+                _ = lifetime.cancelled() => {}
+                _ = async {
+                    let mut core = TcpStream::connect(address).await?;
+                    let (mut client_read, mut client_write) = stream.split();
+                    let (mut core_read, mut core_write) = core.split();
+                    tokio::try_join!(
+                        counted(&mut client_read, &mut core_write, &traffic.tx),
+                        counted(&mut core_read, &mut client_write, &traffic.rx)
+                    )
+                } => {}
+            }
+        });
     }
 }
 
 impl Drop for Proxy {
     fn drop(&mut self) {
-        self.task.abort();
+        self.stop.cancel();
     }
 }
 

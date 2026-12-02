@@ -3,7 +3,7 @@ use minip_backend::{
     control::{Control, Request},
     core_log::Subscriber,
     platform,
-    runtime::{Proxy, Runner},
+    runtime::Runner,
     state::Store,
 };
 use serde_json::json;
@@ -44,6 +44,7 @@ async fn run() -> Result<()> {
             _ => bail!("expected --state-dir, --core-dir or --proxy"),
         }
     }
+    anyhow::ensure!(proxy.ip().is_loopback(), "proxy must listen on loopback");
     let store = Store::open(&state_dir)?;
     let runtime = state_dir.join("runtime");
     match std::fs::remove_dir_all(&runtime) {
@@ -57,10 +58,9 @@ async fn run() -> Result<()> {
     } else {
         std::env::current_dir()?.join(cores)
     };
-    let runner = Runner::new(cores).with_runtime(runtime);
-    let proxy = Proxy::bind(proxy)
-        .await
-        .context("could not listen on the local proxy address")?;
+    let runner = Runner::new(cores)
+        .with_runtime(runtime)
+        .with_proxy_port(proxy.port());
     let initial = platform::snapshot().await;
     let (network, monitor) = platform::monitor(initial.clone());
     let (events, mut output) = mpsc::channel(32);
