@@ -85,6 +85,9 @@ impl Runner {
         if let Some(interface) = interface {
             bind_outbounds(&mut config, core, interface);
         }
+        if interface.is_some() && !policy.rules.is_empty() {
+            sniff_captured_traffic(&mut config, core);
+        }
         let directory = self
             .runtime
             .as_ref()
@@ -148,6 +151,29 @@ impl Runner {
                 )));
             }
             sleep(Duration::from_millis(50)).await;
+        }
+    }
+}
+
+fn sniff_captured_traffic(config: &mut serde_json::Value, core: Core) {
+    use serde_json::json;
+    match core {
+        Core::Xray => {
+            config["inbounds"][0]["sniffing"] =
+                json!({"enabled":true,"routeOnly":true,"destOverride":["http","tls","quic"]})
+        }
+        Core::SingBox => config["route"]["rules"]
+            .as_array_mut()
+            .expect("sing-box rules")
+            .insert(
+                0,
+                json!({"inbound":["traffic"],"action":"sniff","sniffer":["http","tls","quic"]}),
+            ),
+        Core::Mihomo => {
+            config["sniffer"] = json!({
+                "enable":true,"parse-pure-ip":true,"override-destination":false,
+                "sniff":{"HTTP":{"ports":["1-65535"]},"TLS":{"ports":["1-65535"]},"QUIC":{"ports":["1-65535"]}}
+            })
         }
     }
 }

@@ -102,7 +102,9 @@ impl Default for Identity {
             hwid: new_id(),
             model: "Desktop".into(),
             os: "Linux".into(),
-            os_version: "Linux".into(),
+            os_version: std::fs::read_to_string("/proc/sys/kernel/osrelease")
+                .map(|os| os.trim().to_owned())
+                .unwrap_or_else(|_| "Linux".into()),
             http: HttpVersion::Auto,
             tls: TlsVersion::Auto,
         }
@@ -207,16 +209,16 @@ pub fn subscription_url(input: &str) -> Result<Url> {
         matches!(url.scheme(), "http" | "https") && url.host().is_some(),
         "expected an HTTP(S) URL"
     );
-    ensure!(
-        url.username().is_empty() && url.password().is_none() && url.fragment().is_none(),
-        "URL userinfo and fragments are unsupported"
-    );
+    ensure!(url.fragment().is_none(), "URL fragments are unsupported");
     Ok(url)
 }
 
 pub fn https_url(input: &str) -> Result<Url> {
     let url = subscription_url(input)?;
-    ensure!(url.scheme() == "https", "expected an HTTPS URL");
+    ensure!(
+        url.scheme() == "https" && url.username().is_empty() && url.password().is_none(),
+        "expected an HTTPS URL without userinfo"
+    );
     Ok(url)
 }
 
@@ -279,6 +281,7 @@ pub struct ScanCoverage {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct State {
     pub schema: u32,
     pub revision: u64,
@@ -291,6 +294,8 @@ pub struct State {
     pub profiles: Vec<Entry>,
     pub measurements: Vec<Measurement>,
     pub scan_coverage: Option<ScanCoverage>,
+    #[serde(default)]
+    pub scan_outcomes: BTreeMap<Id, serde_json::Value>,
     pub ui: serde_json::Value,
     pub assets: BTreeMap<String, Vec<u8>>,
 }
@@ -309,6 +314,7 @@ impl Default for State {
             profiles: Vec::new(),
             measurements: Vec::new(),
             scan_coverage: None,
+            scan_outcomes: BTreeMap::new(),
             ui: serde_json::Value::Null,
             assets: BTreeMap::new(),
         }
@@ -424,7 +430,18 @@ impl State {
                 && (!self.intent.requested || self.intent.selected.is_some()),
             "invalid connection intent"
         );
+        let mut sample_keys = HashSet::new();
         for sample in &self.measurements {
+            ensure!(
+                sample_keys.insert((
+                    &sample.profile,
+                    &sample.revision,
+                    sample.core,
+                    &sample.endpoint,
+                    &sample.network
+                )),
+                "duplicate measurement key"
+            );
             ensure!(
                 sample.body_us != 0 && sample.bytes != 0,
                 "invalid measurement"
@@ -581,6 +598,24 @@ impl Store {
             _lock: lock,
             state,
         })
+    }
+
+    pub fn validate_archive_destination(&self, path: &Path) -> Result<()> {
+        let root = self
+            .path
+            .parent()
+            .context("missing state directory")?
+            .canonicalize()?;
+        let parent = path
+            .parent()
+            .context("missing archive directory")?
+            .canonicalize()?;
+        ensure!(
+            !parent.starts_with(root),
+            "archive destination is inside the application's state directory"
+        );
+        ensure!(path.file_name().is_some(), "expected an archive file name");
+        Ok(())
     }
 
     pub fn commit(&mut self, mut state: State) -> Result<()> {

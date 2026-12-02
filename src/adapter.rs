@@ -173,6 +173,15 @@ fn contains_unsafe_native_field(value: &Value) -> bool {
                         | "exec"
                         | "torrc"
                         | "domain_resolver"
+                        | "sendthrough"
+                        | "interface"
+                        | "bind_interface"
+                        | "interface-name"
+                        | "routing-mark"
+                        | "routing_mark"
+                        | "inet4_bind_address"
+                        | "inet6_bind_address"
+                        | "network_namespace"
                 )
                 || contains_unsafe_native_field(value)
         }),
@@ -674,7 +683,7 @@ pub fn render(
 }
 
 fn xray_inbound(port: u16, tag: &str) -> Value {
-    json!({"listen":"127.0.0.1","port":port,"protocol":"socks","tag":tag,"settings":{"udp":false}})
+    json!({"listen":"127.0.0.1","port":port,"protocol":"socks","tag":tag,"settings":{"udp":tag == "traffic"}})
 }
 
 fn sing_inbound(port: u16, tag: &str) -> Value {
@@ -682,5 +691,5 @@ fn sing_inbound(port: u16, tag: &str) -> Value {
 }
 
 fn mihomo_inbound(port: u16, name: &str) -> Value {
-    json!({"listen":"127.0.0.1","port":port,"type":"socks","name":name,"udp":false})
+    json!({"listen":"127.0.0.1","port":port,"type":"socks","name":name,"udp":name == "traffic"})
 }

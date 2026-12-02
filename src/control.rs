@@ -5,13 +5,15 @@ use crate::{
     platform::{self, Network},
     profile::{Import, Rejection, parse},
     runtime::{Forward, Proxy, Runner, Session, Traffic},
+    speed::{self, Candidate, Plan, Progress, ResultSet},
     state::{self, Id, Intent, Mode, Routing, Settings, State, Store},
+    tun::Tun,
 };
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
-    collections::HashMap,
+    collections::{BTreeMap, HashMap, HashSet},
     path::PathBuf,
     sync::{Arc, atomic::Ordering},
     time::Duration,
@@ -34,6 +36,7 @@ pub struct Request {
 #[serde(tag = "command", rename_all = "snake_case")]
 pub enum Command {
     Snapshot,
+    Defaults,
     Select {
         profile: Option<Id>,
     },
@@ -43,6 +46,13 @@ pub enum Command {
     },
     Disconnect,
     Verify,
+    Speedtest {
+        profiles: Vec<Id>,
+        #[serde(default)]
+        by_connection_time: bool,
+        #[serde(default)]
+        metered: bool,
+    },
     CreateGroup {
         name: String,
     },
@@ -110,6 +120,7 @@ struct Active {
     mode: Mode,
     routing: Id,
     session: Session,
+    capture: Option<Tun>,
     health: Health,
     failures: usize,
     traffic: Arc<Traffic>,
@@ -140,7 +151,10 @@ enum FetchTarget {
 }
 
 enum Completion {
-    Started(u64, Result<Session, Failure>),
+    AuthorizingTun(u64),
+    ScanProgress(u64, u64, Progress),
+    ScanCompleted(u64, u64, ResultSet),
+    Started(u64, Result<(Session, Option<Tun>), Failure>),
     Exited(u64, Failure),
     Verified {
         check: u64,
@@ -171,18 +185,22 @@ pub struct Control {
     transition: Option<Transition>,
     exit_watch: Option<Task>,
     checking: Option<Task>,
+    manual_check: bool,
     next_check: Option<Instant>,
+    traffic_due: Option<Instant>,
     recover: Option<Instant>,
     recovery_attempts: usize,
     connection_error: Option<Failure>,
     fetches: HashMap<u64, (FetchTarget, Task)>,
     attempted_refresh: HashMap<Id, i64>,
     archive: Option<Task>,
+    scan: Option<(Task, BTreeMap<Id, Value>)>,
     preview: Option<(Id, State)>,
     health_by_profile: HashMap<Id, bool>,
     closing: usize,
-    cleanup: mpsc::UnboundedSender<()>,
-    cleaned: mpsc::UnboundedReceiver<()>,
+    closing_tun: usize,
+    cleanup: mpsc::UnboundedSender<bool>,
+    cleaned: mpsc::UnboundedReceiver<bool>,
 }
 
 impl Control {
@@ -208,16 +226,20 @@ impl Control {
             transition: None,
             exit_watch: None,
             checking: None,
+            manual_check: false,
             next_check: None,
+            traffic_due: None,
             recover: Some(Instant::now()),
             recovery_attempts: 0,
             connection_error: None,
             fetches: HashMap::new(),
             attempted_refresh: HashMap::new(),
             archive: None,
+            scan: None,
             preview: None,
             health_by_profile: HashMap::new(),
             closing: 0,
+            closing_tun: 0,
             cleanup,
             cleaned,
         }
@@ -246,8 +268,11 @@ impl Control {
                     let reply = match response {
                         Ok(data) => json!({"reply":request.id,"ok":true,"data":data}),
                         Err(error) => {
-                            let error = error.downcast_ref::<Failure>().cloned().unwrap_or_else(|| operation_failure(Stage::Validation, error.to_string()));
-                            json!({"reply":request.id,"ok":false,"failure":error})
+                            let mut failure = error.downcast_ref::<Failure>().cloned().unwrap_or_else(|| operation_failure(Stage::Validation, error.to_string()));
+                            if let Some(syntax) = error.downcast_ref::<crate::routing::SyntaxError>() {
+                                failure.line = Some(syntax.line);
+                            }
+                            json!({"reply":request.id,"ok":false,"failure":failure})
                         }
                     };
                     self.emit(reply).await;
@@ -259,11 +284,16 @@ impl Control {
                     self.change_network(network).await;
                 }
                 Some(completion) = self.rx.recv() => self.complete(completion).await,
-                Some(()) = self.cleaned.recv() => {
+                Some(tun) = self.cleaned.recv() => {
                     self.closing -= 1;
+                    if tun { self.closing_tun -= 1; }
                     self.connection().await;
                 }
                 _ = deadline(self.next_check) => self.start_check().await,
+                _ = deadline(self.traffic_due) => {
+                    let _ = self.save_traffic();
+                    self.traffic_due = Some(Instant::now() + Duration::from_secs(30));
+                }
                 _ = deadline(self.recover) => self.recover().await,
                 _ = deadline(auto.as_ref().map(|(when, _)| *when)) => {
                     if let Some((_, source)) = auto {
@@ -276,6 +306,7 @@ impl Control {
         self.checking.take();
         self.fetches.clear();
         self.archive.take();
+        self.scan.take();
         let _ = self.save_traffic();
         self.drop_active();
         let _ = tokio::time::timeout(Duration::from_secs(2), async {
@@ -314,7 +345,7 @@ impl Control {
     }
 
     fn connection_json(&self) -> Value {
-        let active = self.active.as_ref().map(|active| {
+        let active = self.active.as_ref().filter(|active| !active.session.stopped()).map(|active| {
             let until = self.next_check.map(|when| when.saturating_duration_since(Instant::now()).as_millis());
             json!({"session":active.epoch,"profile":active.profile,"core":active.session.core,"mode":active.mode,
                 "routing":active.routing,"health":active.health,"checking":self.checking.is_some(),"check_in_ms":until,
@@ -355,13 +386,19 @@ impl Control {
                 "advertised_interval_secs":source.advertised_interval_secs})
         }).collect();
         json!({"revision":state.revision,"connection":self.connection_json(),"settings":state.settings,"groups":state.groups,"sources":sources,
-            "profiles":profiles,"routing":state.routing,"rules":state.rules,"measurements":state.measurements,"scan_coverage":state.scan_coverage,
+            "profiles":profiles,"routing":state.routing,"rules":state.rules,"scan_coverage":state.scan_coverage,"scan_outcomes":state.scan_outcomes,"ranks":self.ranks(),
+            "scan":self.scan.as_ref().map(|(task,_)| task.id),
             "ui":state.ui,"user_agent":state.settings.identity.user_agent(http::happ_day())})
     }
 
     async fn command(&mut self, command: Command) -> Result<Value> {
         match command {
             Command::Snapshot => return Ok(self.snapshot()),
+            Command::Defaults => {
+                let mut defaults = Settings::default();
+                defaults.identity.hwid = self.store.state.settings.identity.hwid.clone();
+                return Ok(serde_json::to_value(defaults)?);
+            }
             Command::Select { profile } => {
                 ensure!(
                     profile
@@ -409,8 +446,8 @@ impl Control {
                 state.intent.requested = false;
                 self.collect_traffic(&mut state);
                 self.store.commit(state)?;
-                self.reset_traffic();
                 self.stop_transition(false).await?;
+                self.stop_check(Failure::cancelled()).await;
                 self.drop_active();
                 self.recover = None;
                 self.connection_error = None;
@@ -424,6 +461,23 @@ impl Control {
                 if self.checking.is_none() {
                     self.start_check().await;
                 }
+                let check = self.checking.as_ref().context("verification stopped")?.id;
+                if !self.manual_check {
+                    self.manual_check = true;
+                    self.emit(json!({"event":"operation","operation":check,"phase":"verifying"}))
+                        .await;
+                }
+                return Ok(json!({"operation":check}));
+            }
+            Command::Speedtest {
+                profiles,
+                by_connection_time,
+                metered,
+            } => {
+                let operation = self
+                    .start_scan(profiles, by_connection_time, metered)
+                    .await?;
+                return Ok(json!({"operation":operation}));
             }
             Command::CreateGroup { name } => {
                 ensure!(!name.trim().is_empty(), "expected a group name");
@@ -574,7 +628,7 @@ impl Control {
                     return Err(error);
                 }
                 if verify_changed && self.active.is_some() {
-                    self.checking.take();
+                    self.stop_check(Failure::cancelled()).await;
                     self.active.as_mut().unwrap().health = Health::Checking;
                     self.start_check().await;
                 }
@@ -604,7 +658,13 @@ impl Control {
                     .filter(|entry| entry.group == group && entry.source.is_none())
                     .map(|entry| &entry.profile)
                     .collect();
-                return Ok(json!({"subscription_urls":urls,"manual_profiles":profiles}));
+                let links: Vec<_> = profiles
+                    .iter()
+                    .filter_map(|profile| profile.original_link.as_ref())
+                    .collect();
+                return Ok(
+                    json!({"subscription_urls":urls,"manual_profiles":profiles,"profile_links":links}),
+                );
             }
             Command::Export { path } => {
                 let id = self.start_archive(path, false).await?;
@@ -675,19 +735,52 @@ impl Control {
         let tx = self.completed.clone();
         let runner = self.runner.clone();
         let online = self.network.online();
+        let interface = self.network.interface.clone();
+        let tun = intent.mode == Mode::Tun;
+        let bypass = tun
+            || self.closing_tun != 0
+            || self
+                .active
+                .as_ref()
+                .is_some_and(|active| active.capture.is_some());
+        let need_capture = tun
+            && !self
+                .active
+                .as_ref()
+                .is_some_and(|active| active.capture.is_some());
+        let proxy = self.proxy.endpoint;
+        if need_capture {
+            self.stop_scan(Failure::new(
+                Scope::Network,
+                Stage::TunSetup,
+                Cause::NetworkChanged,
+                "network capture is changing",
+            ))
+            .await;
+        }
         let handle = tokio::spawn(async move {
-            let result = if !online {
-                Err(network_failure(false))
-            } else if intent.mode == Mode::Tun {
-                Err(Failure::new(
-                    Scope::Client,
-                    Stage::TunSetup,
-                    Cause::StartFailed,
-                    "TUN platform helper is unavailable",
-                ))
-            } else {
-                runner.start(&profile, core, &policy, None).await
-            };
+            let result = async {
+                if !online {
+                    return Err(network_failure(false));
+                }
+                let session = runner
+                    .start(
+                        &profile,
+                        core,
+                        &policy,
+                        if bypass { interface.as_deref() } else { None },
+                    )
+                    .await?;
+                let capture = if need_capture {
+                    let _ = tx.send(Completion::AuthorizingTun(id)).await;
+                    let interface = interface.expect("online interface");
+                    Some(Tun::start(proxy, interface).await?)
+                } else {
+                    None
+                };
+                Ok((session, capture))
+            }
+            .await;
             let _ = tx.send(Completion::Started(id, result)).await;
         });
         self.transition = Some(Transition {
@@ -699,7 +792,7 @@ impl Control {
         });
         if announce {
             self.emit(
-                json!({"event":"operation","operation":id,"phase":"starting_core","core":core}),
+                json!({"event":"operation","operation":id,"phase":"starting_core","core":core,"tun":need_capture}),
             )
             .await;
         }
@@ -709,6 +802,10 @@ impl Control {
 
     async fn recover(&mut self) {
         self.recover = None;
+        if self.closing_tun != 0 && self.store.state.intent.mode == Mode::Tun {
+            self.recover = Some(Instant::now() + Duration::from_secs(1));
+            return;
+        }
         if self.store.state.intent.requested
             && self.active.is_none()
             && self.transition.is_none()
@@ -730,43 +827,52 @@ impl Control {
     }
 
     fn schedule_recovery(&mut self, failure: Failure) {
+        let awaiting_authorization = failure.cause == Cause::AuthorizationRequired;
         self.connection_error = Some(failure);
         self.recovery_attempts = self.recovery_attempts.saturating_add(1);
-        self.recover = (self.store.state.intent.requested && self.network.online())
-            .then(|| Instant::now() + retry_delay(self.recovery_attempts));
+        self.recover =
+            (self.store.state.intent.requested && self.network.online() && !awaiting_authorization)
+                .then(|| Instant::now() + retry_delay(self.recovery_attempts));
     }
 
-    fn collect_traffic(&self, state: &mut State) {
+    fn collect_traffic(&self, state: &mut State) -> (u64, u64) {
         if let Some(active) = &self.active
             && let Some(entry) = state
                 .profiles
                 .iter_mut()
                 .find(|entry| entry.id == active.profile)
         {
-            entry.rx = entry
-                .rx
-                .saturating_add(active.traffic.rx.load(Ordering::Relaxed));
-            entry.tx = entry
-                .tx
-                .saturating_add(active.traffic.tx.load(Ordering::Relaxed));
+            let rx = active.traffic.rx.load(Ordering::Relaxed);
+            let tx = active.traffic.tx.load(Ordering::Relaxed);
+            entry.rx = entry.rx.saturating_add(rx);
+            entry.tx = entry.tx.saturating_add(tx);
+            return (rx, tx);
         }
-    }
-
-    fn reset_traffic(&self) {
-        if let Some(active) = &self.active {
-            active.traffic.rx.store(0, Ordering::Relaxed);
-            active.traffic.tx.store(0, Ordering::Relaxed);
-        }
+        (0, 0)
     }
 
     fn save_traffic(&mut self) -> Result<()> {
-        if self.active.is_some() {
+        if let Some(active) = &self.active {
             let mut state = self.store.state.clone();
-            self.collect_traffic(&mut state);
-            self.store.commit(state)?;
-            self.reset_traffic();
+            let (rx, tx) = self.collect_traffic(&mut state);
+            if rx != 0 || tx != 0 {
+                self.store.commit(state)?;
+                active.traffic.rx.fetch_sub(rx, Ordering::Relaxed);
+                active.traffic.tx.fetch_sub(tx, Ordering::Relaxed);
+            }
         }
         Ok(())
+    }
+
+    async fn stop_check(&mut self, cause: Failure) {
+        if let Some(task) = self.checking.take()
+            && self.manual_check
+        {
+            let id = task.id;
+            drop(task);
+            self.outcome(id, Err(cause)).await;
+        }
+        self.manual_check = false;
     }
 
     fn drop_active(&mut self) {
@@ -774,20 +880,36 @@ impl Control {
         self.exit_watch.take();
         self.checking.take();
         self.next_check = None;
-        if let Some(active) = self.active.take() {
-            let mut ended = active.session.death();
+        self.traffic_due = None;
+        if let Some(mut active) = self.active.take() {
+            if let Some(capture) = active.capture.take() {
+                let ended = capture.death();
+                drop(capture);
+                self.track_cleanup(ended, true);
+            }
+            let ended = active.session.death();
             drop(active);
-            self.closing += 1;
-            let tx = self.cleanup.clone();
-            tokio::spawn(async move {
-                let _ = ended.wait_for(Option::is_some).await;
-                let _ = tx.send(());
-            });
+            self.track_cleanup(ended, false);
         }
+    }
+
+    fn track_cleanup(&mut self, mut ended: watch::Receiver<Option<Failure>>, tun: bool) {
+        self.closing += 1;
+        if tun {
+            self.closing_tun += 1;
+        }
+        let tx = self.cleanup.clone();
+        tokio::spawn(async move {
+            let _ = ended.wait_for(Option::is_some).await;
+            let _ = tx.send(tun);
+        });
     }
 
     async fn change_network(&mut self, network: Network) {
         self.network = network;
+        self.stop_check(network_failure(self.network.online()))
+            .await;
+        self.stop_scan(network_failure(self.network.online())).await;
         self.health_by_profile.clear();
         let _ = self.stop_transition(false).await;
         let _ = self.save_traffic();
@@ -799,20 +921,40 @@ impl Control {
         self.connection().await;
     }
 
-    async fn activate(&mut self, epoch: u64, intent: Intent, routing: Id, session: Session) {
+    async fn activate(
+        &mut self,
+        epoch: u64,
+        intent: Intent,
+        routing: Id,
+        session: Session,
+        capture: Option<Tun>,
+    ) {
         let profile = intent.selected.expect("started a selected profile");
+        let capture = capture.or_else(|| {
+            if intent.mode == Mode::Tun {
+                self.active
+                    .as_mut()
+                    .and_then(|active| active.capture.take())
+            } else {
+                None
+            }
+        });
+        self.stop_check(Failure::cancelled()).await;
         self.drop_active();
         let tx = self.completed.clone();
         let mut ended = session.death();
+        let capture_ended = capture.as_ref().map(Tun::death);
         self.exit_watch = Some(Task {
             id: epoch,
             handle: tokio::spawn(async move {
-                let result = ended
-                    .wait_for(Option::is_some)
-                    .await
-                    .ok()
-                    .and_then(|value| value.clone())
-                    .unwrap_or_else(Failure::interrupted);
+                let result = tokio::select! {
+                    result = ended.wait_for(Option::is_some) => result.ok().and_then(|value| value.clone()).unwrap_or_else(Failure::interrupted),
+                    result = async {
+                        if let Some(mut capture) = capture_ended {
+                            capture.wait_for(Option::is_some).await.ok().and_then(|value|value.clone()).unwrap_or_else(Failure::interrupted)
+                        } else { std::future::pending().await }
+                    } => result,
+                };
                 let _ = tx.send(Completion::Exited(epoch, result)).await;
             }),
         });
@@ -828,12 +970,14 @@ impl Control {
             mode: intent.mode,
             routing,
             session,
+            capture,
             health: Health::Checking,
             failures: 0,
             traffic,
         });
         self.connection_error = None;
         self.recovery_attempts = 0;
+        self.traffic_due = Some(Instant::now() + Duration::from_secs(30));
         self.start_check().await;
     }
 
@@ -889,6 +1033,13 @@ impl Control {
             .as_ref()
             .is_err_and(|failure| failure.scope == Scope::Profile);
         let passed = result.is_ok();
+        let manual = std::mem::take(&mut self.manual_check);
+        let outcome = manual.then(|| {
+            result
+                .as_ref()
+                .map(|valid| json!(valid))
+                .map_err(Clone::clone)
+        });
         active.health = match result {
             Ok(result) => {
                 active.failures = 0;
@@ -904,6 +1055,9 @@ impl Control {
         }
         self.next_check = Some(Instant::now() + retry_delay(active.failures));
         self.connection().await;
+        if let Some(outcome) = outcome {
+            self.outcome(check, outcome).await;
+        }
         if profile_failure
             && self.transition.is_none()
             && self.store.state.intent.requested
@@ -1114,6 +1268,184 @@ impl Control {
         Ok(json!({"source":source,"rejected":rejected}))
     }
 
+    async fn start_scan(
+        &mut self,
+        profiles: Vec<Id>,
+        by_connection_time: bool,
+        metered: bool,
+    ) -> Result<u64> {
+        ensure!(!profiles.is_empty(), "select at least one profile");
+        if !self.network.online() {
+            return Err(network_failure(false).into());
+        }
+        let state = &self.store.state;
+        let entries: HashMap<_, _> = state
+            .profiles
+            .iter()
+            .map(|entry| (&entry.id, entry))
+            .collect();
+        let histories: HashMap<_, _> = state
+            .measurements
+            .iter()
+            .filter(|sample| {
+                sample.network == self.network.key
+                    && sample.endpoint == state.settings.speed_endpoint
+            })
+            .map(|sample| (&sample.profile, sample))
+            .collect();
+        let mut unique = HashSet::new();
+        let mut candidates = Vec::new();
+        for id in profiles {
+            if !unique.insert(id.clone()) {
+                continue;
+            }
+            let entry = entries.get(&id).context("unknown test profile")?;
+            let core = select(&entry.profile, state.settings.preferred_core)
+                .map_err(anyhow::Error::msg)?
+                .core;
+            let history = histories
+                .get(&id)
+                .filter(|sample| sample.core == core && sample.revision == entry.profile.revision())
+                .map(|sample| (*sample).clone());
+            candidates.push(Candidate {
+                id,
+                profile: entry.profile.clone(),
+                core,
+                history,
+            });
+        }
+        let capture_routing = self.closing_tun != 0
+            || self
+                .active
+                .as_ref()
+                .is_some_and(|active| active.mode == Mode::Tun)
+            || self
+                .transition
+                .as_ref()
+                .is_some_and(|pending| pending.intent.mode == Mode::Tun);
+        let plan = Plan {
+            runner: self.runner.clone(),
+            network: self.network.key.clone(),
+            endpoint: state.settings.speed_endpoint.clone(),
+            interface: capture_routing
+                .then(|| self.network.interface.clone())
+                .flatten(),
+            by_connection_time,
+            deep: state.settings.deep_scan,
+            metered: metered || self.network.metered,
+        };
+        let total = candidates.len();
+        self.stop_scan(Failure::cancelled()).await;
+        let generation = self.network.generation;
+        let id = self.next_id();
+        let tx = self.completed.clone();
+        let handle = tokio::spawn(async move {
+            let (progress, mut lines) = mpsc::channel(16);
+            let result = speed::scan(plan, candidates, progress);
+            tokio::pin!(result);
+            loop {
+                tokio::select! {
+                    Some(line) = lines.recv() => {
+                        if tx.send(Completion::ScanProgress(id,generation,line)).await.is_err() { return; }
+                    }
+                    result = &mut result => {
+                        while let Ok(line) = lines.try_recv() {
+                            if tx.send(Completion::ScanProgress(id,generation,line)).await.is_err() { return; }
+                        }
+                        let _ = tx.send(Completion::ScanCompleted(id,generation,result)).await;
+                        break;
+                    }
+                }
+            }
+        });
+        self.scan = Some((Task { id, handle }, BTreeMap::new()));
+        self.emit(json!({"event":"operation","operation":id,"phase":"scanning","total":total,"network_generation":generation})).await;
+        Ok(id)
+    }
+
+    async fn stop_scan(&mut self, failure: Failure) {
+        if let Some((task, _)) = self.scan.take() {
+            let id = task.id;
+            drop(task);
+            self.outcome(id, Err(failure)).await;
+        }
+    }
+
+    async fn publish_scan(&mut self, id: u64, result: ResultSet, outcomes: BTreeMap<Id, Value>) {
+        let mut state = self.store.state.clone();
+        for sample in result.samples {
+            state.measurements.retain(|old| {
+                !(old.profile == sample.profile
+                    && old.revision == sample.revision
+                    && old.core == sample.core
+                    && old.endpoint == sample.endpoint
+                    && old.network == sample.network)
+            });
+            state.measurements.push(sample);
+        }
+        let data = json!({"coverage":result.coverage});
+        state.scan_coverage = Some(result.coverage);
+        state.scan_outcomes = outcomes;
+        let status = match self.store.commit(state) {
+            Ok(()) => {
+                self.changed("measurements").await;
+                if let Some(failure) = result.failure {
+                    self.emit(json!({"event":"operation","operation":id,"phase":"failed","failure":failure,"data":data})).await;
+                    return;
+                }
+                Ok(data)
+            }
+            Err(_) => Err(io_failure(
+                Stage::Publication,
+                "could not publish scan results",
+            )),
+        };
+        self.outcome(id, status).await;
+    }
+
+    fn ranks(&self) -> Vec<Value> {
+        let state = &self.store.state;
+        let entries: HashMap<_, _> = state
+            .profiles
+            .iter()
+            .map(|entry| (&entry.id, entry))
+            .collect();
+        let mut samples: Vec<_> = state
+            .measurements
+            .iter()
+            .filter(|sample| {
+                sample.network == self.network.key
+                    && sample.endpoint == state.settings.speed_endpoint
+                    && entries.get(&sample.profile).is_some_and(|entry| {
+                        let actual = self
+                            .active
+                            .as_ref()
+                            .filter(|active| active.profile == entry.id)
+                            .map(|active| active.session.core);
+                        let core = actual.or_else(|| {
+                            select(&entry.profile, state.settings.preferred_core)
+                                .ok()
+                                .map(|choice| choice.core)
+                        });
+                        core == Some(sample.core) && entry.profile.revision() == sample.revision
+                    })
+            })
+            .map(|sample| (speed::estimate(sample), sample))
+            .collect();
+        samples.sort_by_key(|(estimate, _)| *estimate);
+        let mut ranks = Vec::new();
+        let mut previous = 0;
+        for group in samples.chunk_by(|(left, _), (right, _)| left == right) {
+            let place = (2 * previous + group.len() + 1) as f64 / 2.0;
+            for (estimate, sample) in group {
+                ranks.push(json!({"profile":sample.profile,"place":place,"estimated_ms":estimate.millis(),
+                    "headers_us":sample.headers_us,"mbps":8.0 * sample.bytes as f64 / sample.body_us as f64}));
+            }
+            previous += group.len();
+        }
+        ranks
+    }
+
     async fn start_archive(&mut self, path: PathBuf, preview: bool) -> Result<u64> {
         ensure!(
             self.archive.is_none(),
@@ -1123,6 +1455,7 @@ impl Control {
         let id = self.next_id();
         let tx = self.completed.clone();
         if !preview {
+            self.store.validate_archive_destination(&path)?;
             self.save_traffic()?;
         }
         let state = (!preview).then(|| self.store.state.clone());
@@ -1160,12 +1493,14 @@ impl Control {
         let enabled = state.settings.autostart;
         self.store.commit(state)?;
         self.stop_transition(false).await?;
+        self.stop_check(Failure::cancelled()).await;
         self.drop_active();
         let pending: Vec<_> = self.fetches.drain().map(|(id, _)| id).collect();
         for id in pending {
             self.outcome(id, Err(Failure::cancelled())).await;
         }
         self.archive.take();
+        self.stop_scan(Failure::cancelled()).await;
         self.attempted_refresh.clear();
         self.health_by_profile.clear();
         self.recovery_attempts = 0;
@@ -1190,6 +1525,24 @@ impl Control {
                 self.recover = Some(Instant::now());
             }
             self.connection().await;
+        } else if self.manual_check
+            && self
+                .checking
+                .as_ref()
+                .is_some_and(|task| task.id == operation)
+        {
+            self.stop_check(Failure::cancelled()).await;
+            self.next_check = self
+                .active
+                .as_ref()
+                .map(|active| Instant::now() + retry_delay(active.failures));
+            self.connection().await;
+        } else if self
+            .scan
+            .as_ref()
+            .is_some_and(|(task, _)| task.id == operation)
+        {
+            self.stop_scan(Failure::cancelled()).await;
         } else if self.fetches.remove(&operation).is_some() {
             self.outcome(operation, Err(Failure::cancelled())).await;
         } else if self
@@ -1207,6 +1560,42 @@ impl Control {
 
     async fn complete(&mut self, completion: Completion) {
         match completion {
+            Completion::AuthorizingTun(id) => {
+                if self
+                    .transition
+                    .as_ref()
+                    .is_some_and(|pending| pending.task.id == id)
+                {
+                    self.emit(
+                        json!({"event":"operation","operation":id,"phase":"authorizing_tun"}),
+                    )
+                    .await;
+                }
+            }
+            Completion::ScanProgress(id, generation, progress) => {
+                if generation != self.network.generation {
+                    return;
+                }
+                let Some((task, outcomes)) = &mut self.scan else {
+                    return;
+                };
+                if task.id != id {
+                    return;
+                }
+                if let Ok(value) = serde_json::to_value(&progress) {
+                    outcomes.insert(progress.profile, value.clone());
+                    self.emit(json!({"event":"scan_progress","operation":id,"network_generation":generation,"result":value})).await;
+                }
+            }
+            Completion::ScanCompleted(id, generation, result) => {
+                if generation != self.network.generation
+                    || self.scan.as_ref().is_none_or(|(task, _)| task.id != id)
+                {
+                    return;
+                }
+                let (_, outcomes) = self.scan.take().unwrap();
+                self.publish_scan(id, result, outcomes).await;
+            }
             Completion::Started(id, result) => {
                 if !self
                     .transition
@@ -1217,7 +1606,7 @@ impl Control {
                 }
                 let pending = self.transition.take().unwrap();
                 let result = match result {
-                    Ok(session) if !session.stopped() => {
+                    Ok((session, capture)) if !session.stopped() => {
                         let mut state = self.store.state.clone();
                         state.intent = pending.intent.clone();
                         state.routing = pending.routing.clone();
@@ -1229,6 +1618,7 @@ impl Control {
                                     pending.intent.clone(),
                                     pending.routing.clone(),
                                     session,
+                                    capture,
                                 )
                                 .await;
                                 self.changed("connection").await;
@@ -1267,6 +1657,7 @@ impl Control {
                     .is_some_and(|active| active.epoch == epoch)
                 {
                     let _ = self.save_traffic();
+                    self.stop_check(failure.clone()).await;
                     self.drop_active();
                     self.schedule_recovery(failure);
                     self.connection().await;
@@ -1372,4 +1763,25 @@ pub fn network_failure(changed: bool) -> Failure {
         )
     };
     Failure::new(Scope::Network, Stage::Setup, cause, message)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::time::advance;
+
+    #[tokio::test(start_paused = true)]
+    async fn verification_delay_schedule_reaches_cap_and_restarts_after_success() {
+        let expected = [1, 1, 1, 2, 4, 8, 16, 30, 30, 30, 30, 1];
+        let failures = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 0, 1];
+        for (failures, seconds) in failures.into_iter().zip(expected) {
+            let time = Instant::now();
+            let check = tokio::spawn(deadline(Some(time + retry_delay(failures))));
+            advance(Duration::from_secs(seconds) - Duration::from_millis(1)).await;
+            assert!(!check.is_finished());
+            advance(Duration::from_millis(1)).await;
+            check.await.unwrap();
+            assert_eq!(time.elapsed(), Duration::from_secs(seconds));
+        }
+    }
 }

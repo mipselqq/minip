@@ -18,6 +18,7 @@ pub struct Network {
     pub interface: Option<String>,
     pub generation: u64,
     pub suspended: bool,
+    pub metered: bool,
 }
 
 impl Network {
@@ -55,15 +56,72 @@ pub async fn snapshot() -> Network {
         .filter(|item| item["temporary"] != true)
         .map(|item| (&item["local"], &item["prefixlen"]))
         .collect();
+    let (connection, access_point, metered) = if let Some(interface) = &interface {
+        network_details(interface).await
+    } else {
+        (String::new(), String::new(), false)
+    };
     let machine = std::fs::read_to_string("/etc/machine-id").unwrap_or_default();
     let key = digest(
-        &serde_json::to_vec(&(machine, &interface, path, addresses)).expect("network identity"),
+        &serde_json::to_vec(&(
+            machine,
+            &interface,
+            path,
+            addresses,
+            connection,
+            access_point,
+        ))
+        .expect("network identity"),
     );
     Network {
         key,
         interface,
+        metered,
         ..Network::default()
     }
+}
+
+async fn network_details(interface: &str) -> (String, String, bool) {
+    let args = [
+        "-g",
+        "GENERAL.CON-UUID,GENERAL.METERED",
+        "device",
+        "show",
+        interface,
+    ];
+    let wifi_args = ["dev", interface, "link"];
+    let details = platform_output("/usr/bin/nmcli", &args);
+    let wifi = platform_output("/usr/bin/iw", &wifi_args);
+    let (details, wifi) = tokio::join!(details, wifi);
+    let mut fields = details.lines();
+    let connection = fields.next().unwrap_or_default().into();
+    let metered = fields.next().is_some_and(|field| field.starts_with("yes"));
+    let access_point = wifi
+        .lines()
+        .find_map(|line| line.strip_prefix("Connected to "))
+        .and_then(|line| line.split_whitespace().next())
+        .unwrap_or_default()
+        .to_owned();
+    (connection, access_point, metered)
+}
+
+async fn platform_output(program: &str, args: &[&str]) -> String {
+    let mut command = owned_command(Path::new(program));
+    let result = tokio::time::timeout(
+        Duration::from_secs(2),
+        command
+            .args(args)
+            .env("LC_ALL", "C")
+            .stderr(Stdio::null())
+            .output(),
+    )
+    .await;
+    result
+        .ok()
+        .and_then(Result::ok)
+        .filter(|output| output.status.success())
+        .and_then(|output| String::from_utf8(output.stdout).ok())
+        .unwrap_or_default()
 }
 
 async fn ip_json(args: &[&str]) -> Vec<Value> {
@@ -136,7 +194,10 @@ pub fn monitor(initial: Network) -> (watch::Receiver<Network>, tokio::task::Join
                 snapshot().await
             };
             network.suspended = suspended;
-            if current.suspended != suspended || current.key != network.key {
+            if current.suspended != suspended
+                || current.key != network.key
+                || current.metered != network.metered
+            {
                 network.generation = current.generation + 1;
                 sender.send_replace(network);
             }

@@ -27,6 +27,7 @@ pub enum Stage {
 #[serde(rename_all = "snake_case")]
 pub enum Cause {
     MissingCore,
+    AuthorizationRequired,
     StartFailed,
     ProcessExited,
     HostNetworkUnavailable,
@@ -47,6 +48,8 @@ pub struct Failure {
     pub stage: Stage,
     pub cause: Cause,
     pub message: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub line: Option<usize>,
 }
 
 impl Failure {
@@ -56,6 +59,7 @@ impl Failure {
             stage,
             cause,
             message: message.into(),
+            line: None,
         }
     }
 

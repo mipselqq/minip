@@ -169,6 +169,14 @@ async fn verify_one(client: &Client, probe: &Probe, index: usize) -> Result<Veri
         )
     })?;
     let (response, elapsed) = headers(client.get(url), HTTP_TIMEOUT, Scope::Profile).await?;
+    if response.status() == StatusCode::SERVICE_UNAVAILABLE {
+        return Err(Failure::new(
+            Scope::Service,
+            Stage::Validation,
+            Cause::HttpStatus,
+            "the HTTPS verification endpoint reported HTTP 503",
+        ));
+    }
     check_status(response.status(), Scope::Profile)?;
     let body = bytes(response, MAX_PROBE, HTTP_TIMEOUT, Scope::Profile).await?;
     let ip = expecting(&probe.expect, &body).ok_or_else(|| {
@@ -221,8 +229,30 @@ pub async fn subscription(
     let client = client(gateway, Some(identity))?;
     let mut target = subscription_url(url).map_err(|_| invalid())?;
     let origin = target.origin();
+    let decode = |value: &str| {
+        percent_encoding::percent_decode_str(value)
+            .decode_utf8()
+            .map(|value| value.into_owned())
+            .map_err(|_| invalid())
+    };
+    let auth = if !target.username().is_empty() || target.password().is_some() {
+        let auth = (
+            decode(target.username())?,
+            target.password().map(decode).transpose()?,
+        );
+        target.set_username("").map_err(|_| invalid())?;
+        target.set_password(None).map_err(|_| invalid())?;
+        Some(auth)
+    } else {
+        None
+    };
     for _ in 0..=10 {
         let mut request = client.get(target.clone());
+        if target.origin() == origin
+            && let Some((username, password)) = &auth
+        {
+            request = request.basic_auth(username, password.as_deref());
+        }
         if identity.device_headers && target.origin() == origin {
             for (key, value) in [
                 ("x-hwid", &identity.hwid),
@@ -241,7 +271,10 @@ pub async fn subscription(
                 .and_then(|value| value.to_str().ok())
                 .ok_or_else(invalid)?;
             let next: Url = target.join(location).map_err(|_| invalid())?;
-            if target.scheme() == "https" && next.scheme() != "https" {
+            if (target.scheme() == "https" && next.scheme() != "https")
+                || !next.username().is_empty()
+                || next.password().is_some()
+            {
                 return Err(invalid());
             }
             target = subscription_url(next.as_str()).map_err(|_| invalid())?;

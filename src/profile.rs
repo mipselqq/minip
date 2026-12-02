@@ -10,6 +10,8 @@ use url::Url;
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Profile {
     pub name: String,
+    #[serde(default)]
+    pub original_link: Option<String>,
     pub config: Configuration,
 }
 
@@ -185,6 +187,7 @@ fn native(core: Core, outbound: Value, name: Option<&str>) -> Result<Profile, &'
         return Err("expected a server object");
     }
     Ok(Profile {
+        original_link: None,
         name: name
             .or(outbound["tag"].as_str())
             .unwrap_or("Imported server")
@@ -203,8 +206,11 @@ fn decoded(input: &str) -> Result<String, &'static str> {
 pub fn parse_link(input: &str) -> Result<Profile, &'static str> {
     let (scheme, payload) = input.split_once("://").ok_or("expected a server link")?;
     if scheme == "vmess" && !payload.contains('@') {
-        return vmess(payload);
+        let mut profile = vmess(payload)?;
+        profile.original_link = Some(input.to_owned());
+        return Ok(profile);
     }
+    let original_link = Some(input.to_owned());
     let normalized;
     let input = if scheme == "ss" {
         normalized = normalize_ss(payload)?;
@@ -217,13 +223,19 @@ pub fn parse_link(input: &str) -> Result<Profile, &'static str> {
         "ss" => "shadowsocks",
         "hy2" => "hysteria2",
         "socks5" => "socks",
+        "http-proxy" => "http",
+        "https-proxy" => "https",
         other => other,
     };
-    let host = url.host_str().ok_or("missing server address")?.to_owned();
+    let host = match url.host().ok_or("missing server address")? {
+        url::Host::Ipv6(address) => address.to_string(),
+        host => host.to_string(),
+    };
     let port = url
         .port()
         .or(match protocol {
-            "hysteria2" | "trojan" | "https" => Some(443),
+            "hysteria2" | "trojan" | "https" | "anytls" => Some(443),
+            "http" => Some(80),
             _ => None,
         })
         .filter(|port| *port != 0)
@@ -250,6 +262,7 @@ pub fn parse_link(input: &str) -> Result<Profile, &'static str> {
         password = secret.to_owned();
     }
     Ok(Profile {
+        original_link,
         name: url
             .fragment()
             .map(decoded)
@@ -353,6 +366,7 @@ fn vmess(payload: &str) -> Result<Profile, &'static str> {
         .unwrap_or(&host)
         .to_owned();
     Ok(Profile {
+        original_link: None,
         name,
         config: Configuration::Share(Share {
             protocol: "vmess".into(),
