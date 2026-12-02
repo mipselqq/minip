@@ -38,6 +38,10 @@ function readable(color, surface, fallback, minimum) {
     return blend(color, fallback, high)
 }
 
+function selectionSurface(base, accent) {
+    return blend(base, accent, 0.24)
+}
+
 function selectionText(foreground, background, fallback) {
     return readable(foreground, luminance(background), fallback, 4.5)
 }

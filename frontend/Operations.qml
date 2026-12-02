@@ -4,6 +4,7 @@ import QtQuick.Layouts
 
 ColumnLayout {
     id: pane
+    property bool foreground: true
     property var running: ({})
     property var finished: ({})
     property var cancelRequests: ({})
@@ -12,6 +13,8 @@ ColumnLayout {
     signal previewReady(var data)
     signal problem(string text)
     signal settled(var operation)
+
+    onForegroundChanged: if (foreground && rejections.length) rejectionDialog.open()
 
     function phaseText(phase) {
         switch (phase) {
@@ -105,7 +108,7 @@ ColumnLayout {
     function reportRejections(data) {
         if (!data || !data.rejected || data.rejected.length === 0) return
         rejections = rejections.concat(data.rejected)
-        rejectionDialog.open()
+        if (foreground) rejectionDialog.open()
     }
 
     function cancel(id) {
@@ -146,7 +149,7 @@ ColumnLayout {
         Layout.preferredHeight: Math.min(contentHeight, 100)
         visible: count > 0
         clip: true
-        model: Object.values(pane.running)
+        model: pane.foreground ? Object.values(pane.running) : []
         boundsBehavior: Flickable.StopAtBounds
         ScrollBar.vertical: ScrollBar { policy: ScrollBar.AsNeeded }
 

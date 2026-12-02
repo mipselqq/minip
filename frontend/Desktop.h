@@ -1,5 +1,6 @@
 #pragma once
 
+#include <QHash>
 #include <QSystemTrayIcon>
 #include <QVariantList>
 
@@ -48,6 +49,8 @@ private:
     class QMenu *m_policyMenu;
     bool m_trayAvailable;
     QVariantList m_rules;
+    QHash<QString, QString> m_profileNames;
+    QString m_appliedOverride;
     QString m_applied;
     QString m_marker;
     bool m_iconValid = false;

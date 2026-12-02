@@ -31,11 +31,24 @@ Desktop::Desktop(Backend &backend, QObject *parent)
         updateTray();
     });
     connect(&m_backend, &Backend::stateChanged, this, [this] {
-        const auto rules = m_backend.state().value("rules").toList();
+        m_appliedOverride.clear();
+        const auto state = m_backend.state();
+        const auto profiles = state.value("profiles").toList();
+        m_profileNames.clear();
+        m_profileNames.reserve(profiles.size());
+        for (const auto &row : profiles) {
+            const auto profile = row.toMap();
+            m_profileNames.insert(profile.value("id").toString(), profile.value("name").toString());
+        }
+        const auto rules = state.value("rules").toList();
         if (m_rules != rules) {
             m_rules = rules;
             emit policiesChanged();
         }
+        updateTray();
+    });
+    connect(&m_backend, &Backend::routingApplied, this, [this](const QString &route) {
+        m_appliedOverride = route;
         updateTray();
     });
     connect(&m_backend, &Backend::readyChanged, this, &Desktop::updateTray);
@@ -121,7 +134,7 @@ QString Desktop::appliedPolicy() const
     const auto active = m_backend.connection().value("active").toMap();
     if (!active.isEmpty())
         return active.value("routing").toString();
-    return m_backend.state().value("routing").toString();
+    return m_appliedOverride.isEmpty() ? m_backend.state().value("routing").toString() : m_appliedOverride;
 }
 
 QString Desktop::explain(const QVariantMap &failure) const
@@ -153,17 +166,7 @@ void Desktop::updateTray()
     }
     const auto connection = m_backend.connection();
     const auto active = connection.value("active").toMap();
-    QString name;
-    const auto rows = m_backend.state().value("profiles").toList();
-    for (const auto &row : rows) {
-        if (active.isEmpty())
-            break;
-        const auto profile = row.toMap();
-        if (profile.value("id") == active.value("profile")) {
-            name = profile.value("name").toString();
-            break;
-        }
-    }
+    const QString name = m_profileNames.value(active.value("profile").toString());
     QString text = active.isEmpty() ? status() : healthTip();
     const QString phase = connection.value("phase").toString();
     if (!active.isEmpty() && phase == "starting")

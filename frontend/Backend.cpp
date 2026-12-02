@@ -3,17 +3,63 @@
 #include <QApplication>
 #include <QClipboard>
 #include <QDateTime>
+#include <QJsonArray>
 #include <QJsonDocument>
 #include <QUrl>
 #include <cerrno>
 #include <fcntl.h>
 #include <unistd.h>
+#include <utility>
+
+namespace {
+QString activityLabel(const QString &command)
+{
+    static const QHash<QString, const char *> labels {
+        {"connect", QT_TRANSLATE_NOOP("Backend", "Connect")},
+        {"disconnect", QT_TRANSLATE_NOOP("Backend", "Disconnect")},
+        {"verify", QT_TRANSLATE_NOOP("Backend", "Verify connection")},
+        {"create_group", QT_TRANSLATE_NOOP("Backend", "Create group")},
+        {"reorder_groups", QT_TRANSLATE_NOOP("Backend", "Reorder groups")},
+        {"paste", QT_TRANSLATE_NOOP("Backend", "Import profiles and subscriptions")},
+        {"add_subscription", QT_TRANSLATE_NOOP("Backend", "Add subscription")},
+        {"refresh", QT_TRANSLATE_NOOP("Backend", "Refresh subscription")},
+        {"apply_routing", QT_TRANSLATE_NOOP("Backend", "Apply routing policy")},
+        {"save_routing", QT_TRANSLATE_NOOP("Backend", "Save routing policy")},
+        {"apply_settings", QT_TRANSLATE_NOOP("Backend", "Apply settings")},
+        {"speedtest", QT_TRANSLATE_NOOP("Backend", "Speedtest")},
+        {"export", QT_TRANSLATE_NOOP("Backend", "Export application state")},
+        {"preview_import", QT_TRANSLATE_NOOP("Backend", "Read application archive")},
+        {"import", QT_TRANSLATE_NOOP("Backend", "Replace application state")},
+        {"cancel", QT_TRANSLATE_NOOP("Backend", "Cancel operation")}
+    };
+    const char *label = labels.value(command, nullptr);
+    return label ? QCoreApplication::translate("Backend", label) : QString();
+}
+
+QString operationPhase(const QString &phase)
+{
+    static const QHash<QString, const char *> phases {
+        {"starting_core", QT_TRANSLATE_NOOP("Backend", "Starting VPN core")},
+        {"authorizing_tun", QT_TRANSLATE_NOOP("Backend", "Requesting TUN authorization")},
+        {"verifying", QT_TRANSLATE_NOOP("Backend", "Checking connectivity")},
+        {"fetching", QT_TRANSLATE_NOOP("Backend", "Fetching subscription")},
+        {"scanning", QT_TRANSLATE_NOOP("Backend", "Scanning profiles")},
+        {"reading_archive", QT_TRANSLATE_NOOP("Backend", "Reading application archive")},
+        {"writing_archive", QT_TRANSLATE_NOOP("Backend", "Writing application archive")},
+        {"completed", QT_TRANSLATE_NOOP("Backend", "Completed")},
+        {"failed", QT_TRANSLATE_NOOP("Backend", "Failed")},
+        {"cancelled", QT_TRANSLATE_NOOP("Backend", "Cancelled")}
+    };
+    const char *label = phases.value(phase, nullptr);
+    return label ? QCoreApplication::translate("Backend", label) : QString();
+}
+}
 
 Backend::Backend(QObject *parent) : QObject(parent)
 {
     m_snapshotTimer.setSingleShot(true);
     m_snapshotTimer.setInterval(80);
-    connect(&m_snapshotTimer, &QTimer::timeout, this, &Backend::requestSnapshot);
+    connect(&m_snapshotTimer, &QTimer::timeout, this, [this] { requestSnapshot(); });
     m_deadline.setSingleShot(true);
     connect(&m_deadline, &QTimer::timeout, this, [this] {
         if (!m_stopping)
@@ -59,6 +105,13 @@ Backend::~Backend()
 
 void Backend::start()
 {
+    m_coreCursor = m_coreMissed = m_coreDropped = 0;
+    m_coreLogRequest = 0;
+    m_coreLogsEnabled = false;
+    m_coreLogProblem.clear();
+    m_coreLog.clear();
+    emit coreLogStatusChanged();
+    m_applicationLog.append(tr("Starting VPN backend"));
     if (!openOutput()) {
         loseBackend(tr("Could not open the VPN backend communication channel."));
         return;
@@ -78,8 +131,78 @@ int Backend::request(const QString &command, const QVariantMap &fields)
     message.insert("id", id);
     message.insert("command", command);
     m_requests.insert(id, command);
+    if (command == "apply_routing")
+        m_requestedRoutes.insert(id, fields.value("route").toString());
+    const QString activity = activityLabel(command);
+    if (!activity.isEmpty())
+        m_applicationLog.append(tr("Requested: %1").arg(activity));
     m_process.write(QJsonDocument(message).toJson(QJsonDocument::Compact) + '\n');
     return id;
+}
+
+void Backend::setForeground(bool foreground)
+{
+    if (foreground == m_foreground)
+        return;
+
+    m_foreground = foreground;
+    if (!foreground) {
+        m_snapshotTimer.stop();
+        m_snapshotDirty = true;
+        if (m_snapshot && m_haveSnapshot)
+            m_discardSnapshot = true;
+    }
+    emit foregroundChanged();
+    if (foreground && m_ready && !m_snapshot)
+        requestSnapshot();
+}
+
+void Backend::setCoreLogsEnabled(bool enabled)
+{
+    m_coreLog.setPresent(enabled);
+    if (enabled == m_coreLogsEnabled)
+        return;
+
+    m_coreLogsEnabled = enabled && m_ready && m_capabilities.value("core_logs").toBool();
+    m_coreLogProblem.clear();
+    emit coreLogStatusChanged();
+    if (!m_ready || !m_capabilities.value("core_logs").toBool())
+        return;
+
+    QVariantMap fields{{"enabled", m_coreLogsEnabled}};
+    if (m_coreLogsEnabled)
+        fields.insert("after", m_coreCursor);
+    m_coreLogRequest = request("subscribe_core_logs", fields);
+}
+
+void Backend::receiveCoreLogs(const QJsonObject &batch)
+{
+    if (!m_coreLogsEnabled)
+        return;
+
+    const qint64 previousCursor = m_coreCursor;
+    QList<QVariantMap> entries;
+    const auto incoming = batch.value("entries").toArray();
+    entries.reserve(incoming.size());
+    for (const auto &value : incoming) {
+        const auto row = value.toObject();
+        const qint64 sequence = row.value("sequence").toInteger();
+        if (sequence <= m_coreCursor)
+            continue;
+        m_coreCursor = sequence;
+        entries.append(row.toVariantMap());
+    }
+    const auto cursor = batch.value("cursor").toInteger();
+    m_coreCursor = qMax(m_coreCursor, cursor);
+    const qint64 missed = m_coreCursor > previousCursor ? qMax<qint64>(0, batch.value("missed").toInteger()) : 0;
+    const qint64 dropped = batch.value("dropped_total").toInteger();
+    if (missed || dropped > m_coreDropped) {
+        m_coreLog.noteGap();
+        m_coreMissed += missed;
+        m_coreDropped = qMax(m_coreDropped, dropped);
+        emit coreLogStatusChanged();
+    }
+    m_coreLog.appendBatch(std::move(entries));
 }
 
 void Backend::shutdown(bool restart)
@@ -233,8 +356,15 @@ void Backend::handle(const QJsonObject &message)
         m_deadline.stop();
         m_ready = true;
         m_proxy = message.value("proxy").toString();
-        m_capabilities = message.value("capabilities").toObject().toVariantMap();
-        requestSnapshot();
+        const auto capabilities = message.value("capabilities");
+        m_capabilities = capabilities.toObject().toVariantMap();
+        for (const auto &capability : capabilities.toArray()) {
+            const QString name = capability.toString();
+            if (!name.isEmpty())
+                m_capabilities.insert(name, true);
+        }
+        m_applicationLog.append(tr("VPN backend ready"));
+        requestSnapshot(true);
         emit readyChanged();
         return;
     }
@@ -245,19 +375,67 @@ void Backend::handle(const QJsonObject &message)
         if (command.isEmpty())
             return;
         const bool ok = message.value("ok").toBool();
+        if (command == "subscribe_core_logs") {
+            if (id == m_coreLogRequest && !ok && m_coreLogsEnabled) {
+                m_coreLogsEnabled = false;
+                m_coreLogProblem = failureText(message.value("failure").toObject().toVariantMap());
+                if (m_coreLogProblem.isEmpty())
+                    m_coreLogProblem = tr("Could not subscribe to core logs.");
+                emit coreLogStatusChanged();
+            }
+            emit reply(id, command, ok, {}, {});
+            return;
+        }
         const QVariant data = message.value("data").toVariant();
         if (id == m_snapshot) {
             m_snapshot = 0;
-            if (ok) {
+            const bool discarded = std::exchange(m_discardSnapshot, false);
+            if (ok && !discarded) {
+                m_haveSnapshot = true;
                 m_state = data.toMap();
                 setConnection(m_state.value("connection").toMap());
                 emit stateChanged();
             }
-            if (m_snapshotDirty && !m_snapshotTimer.isActive())
+            if (m_foreground && m_snapshotDirty && !m_snapshotTimer.isActive())
                 m_snapshotTimer.start();
+            if (discarded)
+                return;
         }
-        emit reply(id, command, ok, data, message.value("failure").toObject().toVariantMap());
+        if (command == "apply_routing") {
+            const QString route = m_requestedRoutes.take(id);
+            if (ok && !data.toMap().contains("operation"))
+                emit routingApplied(route);
+        }
+        const QString activity = activityLabel(command);
+        const auto failure = message.value("failure").toObject().toVariantMap();
+        if (!activity.isEmpty()) {
+            if (!ok) {
+                m_applicationLog.append(tr("%1 failed · %2").arg(activity, failureText(failure)), "error");
+            } else if (data.toMap().contains("operation") || data.toMap().contains("operations")) {
+                m_applicationLog.append(tr("Accepted: %1").arg(activity));
+            } else {
+                m_applicationLog.append(tr("Completed: %1").arg(activity));
+            }
+        }
+        emit reply(id, command, ok, data, failure);
         return;
+    }
+
+    if (name == "core_logs") {
+        receiveCoreLogs(message.value("data").toObject());
+        return;
+    }
+    if (name == "operation") {
+        const auto phase = operationPhase(message.value("phase").toString());
+        if (!phase.isEmpty()) {
+            const auto detail = failureText(message.value("failure").toObject().toVariantMap());
+            m_applicationLog.append(detail.isEmpty()
+                ? tr("Operation %1 · %2").arg(message.value("operation").toInteger()).arg(phase)
+                : tr("Operation %1 · %2 · %3").arg(message.value("operation").toInteger()).arg(phase, detail),
+                message.value("phase").toString() == "failed" ? "error" : "info");
+        }
+    } else if (name == "diagnostic") {
+        m_applicationLog.append(failureText(message.value("failure").toObject().toVariantMap()), "error");
     }
 
     bool refresh = name == "state_changed";
@@ -267,12 +445,12 @@ void Backend::handle(const QJsonObject &message)
         const auto newSession = next.value("active").toMap().value("session");
         refresh = next.value("network") != m_connection.value("network") || oldSession != newSession;
         setConnection(next);
-    } else if (!name.isEmpty() && !refresh) {
+    } else if (!name.isEmpty() && !refresh && (m_foreground || name != "scan_progress")) {
         emit eventReceived(name, message.toVariantMap());
     }
     if (refresh) {
         m_snapshotDirty = true;
-        if (!m_snapshot && !m_snapshotTimer.isActive())
+        if (m_foreground && !m_snapshot && !m_snapshotTimer.isActive())
             m_snapshotTimer.start();
     }
 }
@@ -281,7 +459,17 @@ void Backend::setConnection(const QVariantMap &connection)
 {
     if (m_connection == connection)
         return;
+    const QString previous = statusText(m_connection);
     m_connection = connection;
+    const QString current = statusText(m_connection);
+    if (!connection.isEmpty() && previous != current) {
+        const auto active = connection.value("active").toMap();
+        const auto health = active.value("health").toMap().value("state").toString();
+        const bool failed = health == "verification_failed" || !connection.value("failure").toMap().isEmpty();
+        const auto phase = connection.value("phase").toString();
+        const bool recovering = phase == "recovering" || phase == "waiting_for_network";
+        m_applicationLog.append(current, failed ? "error" : recovering ? "warn" : "info");
+    }
     emit connectionChanged();
 }
 
@@ -290,19 +478,25 @@ void Backend::loseBackend(const QString &message)
     if (m_lost)
         return;
     m_lost = true;
+    m_coreLogsEnabled = false;
     m_ready = false;
     m_proxy.clear();
     m_capabilities.clear();
     m_requests.clear();
+    m_requestedRoutes.clear();
     m_snapshotTimer.stop();
     setConnection({});
     emit readyChanged();
-    if (!m_stopping)
+    if (!m_stopping) {
+        m_applicationLog.append(message, "error");
         emit unavailable(message);
+    }
 }
 
-void Backend::requestSnapshot()
+void Backend::requestSnapshot(bool initial)
 {
+    if ((!m_foreground && !initial) || m_snapshot)
+        return;
     m_snapshotDirty = false;
     m_snapshot = request("snapshot");
 }

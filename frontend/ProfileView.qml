@@ -6,6 +6,8 @@ import "MeasurementColors.js" as Colors
 Item {
     id: view
     property var groups: backend.state.groups || []
+    property bool foreground: true
+    property alias trafficOpen: traffic.visible
     property string sidebarGroup: ""
     property string focusedGroup: ""
     property string currentId: ""
@@ -34,7 +36,6 @@ Item {
     signal groupMenu(string group)
     signal activation(string profile)
     signal focusedProfileChanged(string profile)
-    signal pasteRequested(string group)
 
     function cellWidth(column) {
         return widths[column] + (column === 3 ? Math.max(0, table.width - scrollbarGutter - baseWidth) : 0)
@@ -125,6 +126,12 @@ Item {
         groupSelectedAll = true
     }
 
+    function escapeTable() {
+        sidebarGroup = ""
+        groupSelectedAll = false
+        hideFilters()
+    }
+
     function groupClicked(group) {
         sidebarGroup = group
         if (!profileTable.grouped) return
@@ -170,7 +177,7 @@ Item {
         const profile = id ? profileTable.profile(id) : null
         currentId = profile && profile.id ? id : ""
         focusedGroup = profile && profile.group ? profile.group : ""
-        sidebarGroup = focusedGroup
+        sidebarGroup = ""
         rangeAnchor = currentId
         groupSelectedAll = false
         choose(currentId ? [currentId] : [])
@@ -228,13 +235,6 @@ Item {
             boundsBehavior: Flickable.StopAtBounds
 
             ScrollBar.vertical: ScrollBar { policy: ScrollBar.AsNeeded }
-            Keys.onPressed: function(event) {
-                if (event.matches(StandardKey.Paste)) {
-                    event.accepted = true
-                    view.pasteRequested(view.sidebarGroup)
-                }
-            }
-
             delegate: ItemDelegate {
                 id: groupItem
                 required property var modelData
@@ -242,18 +242,28 @@ Item {
                 height: view.rowHeight
                 text: modelData.name
                 highlighted: view.sidebarGroup === modelData.id
+                readonly property color selection: Colors.selectionSurface(palette.base, palette.highlight)
                 icon.name: modelData.managed_by ? "folder-download" : "folder"
                 onClicked: view.groupClicked(modelData.id)
                 Keys.onMenuPressed: view.groupMenu(modelData.id)
                 ToolTip.visible: hovered && groupLabel.truncated
                 ToolTip.text: text
+                background: Rectangle {
+                    color: groupItem.highlighted ? groupItem.selection : groupItem.hovered
+                        ? Colors.blend(groupItem.palette.window, groupItem.palette.highlight, 0.10)
+                        : "transparent"
+                    border.color: groupItem.palette.highlight
+                    border.width: groupItem.visualFocus ? 1 : 0
+                }
                 contentItem: Label {
                     id: groupLabel
                     text: groupItem.text
                     textFormat: Text.PlainText
                     elide: Text.ElideRight
                     verticalAlignment: Text.AlignVCenter
-                    color: groupItem.highlighted ? palette.highlightedText : palette.text
+                    color: groupItem.highlighted
+                        ? Colors.selectionText(palette.text, groupItem.selection, palette.highlightedText)
+                        : palette.text
                 }
                 TapHandler {
                     acceptedButtons: Qt.RightButton
@@ -382,7 +392,7 @@ Item {
                             Accessible.name: qsTr("Filter %1").arg(modelData)
                             text: view.filters[index] || ""
                             onTextEdited: view.editFilter(index, text)
-                            Keys.onEscapePressed: view.hideFilters()
+                            Keys.onEscapePressed: view.escapeTable()
                         }
                     }
                 }
@@ -404,6 +414,36 @@ Item {
                 contentWidth: Math.max(view.baseWidth + view.scrollbarGutter, width)
                 currentIndex: -1
                 keyNavigationEnabled: false
+                maximumFlickVelocity: 0
+
+                function scrollPixels(event) {
+                    if (event.phase === Qt.ScrollMomentum) return
+                    const precise = !!(event.pixelDelta.x || event.pixelDelta.y)
+                    const units = precise ? event.pixelDelta : event.angleDelta
+                    const scale = precise ? 1 : Qt.styleHints.wheelScrollLines * view.rowHeight / 120
+                    let dx = units.x
+                    let dy = units.y
+                    if (event.modifiers & Qt.ShiftModifier && !dx) {
+                        dx = dy
+                        dy = 0
+                    }
+                    contentX = Math.max(originX, Math.min(originX + Math.max(0, contentWidth - width),
+                                                           contentX - dx * scale))
+                    contentY = Math.max(originY, Math.min(originY + Math.max(0, contentHeight - height),
+                                                           contentY - dy * scale))
+                }
+
+                WheelHandler {
+                    target: null
+                    acceptedDevices: PointerDevice.Mouse | PointerDevice.TouchPad
+                    onWheel: event => table.scrollPixels(event)
+                }
+                WheelHandler {
+                    target: null
+                    orientation: Qt.Horizontal
+                    acceptedDevices: PointerDevice.Mouse | PointerDevice.TouchPad
+                    onWheel: event => table.scrollPixels(event)
+                }
 
                 ScrollBar.vertical: ScrollBar {
                     id: tableScroll
@@ -412,16 +452,9 @@ Item {
                 ScrollBar.horizontal: ScrollBar { policy: ScrollBar.AsNeeded }
 
                 Keys.onPressed: function(event) {
-                    if (event.matches(StandardKey.Paste)) {
-                        event.accepted = true
-                        view.pasteRequested(profileTable.grouped ? view.focusedGroup || view.sidebarGroup
-                                                               : view.sidebarGroup || view.focusedGroup)
-                    } else if (event.matches(StandardKey.SelectAll)) {
+                    if (event.matches(StandardKey.SelectAll)) {
                         event.accepted = true
                         if (!event.isAutoRepeat) view.selectAll()
-                    } else if (event.key === Qt.Key_Escape && view.filtersVisible) {
-                        event.accepted = true
-                        view.hideFilters()
                     } else if (event.key === Qt.Key_Up || event.key === Qt.Key_Down) {
                         event.accepted = true
                         const direction = event.key === Qt.Key_Up ? -1 : 1
@@ -461,10 +494,11 @@ Item {
                                                           && backend.connection.active.profile === profileId
                     readonly property bool showMarker: activeProfile && desktop.marker !== ""
                     readonly property color foreground: highlighted
-                        ? Colors.selectionText(palette.highlightedText, palette.highlight, palette.text)
+                        ? Colors.selectionText(palette.text, surface, palette.highlightedText)
                         : groupHeader ? palette.windowText : palette.text
                     readonly property color stripe: index % 2 ? palette.alternateBase : palette.base
-                    readonly property color surface: highlighted ? palette.highlight : groupHeader ? palette.window
+                    readonly property color surface: highlighted ? Colors.selectionSurface(stripe, palette.highlight)
+                        : groupHeader ? palette.window
                         : hovered ? Colors.blend(stripe, palette.highlight, 0.10) : stripe
                     width: table.contentWidth
                     height: view.rowHeight
@@ -570,7 +604,7 @@ Item {
                         Rectangle {
                             anchors.fill: parent
                             color: "transparent"
-                            border.color: row.highlighted ? row.foreground : row.palette.highlight
+                            border.color: row.palette.highlight
                             visible: !row.groupHeader && table.activeFocus && view.currentId === row.profileId
                         }
                     }
@@ -581,6 +615,13 @@ Item {
                     visible: table.count === 0
                     text: qsTr("No matching profiles")
                 }
+            }
+            ConnectionDrawer {
+                id: traffic
+                visible: false
+                Layout.fillWidth: true
+                Layout.preferredHeight: Math.min(290, Math.max(148, view.height * 0.43))
+                activeWindow: view.foreground
             }
         }
     }

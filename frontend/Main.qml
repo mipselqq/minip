@@ -32,6 +32,9 @@ ApplicationWindow {
     property string menuGroup: ""
     property var importPreview: ({})
     property string problem: ""
+    readonly property bool foreground: visible && visibility !== Window.Minimized && visibility !== Window.Hidden
+    readonly property bool canUseTableShortcut: !(Overlay.overlay && Overlay.overlay.visible) && !archive.visible
+        && (!activeFocusItem || activeFocusItem.cursorPosition === undefined || activeFocusItem.readOnly === true)
 
     function activate(profile) {
         if (!backend.ready || !profile) return
@@ -50,7 +53,7 @@ ApplicationWindow {
         if (!loadedUi || !backend.ready) return
         const previous = backend.state.ui || {}
         const value = Object.assign({}, previous, {grouped: profileTable.grouped})
-        if (visibility === Window.Windowed || visibility === Window.Hidden) {
+        if (visibility === Window.Windowed || visibility === Window.Hidden || visibility === Window.Minimized) {
             value.width = width
             value.height = height
         }
@@ -70,13 +73,28 @@ ApplicationWindow {
     }
 
     function paste(group) {
+        if (!backend.ready) return
+        const text = backend.clipboard()
+        if (!text.trim()) return
+        if (!group) {
+            importClipboard(text)
+            return
+        }
         const item = currentGroup(group)
         if (!item || item.managed_by) {
             problem = qsTr("Select a manual group before pasting profiles or subscription URLs.")
             return
         }
-        const text = backend.clipboard()
-        if (text.trim()) backend.request("paste", {group: group, text: text})
+        backend.request("paste", {group: group, text: text})
+    }
+
+    function importClipboard(text) {
+        if (!text.trim()) return
+        const lines = text.split("\n").map(line => line.trim()).filter(line => line.length > 0)
+        if (lines.length === 1 && /^https?:\/\/[^\s]+$/i.test(lines[0]))
+            subscriptionDialog.edit("", lines[0])
+        else
+            clipboardDialog.edit(text, lines.every(line => /^https?:\/\/[^\s]+$/i.test(line)) ? lines : [])
     }
 
     function share(group, kind) {
@@ -99,14 +117,27 @@ ApplicationWindow {
     onClosing: function(event) {
         event.accepted = false
         if (desktop.trayAvailable) {
+            rememberLayout.stop()
             saveUi()
             hide()
         } else {
             closeApplication(false)
         }
     }
-    onWidthChanged: if (loadedUi) rememberLayout.restart()
-    onHeightChanged: if (loadedUi) rememberLayout.restart()
+    onWidthChanged: if (loadedUi && foreground) rememberLayout.restart()
+    onHeightChanged: if (loadedUi && foreground) rememberLayout.restart()
+    onForegroundChanged: syncForeground()
+    Component.onCompleted: syncForeground()
+
+    function syncForeground() {
+        if (!foreground && rememberLayout?.running) {
+            rememberLayout.stop()
+            saveUi()
+        }
+        backend.setForeground(foreground)
+        if (foreground && importPreview.token && !confirmation.visible)
+            confirmation.open()
+    }
 
     Timer {
         id: rememberLayout
@@ -116,7 +147,7 @@ ApplicationWindow {
 
     Connections {
         target: profileTable
-        function onGroupedChanged() { if (window.loadedUi) rememberLayout.restart() }
+        function onGroupedChanged() { if (window.loadedUi && window.foreground) rememberLayout.restart() }
         function onScanProgress(operation, reported, total) {
             operations.observe({operation: operation, reported: reported, total: total})
         }
@@ -125,7 +156,8 @@ ApplicationWindow {
     Connections {
         target: desktop
         function onShowWindow() {
-            window.show()
+            if (window.visibility === Window.Minimized) window.showNormal()
+            else window.show()
             window.raise()
             window.requestActivate()
         }
@@ -151,6 +183,7 @@ ApplicationWindow {
             window.problem = message
             window.settingsRequest = 0
             window.pendingSettings = null
+            clipboardDialog.unavailable(message)
             operations.lost()
         }
         function onReply(id, command, ok, data, failure) {
@@ -164,6 +197,8 @@ ApplicationWindow {
                 if (ok) window.settingsDefaults = data
                 return
             }
+            if (command === "session_traffic" || command === "subscribe_core_logs") return
+            if (clipboardDialog.handleReply(id, command, ok, data, failure)) return
             operations.cancelReply(id, ok)
             if (id === window.shareRequest) {
                 window.shareRequest = 0
@@ -192,7 +227,7 @@ ApplicationWindow {
             }
             if (!ok) {
                 window.problem = desktop.explain(failure) || qsTr("The backend rejected the request.")
-                if (!window.visible && command === "apply_routing")
+                if (!window.foreground && command === "apply_routing")
                     desktop.notify(qsTr("Routing policy could not be applied"), window.problem)
                 return
             }
@@ -219,10 +254,22 @@ ApplicationWindow {
     Shortcut {
         sequence: "/"
         autoRepeat: false
-        enabled: !(Overlay.overlay && Overlay.overlay.visible) && !archive.visible
-                 && (!window.activeFocusItem || window.activeFocusItem.cursorPosition === undefined
-                     || window.activeFocusItem.readOnly === true)
+        enabled: window.canUseTableShortcut
         onActivated: profiles.showFilters()
+    }
+
+    Shortcut {
+        sequences: [StandardKey.Paste]
+        autoRepeat: false
+        enabled: window.canUseTableShortcut && backend.ready
+        onActivated: window.paste(profiles.sidebarGroup)
+    }
+
+    Shortcut {
+        sequence: "Esc"
+        autoRepeat: false
+        enabled: window.canUseTableShortcut && (profiles.filtersVisible || profiles.sidebarGroup !== "")
+        onActivated: profiles.escapeTable()
     }
 
     header: ToolBar {
@@ -240,6 +287,7 @@ ApplicationWindow {
                     id: addMenu
                     y: parent.height
                     MenuItem { text: qsTr("Add Subscription…"); onTriggered: subscriptionDialog.edit("") }
+                    MenuItem { text: qsTr("Import from Clipboard…"); onTriggered: window.paste("") }
                     MenuItem { text: qsTr("Create Manual Group…"); onTriggered: groupDialog.edit() }
                 }
             }
@@ -382,6 +430,7 @@ ApplicationWindow {
     ProfileView {
         id: profiles
         objectName: "profiles"
+        foreground: window.foreground
         anchors.fill: parent
         onActivation: profile => window.activate(profile)
         onFocusedProfileChanged: function(profile) {
@@ -397,7 +446,6 @@ ApplicationWindow {
             window.menuGroup = group
             groupMenu.popup()
         }
-        onPasteRequested: group => window.paste(group)
     }
 
     footer: ToolBar {
@@ -441,6 +489,16 @@ ApplicationWindow {
                     onClicked: backend.request("connect", {profile: window.intent.selected, mode: "tun"})
                 }
                 ToolButton {
+                    text: qsTr("Diagnostics")
+                    icon.name: "network-workgroup"
+                    checkable: true
+                    checked: profiles.trafficOpen
+                    onClicked: {
+                        profiles.trafficOpen = !profiles.trafficOpen
+                        checked = Qt.binding(() => profiles.trafficOpen)
+                    }
+                }
+                ToolButton {
                     text: qsTr("Verify now")
                     enabled: backend.ready && !!window.active.profile && !window.active.checking
                     onClicked: backend.request("verify")
@@ -463,14 +521,15 @@ ApplicationWindow {
             Operations {
                 id: operations
                 objectName: "operations"
+                foreground: window.foreground
                 Layout.fillWidth: true
                 onProblem: function(text) {
                     window.problem = text
-                    if (!window.visible) desktop.notify(qsTr("minip"), text)
+                    if (!window.foreground) desktop.notify(qsTr("minip"), text)
                 }
                 onPreviewReady: function(data) {
                     window.importPreview = data
-                    confirmation.open()
+                    if (window.foreground) confirmation.open()
                 }
             }
         }
@@ -567,9 +626,9 @@ ApplicationWindow {
         title: qsTr("Add Subscription")
         modal: true
         standardButtons: Dialog.Ok | Dialog.Cancel
-        function edit(id) {
+        function edit(id, initial) {
             group = id
-            url.clear()
+            url.text = initial || ""
             open()
             url.forceActiveFocus()
         }
@@ -587,6 +646,112 @@ ApplicationWindow {
             url.clear()
         }
         onRejected: url.clear()
+    }
+
+    Dialog {
+        id: clipboardDialog
+        objectName: "clipboardImport"
+        anchors.centerIn: parent
+        width: Math.min(460, window.width - 30)
+        title: qsTr("Import from Clipboard")
+        modal: true
+        closePolicy: request ? Popup.NoAutoClose : Popup.CloseOnEscape
+        property int request: 0
+        property string importedText: ""
+        property string target: ""
+        property var urls: []
+        property string detail: ""
+
+        function edit(text, standaloneUrls) {
+            importedText = text
+            urls = standaloneUrls
+            target = ""
+            detail = ""
+            importGroupName.text = qsTr("Imported profiles")
+            open()
+            if (!urls.length) importGroupName.forceActiveFocus()
+        }
+
+        function submit() {
+            if (urls.length) {
+                for (const address of urls)
+                    backend.request("add_subscription", {url: address})
+                close()
+            } else if (target) {
+                request = backend.request("paste", {group: target, text: importedText})
+            } else if (importGroupName.text.trim()) {
+                request = backend.request("create_group", {name: importGroupName.text.trim()})
+            }
+        }
+
+        function handleReply(id, command, ok, data, failure) {
+            if (!request || request !== id) return false
+            request = 0
+            if (!ok) {
+                detail = desktop.explain(failure) || qsTr("Import failed")
+                return true
+            }
+            if (command === "create_group") {
+                target = data.group
+                submit()
+            } else {
+                operations.acknowledged(command, data)
+                close()
+            }
+            return true
+        }
+
+        function unavailable(message) {
+            if (!request) return
+            request = 0
+            detail = message
+        }
+
+        onClosed: {
+            importedText = ""
+            urls = []
+        }
+
+        contentItem: ColumnLayout {
+            Label {
+                Layout.fillWidth: true
+                wrapMode: Text.Wrap
+                text: clipboardDialog.urls.length
+                    ? qsTr("Add %1 subscriptions as separate groups?").arg(clipboardDialog.urls.length)
+                    : qsTr("Import the clipboard into a new manual group.")
+            }
+            TextField {
+                id: importGroupName
+                Layout.fillWidth: true
+                visible: !clipboardDialog.urls.length
+                enabled: !clipboardDialog.request && !clipboardDialog.target
+                placeholderText: qsTr("Group name")
+                onAccepted: if (enabled) clipboardDialog.submit()
+            }
+            Label {
+                Layout.fillWidth: true
+                visible: text.length > 0
+                text: clipboardDialog.detail
+                textFormat: Text.PlainText
+                wrapMode: Text.Wrap
+            }
+        }
+
+        footer: DialogButtonBox {
+            Button {
+                text: qsTr("Import")
+                enabled: backend.ready && !clipboardDialog.request
+                         && (clipboardDialog.urls.length > 0 || importGroupName.text.trim() !== "")
+                DialogButtonBox.buttonRole: DialogButtonBox.ActionRole
+                onClicked: clipboardDialog.submit()
+            }
+            Button {
+                text: qsTr("Cancel")
+                enabled: !clipboardDialog.request
+                DialogButtonBox.buttonRole: DialogButtonBox.RejectRole
+            }
+            onRejected: clipboardDialog.close()
+        }
     }
 
     Dialog {

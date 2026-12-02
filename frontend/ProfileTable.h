@@ -88,6 +88,7 @@ private:
     QHash<QString, int> m_groupEnds;
     QSet<QString> m_dirtyRows;
     bool m_fullRefresh = true;
+    bool m_waitingForForegroundSnapshot = false;
 
     Backend &m_backend;
     QList<Row> m_rows;

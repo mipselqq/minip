@@ -5,6 +5,7 @@
 #include <QtMath>
 #include <algorithm>
 #include <limits>
+#include <utility>
 
 namespace {
 enum Role { Header = Qt::UserRole + 1, ProfileId, GroupId, GroupName, Cells, Reason, Estimate, Missing, MeasurementTip, RateValue, HeadersValue };
@@ -69,15 +70,27 @@ ProfileTable::ProfileTable(Backend &backend, QObject *parent)
         if (m_scan && !m_scanPublishing)
             emit scanProgress(m_scan, m_provisional.size(), m_scanTotal);
     });
+    connect(&backend, &Backend::foregroundChanged, this, [this] {
+        if (!m_backend.foreground()) {
+            m_refreshTimer.stop();
+            m_waitingForForegroundSnapshot = true;
+        }
+    });
     connect(&backend, &Backend::stateChanged, this, [this] {
+        if (!m_backend.foreground())
+            return;
+        const bool resumed = std::exchange(m_waitingForForegroundSnapshot, false);
         m_refreshTimer.stop();
         m_ranksCurrent = true;
         if (m_scanPublishing) {
             clearScan();
             m_outcomesCurrent = true;
+        } else if (resumed && m_backend.state().contains("scan")
+                   && m_backend.state().value("scan").toLongLong() != m_scan) {
+            clearScan();
         }
         rebuild();
-        if (m_scan)
+        if (m_scan && !resumed)
             emit scanProgress(m_scan, m_provisional.size(), m_scanTotal);
     });
     connect(&backend, &Backend::eventReceived, this, &ProfileTable::processEvent);
@@ -104,7 +117,7 @@ ProfileTable::ProfileTable(Backend &backend, QObject *parent)
 
 void ProfileTable::scheduleRefresh()
 {
-    if (!m_refreshTimer.isActive())
+    if (m_backend.foreground() && !m_waitingForForegroundSnapshot && !m_refreshTimer.isActive())
         m_refreshTimer.start();
 }
 
@@ -142,7 +155,8 @@ void ProfileTable::processEvent(const QString &name, const QVariantMap &event)
             scheduleRefresh();
         return;
     }
-    if (name != "scan_progress" || !m_scan || operation != m_scan || m_scanPublishing
+    if (!m_backend.foreground() || name != "scan_progress" || !m_scan
+            || operation != m_scan || m_scanPublishing
             || event.value("network_generation") != m_generation)
         return;
 
@@ -496,6 +510,8 @@ bool ProfileTable::updateMeasurements()
 
 void ProfileTable::rebuild()
 {
+    if (!m_backend.foreground() || m_waitingForForegroundSnapshot)
+        return;
     m_fullRefresh = false;
     m_dirtyRows.clear();
     const auto state = m_backend.state();

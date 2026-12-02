@@ -42,12 +42,48 @@ state = dict(revision=1, connection=conn, groups=groups, profiles=profiles,
            dict(profile="p5", place=4, estimated_ms=5200.0, headers_us=400000, mbps=2.0)],
     scan_outcomes={}, ui={}, user_agent="Happ/mock")
 
-event("hello", protocol=1, proxy="127.0.0.1:10808", capabilities={"speedtest": True, "defaults": True})
+core_subscriptions = 0
+snapshots = 0
+background_batches = 0
+
+
+def core_entry(sequence, severity, message, source="active", instance="0a1b2c3d-test"):
+    return dict(sequence=sequence, timestamp="2026-12-03T08:13:27.410Z", core="sing_box", source=source,
+                stream="stderr", message=message, severity=severity, session=7, operation=7, instance=instance)
+
+
+def core_batch(entries, cursor, missed=0, dropped=0):
+    event("core_logs", data=dict(entries=entries, cursor=cursor, missed=missed, dropped_total=dropped))
+
+
+event("hello", protocol=1, proxy="127.0.0.1:10808", capabilities=["speedtest", "defaults", "session_traffic", "core_logs"])
 for line in sys.stdin:
     msg = json.loads(line)
     cmd = msg["command"]
     if cmd == "snapshot":
+        snapshots += 1
         reply(msg, state)
+    elif cmd == "test_counters":
+        reply(msg, {"snapshots": snapshots, "log_subscriptions": core_subscriptions})
+    elif cmd == "test_background":
+        background_batches += 1
+        profiles[background_batches - 1]["name"] = "Updated while away"
+        for domain in ["profiles", "routing", "settings"]:
+            changed(domain)
+        conn.update(phase="recovering", failure=None)
+        event("connection", connection=conn)
+        reply(msg, {"revision": state["revision"]})
+    elif cmd == "test_activity_burst":
+        diagnostic = dict(scope="operation", stage="validation", cause="invalid_input", message="Log test event")
+        for _ in range(540):
+            event("diagnostic", failure=diagnostic)
+        reply(msg)
+    elif cmd == "test_core_burst":
+        for start in range(6, 548, 32):
+            end = min(start + 32, 548)
+            core_batch([core_entry(sequence, "info", "retained event")
+                        for sequence in range(start, end)], end - 1, dropped=3)
+        reply(msg)
     elif cmd == "defaults":
         reply(msg, settings)
     elif cmd == "select":
@@ -60,6 +96,36 @@ for line in sys.stdin:
                 checking=True, health=dict(state="checking"), rx=4, tx=6))
         event("connection", connection=conn)
         reply(msg)
+    elif cmd == "subscribe_core_logs":
+        warning = core_entry(3, "warn", "<b>connection refused</b>")
+        informational = core_entry(4, "info", "ready")
+        late = core_entry(5, "debug", "old process cleanup", "test", "88336611-test")
+        if msg["enabled"]:
+            if core_subscriptions == 0:
+                assert msg["after"] == 0
+                core_batch([warning, informational], 4, missed=2)
+                core_batch([informational], 4, missed=2)
+                core_batch([], 4, dropped=3)
+            elif core_subscriptions == 1:
+                assert msg["after"] == 4
+                core_batch([informational, late], 5, dropped=3)
+            else:
+                assert msg["after"] in [5, 547]
+                core_batch([], msg["after"], dropped=3)
+            core_subscriptions += 1
+        else:
+            assert "after" not in msg
+            core_batch([late], 5, dropped=3)
+        reply(msg)
+    elif cmd == "session_traffic":
+        active = conn.get("active")
+        reply(msg, {
+            "session": active["session"],
+            "connections": [{"id": 1, "destination": "example.invalid:443", "route": "proxy", "transport": "tcp",
+                             "rx": 13024, "tx": 913},
+                            {"id": 2, "destination": "peer.invalid:80", "route": "direct", "transport": "tcp"}],
+            "proxy": {"ip": "192.0.2.1", "rx": 25600, "tx": 6144, "peak_rx_mbps": 7.5}
+        } if active else None)
     elif cmd == "verify":
         failure = dict(scope="service", stage="get_headers", cause="http_status", message="Controlled service unavailable")
         op(20, "verifying")
@@ -122,9 +188,18 @@ for line in sys.stdin:
         reply(msg)
     elif cmd == "save_routing":
         reply(msg, failure=dict(scope="operation", stage="validation", cause="invalid_input", line=2, message="Line 2: unknown directive"))
+    elif cmd == "create_group":
+        assert msg["name"] == "Imported profiles"
+        state["groups"] = state["groups"] + [{"id": "clipboard-test", "name": msg["name"]}]
+        changed("groups")
+        reply(msg, {"group": "clipboard-test"})
     elif cmd == "paste":
-        assert msg["group"] == "a"
-        reply(msg, {"rejected": [{"entry": 2, "reason": "Unsupported option"}], "operations": []})
+        if msg["text"] == "vless://synthetic":
+            assert msg["group"] == "clipboard-test"
+            reply(msg, {"rejected": [], "operations": []})
+        else:
+            assert msg["group"] == "a"
+            reply(msg, {"rejected": [{"entry": 2, "reason": "Unsupported option"}], "operations": []})
     elif cmd == "set_ui":
         state["ui"] = msg["value"]
         changed("ui")
