@@ -1,0 +1,373 @@
+import QtQuick
+import QtQuick.Controls
+import QtQuick.Layouts
+
+Dialog {
+    id: dialog
+    title: qsTr("Advanced Settings")
+
+    property var currentSettings: ({})
+    property var defaultSettings: ({})
+    property string happAgent: ""
+    property var draft: ({})
+    property int requestId: 0
+    property string error: ""
+    readonly property var identity: draft.identity || ({})
+    readonly property var defaultProbes: [
+        {url: "https://api64.ipify.org/", expect: {type: "ip"}},
+        {url: "https://api.ipify.org/?format=json", expect: {type: "json_ip", value: "ip"}}
+    ]
+
+    signal apply(var patch)
+    signal openArchive(bool save)
+
+    function edit() {
+        draft = Object.assign({}, currentSettings)
+        error = ""
+        requestId = 0
+        tabs.currentIndex = 0
+        open()
+    }
+
+    function update(key, value) {
+        const patch = {}
+        patch[key] = value
+        draft = Object.assign({}, draft, patch)
+    }
+
+    function updateIdentity(key, value) {
+        const patch = {}
+        patch[key] = value
+        update("identity", Object.assign({}, identity, patch))
+    }
+
+    function updateProbe(index, value) {
+        const probes = (draft.probes || []).slice()
+        if (value) probes[index] = Object.assign({}, probes[index], value)
+        else probes.splice(index, 1)
+        update("probes", probes)
+    }
+
+    function restore(keys, defaults) {
+        const advertised = defaultSettings
+        const patch = {}
+        for (const key of keys)
+            patch[key] = advertised[key] === undefined ? defaults[key] : advertised[key]
+        draft = Object.assign({}, draft, patch)
+    }
+
+    function acceptsReply(id) { return id !== 0 && id === requestId }
+
+    function handleReply(id, ok, failure) {
+        if (!acceptsReply(id)) return
+        requestId = 0
+        if (ok) close()
+        else error = desktop.explain(failure) || qsTr("Settings could not be applied.")
+    }
+
+    component ChoiceBox: ComboBox {
+        textRole: "name"
+        valueRole: "value"
+        property string value: ""
+        currentIndex: Math.max(0, indexOfValue(value))
+        onActivated: valueEdited(currentValue)
+        signal valueEdited(string value)
+    }
+
+    contentItem: ColumnLayout {
+        spacing: 8
+
+        TabBar {
+            id: tabs
+            Layout.fillWidth: true
+            TabButton { text: qsTr("General") }
+            TabButton { text: qsTr("Verification") }
+            TabButton { text: qsTr("Subscription Identity") }
+            TabButton { text: qsTr("Application State") }
+        }
+
+        StackLayout {
+            Layout.fillWidth: true
+            Layout.fillHeight: true
+            currentIndex: tabs.currentIndex
+            enabled: dialog.requestId === 0
+
+            ScrollView {
+                contentWidth: availableWidth
+                ColumnLayout {
+                    width: parent.width
+                    spacing: 8
+                    CheckBox {
+                        text: qsTr("Autostart")
+                        checked: !!dialog.draft.autostart
+                        onToggled: dialog.update("autostart", checked)
+                    }
+                    CheckBox {
+                        text: qsTr("Deep Scan")
+                        checked: !!dialog.draft.deep_scan
+                        onToggled: dialog.update("deep_scan", checked)
+                    }
+                    RowLayout {
+                        Label { text: qsTr("Preferred core") }
+                        ChoiceBox {
+                            value: dialog.draft.preferred_core || "xray"
+                            model: [{name: "Xray", value: "xray"}, {name: "sing-box", value: "sing_box"},
+                                    {name: "Mihomo", value: "mihomo"}]
+                            Accessible.name: qsTr("Preferred core")
+                            onValueEdited: value => dialog.update("preferred_core", value)
+                        }
+                    }
+                    Button {
+                        text: qsTr("Restore General Defaults")
+                        onClicked: dialog.restore(["autostart", "deep_scan", "preferred_core"],
+                                                   {autostart: false, deep_scan: false, preferred_core: "xray"})
+                    }
+
+                    CheckBox {
+                        text: qsTr("Refresh subscriptions automatically")
+                        checked: !!dialog.draft.auto_refresh
+                        onToggled: dialog.update("auto_refresh", checked)
+                    }
+                    CheckBox {
+                        text: qsTr("Honor the subscription’s advertised update interval")
+                        checked: !!dialog.draft.honor_source_interval
+                        onToggled: dialog.update("honor_source_interval", checked)
+                    }
+                    RowLayout {
+                        Label { text: qsTr("Subscription refresh interval (seconds)") }
+                        SpinBox {
+                            from: 60
+                            to: 31536000
+                            stepSize: 60
+                            editable: true
+                            value: dialog.draft.refresh_interval_secs || 3600
+                            onValueModified: dialog.update("refresh_interval_secs", value)
+                            Accessible.name: qsTr("Subscription refresh interval in seconds")
+                        }
+                    }
+                    Button {
+                        text: qsTr("Restore Subscription Defaults")
+                        onClicked: dialog.restore(["auto_refresh", "honor_source_interval", "refresh_interval_secs"],
+                                                   {auto_refresh: false, honor_source_interval: true, refresh_interval_secs: 3600})
+                    }
+                    RowLayout {
+                        Label { text: qsTr("Routing update interval (seconds)") }
+                        SpinBox {
+                            from: 60
+                            to: 31536000
+                            stepSize: 60
+                            editable: true
+                            value: dialog.draft.routing_interval_secs || 3600
+                            onValueModified: dialog.update("routing_interval_secs", value)
+                            Accessible.name: qsTr("Routing update interval in seconds")
+                        }
+                    }
+                    Button {
+                        text: qsTr("Restore Routing Defaults")
+                        onClicked: dialog.restore(["routing_interval_secs"], {routing_interval_secs: 3600})
+                    }
+                }
+            }
+
+            ScrollView {
+                contentWidth: availableWidth
+                ColumnLayout {
+                    width: parent.width
+                    spacing: 10
+                    Repeater {
+                        model: (dialog.draft.probes || []).length
+                        ColumnLayout {
+                            id: probe
+                            required property int index
+                            readonly property var value: dialog.draft.probes[index]
+                            Layout.fillWidth: true
+
+                            RowLayout {
+                                TextField {
+                                    Layout.fillWidth: true
+                                    placeholderText: qsTr("HTTPS verification service URL")
+                                    Accessible.name: qsTr("Verification service %1 URL").arg(probe.index + 1)
+                                    text: probe.value.url
+                                    onTextEdited: dialog.updateProbe(probe.index, {url: text})
+                                }
+                                Button {
+                                    text: qsTr("Remove")
+                                    enabled: dialog.draft.probes.length > 1
+                                    onClicked: dialog.updateProbe(probe.index, null)
+                                }
+                            }
+                            RowLayout {
+                                ChoiceBox {
+                                    id: expectation
+                                    value: probe.value.expect.type
+                                    model: [{name: qsTr("Plain IP address"), value: "ip"},
+                                            {name: qsTr("JSON IP field"), value: "json_ip"},
+                                            {name: qsTr("Exact response body"), value: "exact_body"}]
+                                    Accessible.name: qsTr("Expected response")
+                                    onValueEdited: value => dialog.updateProbe(probe.index, {
+                                        expect: value === "ip" ? {type: value} : {type: value, value: ""}
+                                    })
+                                }
+                                TextField {
+                                    Layout.fillWidth: true
+                                    visible: expectation.value !== "ip"
+                                    placeholderText: expectation.value === "json_ip" ? qsTr("IP field") : qsTr("Expected body")
+                                    Accessible.name: placeholderText
+                                    text: probe.value.expect.value || ""
+                                    onTextEdited: dialog.updateProbe(probe.index, {
+                                        expect: {type: expectation.value, value: text}
+                                    })
+                                }
+                            }
+                        }
+                    }
+                    RowLayout {
+                        Button {
+                            text: qsTr("Add Service")
+                            enabled: (dialog.draft.probes || []).length < 16
+                            onClicked: dialog.update("probes", (dialog.draft.probes || []).concat([
+                                {url: "", expect: {type: "ip"}}
+                            ]))
+                        }
+                        Button {
+                            text: qsTr("Restore Verification Defaults")
+                            onClicked: dialog.restore(["probes"], {probes: dialog.defaultProbes})
+                        }
+                    }
+                }
+            }
+
+            ScrollView {
+                contentWidth: availableWidth
+                ColumnLayout {
+                    width: parent.width
+                    spacing: 8
+                    RowLayout {
+                        Label { text: qsTr("Client identity") }
+                        ChoiceBox {
+                            value: dialog.identity.preset || "happ_linux"
+                            model: [{name: qsTr("Happ Desktop (Linux)"), value: "happ_linux"},
+                                    {name: qsTr("Custom"), value: "custom"}]
+                            Accessible.name: qsTr("Client identity")
+                            onValueEdited: value => dialog.updateIdentity("preset", value)
+                        }
+                    }
+                    TextField {
+                        visible: dialog.identity.preset === "custom"
+                        Layout.fillWidth: true
+                        placeholderText: qsTr("Custom User-Agent")
+                        Accessible.name: placeholderText
+                        text: dialog.identity.custom_user_agent || ""
+                        onTextEdited: dialog.updateIdentity("custom_user_agent", text)
+                    }
+                    Label {
+                        Layout.fillWidth: true
+                        wrapMode: Text.WrapAnywhere
+                        textFormat: Text.PlainText
+                        text: {
+                            const effective = dialog.identity.preset === "custom" ? dialog.identity.custom_user_agent
+                              : dialog.happAgent
+                            return effective ? qsTr("Effective User-Agent: %1").arg(effective)
+                                             : qsTr("The effective User-Agent appears after applying settings.")
+                        }
+                    }
+                    CheckBox {
+                        text: qsTr("Send device headers")
+                        checked: !!dialog.identity.device_headers
+                        onToggled: dialog.updateIdentity("device_headers", checked)
+                    }
+                    GridLayout {
+                        columns: 2
+                        Layout.fillWidth: true
+                        Repeater {
+                            model: [["hwid", qsTr("Hardware ID")], ["model", qsTr("Model")],
+                                    ["os", qsTr("Operating system")], ["os_version", qsTr("OS version")]]
+                            delegate: RowLayout {
+                                required property var modelData
+                                Layout.fillWidth: true
+                                Layout.columnSpan: 2
+                                Label { text: modelData[1]; Layout.preferredWidth: 130 }
+                                TextField {
+                                    Layout.fillWidth: true
+                                    Accessible.name: modelData[1]
+                                    text: dialog.identity[modelData[0]] || ""
+                                    onTextEdited: dialog.updateIdentity(modelData[0], text)
+                                }
+                            }
+                        }
+                        Label { text: qsTr("HTTP version") }
+                        ChoiceBox {
+                            value: dialog.identity.http || "auto"
+                            model: [{name: qsTr("Auto"), value: "auto"}, {name: "HTTP/1.1", value: "http1"},
+                                    {name: "HTTP/2", value: "http2"}]
+                            Accessible.name: qsTr("HTTP version")
+                            onValueEdited: value => dialog.updateIdentity("http", value)
+                        }
+                        Label { text: qsTr("TLS version") }
+                        ChoiceBox {
+                            value: dialog.identity.tls || "auto"
+                            model: [{name: qsTr("Auto"), value: "auto"}, {name: "TLS 1.2", value: "tls12"},
+                                    {name: "TLS 1.3", value: "tls13"}]
+                            Accessible.name: qsTr("TLS version")
+                            onValueEdited: value => dialog.updateIdentity("tls", value)
+                        }
+                    }
+                    Button {
+                        text: qsTr("Restore Identity Defaults")
+                        onClicked: dialog.restore(["identity"], {identity: Object.assign({}, dialog.identity, {
+                            preset: "happ_linux", custom_user_agent: "", device_headers: true,
+                            model: "Desktop", os: "Linux", os_version: "Linux", http: "auto", tls: "auto"
+                        })})
+                    }
+                }
+            }
+
+            ColumnLayout {
+                Item { Layout.fillHeight: true }
+                Button {
+                    text: qsTr("Import Application State…")
+                    enabled: backend.ready
+                    onClicked: dialog.openArchive(false)
+                }
+                Button {
+                    text: qsTr("Export Application State…")
+                    enabled: backend.ready
+                    onClicked: dialog.openArchive(true)
+                }
+                Label {
+                    text: qsTr("Application state archives contain credentials.")
+                    textFormat: Text.PlainText
+                    Layout.fillWidth: true
+                    wrapMode: Text.Wrap
+                }
+                Item { Layout.fillHeight: true }
+            }
+        }
+
+        Label {
+            Layout.fillWidth: true
+            visible: text.length > 0
+            text: dialog.error
+            textFormat: Text.PlainText
+            wrapMode: Text.Wrap
+        }
+    }
+
+    footer: DialogButtonBox {
+        Button {
+            visible: tabs.currentIndex !== 3
+            text: qsTr("Apply")
+            enabled: backend.ready && dialog.requestId === 0
+            DialogButtonBox.buttonRole: DialogButtonBox.ActionRole
+            onClicked: {
+                dialog.error = ""
+                dialog.apply(dialog.draft)
+            }
+        }
+        Button {
+            text: qsTr("Close")
+            DialogButtonBox.buttonRole: DialogButtonBox.RejectRole
+        }
+        onRejected: dialog.close()
+    }
+}

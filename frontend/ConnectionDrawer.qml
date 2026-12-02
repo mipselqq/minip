@@ -1,0 +1,341 @@
+import QtQuick
+import QtQuick.Controls
+import QtQuick.Layouts
+
+Pane {
+    id: drawer
+    objectName: "connectionDrawer"
+    property bool activeWindow: false
+    readonly property var active: backend.connection.active || ({})
+    readonly property var session: active.session
+    readonly property bool supported: !!backend.capabilities.session_traffic
+    readonly property bool watching: visible && activeWindow && tabs.currentIndex === 0
+        && backend.ready && supported && !!session
+    readonly property bool coreWatching: visible && activeWindow && tabs.currentIndex === 1
+        && backend.ready && !!backend.capabilities.core_logs
+    readonly property bool applicationWatching: visible && activeWindow && tabs.currentIndex === 2
+    property alias currentTab: tabs.currentIndex
+    onCoreWatchingChanged: backend.setCoreLogsEnabled(coreWatching)
+    onApplicationWatchingChanged: backend.setApplicationLogVisible(applicationWatching)
+    property int pendingRequest: 0
+    property var sample: ({})
+    property string problem: ""
+    readonly property bool wide: width >= 640
+
+    ListModel { id: connectionModel }
+
+    function updateConnections(rows) {
+        const incoming = new Map((rows || []).map(item => [String(item.id), item]))
+        for (let index = connectionModel.count - 1; index >= 0; --index) {
+            const previous = connectionModel.get(index)
+            const item = incoming.get(previous.key)
+            if (!item) {
+                connectionModel.remove(index)
+            } else {
+                if (previous.destination !== (item.destination || "")
+                        || previous.route !== (item.route || "")
+                        || previous.transport !== (item.transport || "")
+                        || previous.rx !== (item.rx ?? -1) || previous.tx !== (item.tx ?? -1))
+                    connectionModel.set(index, connectionRoles(item))
+                incoming.delete(previous.key)
+            }
+        }
+        for (const item of incoming.values())
+            connectionModel.append(connectionRoles(item))
+    }
+
+    function connectionRoles(item) {
+        return {key: String(item.id), destination: item.destination || "", route: item.route || "",
+                transport: item.transport || "", rx: item.rx ?? -1, tx: item.tx ?? -1}
+    }
+
+    function reload() {
+        if (watching && !pendingRequest)
+            pendingRequest = backend.request("session_traffic")
+    }
+
+    function reset() {
+        sample = ({})
+        connectionModel.clear()
+        problem = ""
+    }
+
+    onSessionChanged: reset()
+    onWatchingChanged: {
+        reset()
+        if (watching) reload()
+    }
+
+    Timer {
+        interval: 1000
+        repeat: true
+        running: drawer.watching
+        onTriggered: drawer.reload()
+    }
+
+    Connections {
+        target: backend
+        function onReply(id, command, ok, data, failure) {
+            if (id !== drawer.pendingRequest || command !== "session_traffic") return
+            drawer.pendingRequest = 0
+            if (!drawer.watching) return
+            if (!ok) {
+                drawer.reset()
+                drawer.problem = desktop.explain(failure || {}) || qsTr("Connection details are unavailable.")
+            } else if (data && data.session === drawer.session) {
+                drawer.sample = data
+                drawer.updateConnections(data.connections)
+                drawer.problem = ""
+            }
+        }
+        function onUnavailable() {
+            drawer.pendingRequest = 0
+            drawer.reset()
+        }
+    }
+
+    function sized(value) {
+        if (typeof value !== "number" || !isFinite(value) || value < 0) return "—"
+        const units = [qsTr("B"), qsTr("KiB"), qsTr("MiB"), qsTr("GiB"), qsTr("TiB")]
+        let unit = 0
+        while (value >= 1024 && unit < units.length - 1) {
+            value /= 1024
+            unit++
+        }
+        return qsTr("%1 %2").arg(value.toLocaleString(Qt.locale(), 'f', unit ? 1 : 0)).arg(units[unit])
+    }
+
+    function peak(value) {
+        return typeof value === "number" && isFinite(value) && value >= 0
+            ? qsTr("%1 Mbps").arg(value.toLocaleString(Qt.locale(), 'f', 1)) : "—"
+    }
+
+    component Stats: GroupBox {
+        id: stats
+        property var counters: ({})
+        property string address: counters.ip || ""
+        Layout.fillWidth: true
+
+        GridLayout {
+            anchors.fill: parent
+            columns: 2
+            columnSpacing: 8
+            rowSpacing: 2
+            Label { text: qsTr("IP") }
+            RowLayout {
+                Layout.fillWidth: true
+                Label {
+                    Layout.fillWidth: true
+                    text: stats.address || "—"
+                    textFormat: Text.PlainText
+                    elide: Text.ElideRight
+                    ToolTip.visible: truncated && ipHover.hovered
+                    ToolTip.text: text
+                    HoverHandler { id: ipHover }
+                }
+                ToolButton {
+                    text: qsTr("Copy IP")
+                    implicitWidth: 24
+                    implicitHeight: 24
+                    padding: 2
+                    icon.name: "edit-copy"
+                    display: AbstractButton.IconOnly
+                    visible: !!stats.address
+                    onClicked: backend.copy(stats.address)
+                    ToolTip.visible: hovered
+                    ToolTip.text: text
+                }
+            }
+            Label { text: qsTr("Peak Rx") }
+            Label { text: drawer.peak(stats.counters.peak_rx_mbps) }
+            Label { text: qsTr("Received") }
+            Label { text: drawer.sized(stats.counters.rx) }
+            Label { text: qsTr("Sent") }
+            Label { text: drawer.sized(stats.counters.tx) }
+        }
+    }
+
+    padding: 5
+    background: Rectangle {
+        color: drawer.palette.window
+        Rectangle {
+            anchors.top: parent.top
+            width: parent.width
+            height: 1
+            color: drawer.palette.mid
+        }
+    }
+
+    ColumnLayout {
+        anchors.fill: parent
+        spacing: 4
+        RowLayout {
+            Layout.fillWidth: true
+            TabBar {
+                id: tabs
+                objectName: "diagnosticsTabs"
+                Layout.preferredWidth: Math.min(350, drawer.availableWidth - closeTab.implicitWidth)
+                TabButton { text: qsTr("Connections") }
+                TabButton { text: qsTr("Core") }
+                TabButton { text: qsTr("Application") }
+            }
+            Item { Layout.fillWidth: true }
+            ToolButton {
+                id: closeTab
+                text: qsTr("Close panel")
+                icon.name: "window-close"
+                display: AbstractButton.IconOnly
+                onClicked: drawer.visible = false
+                ToolTip.visible: hovered
+                ToolTip.text: text
+            }
+        }
+
+        StackLayout {
+            Layout.fillWidth: true
+            Layout.fillHeight: true
+            currentIndex: tabs.currentIndex
+
+            RowLayout {
+                spacing: 8
+
+                ColumnLayout {
+                    Layout.fillWidth: true
+                    Layout.fillHeight: true
+                    spacing: 0
+
+                    RowLayout {
+                        Layout.fillWidth: true
+                        Label { text: qsTr("Destination"); Layout.fillWidth: true }
+                        Label { text: qsTr("Route"); Layout.preferredWidth: 64 }
+                        Label { text: qsTr("Protocol"); visible: drawer.wide; Layout.preferredWidth: 65 }
+                        Label { text: qsTr("Received"); Layout.preferredWidth: 68; horizontalAlignment: Text.AlignRight }
+                        Label { text: qsTr("Sent"); Layout.preferredWidth: 68; horizontalAlignment: Text.AlignRight }
+                    }
+
+                    ListView {
+                        id: connections
+                        objectName: "connectionRows"
+                        Layout.fillWidth: true
+                        Layout.fillHeight: true
+                        clip: true
+                        reuseItems: true
+                        boundsBehavior: Flickable.StopAtBounds
+                        model: connectionModel
+                        ScrollBar.vertical: ScrollBar { policy: ScrollBar.AsNeeded }
+
+                        delegate: Rectangle {
+                            id: entry
+                            required property int index
+                            required property string destination
+                            required property string route
+                            required property string transport
+                            required property real rx
+                            required property real tx
+                            width: connections.width
+                            height: Math.max(24, row.implicitHeight + 4)
+                            color: index % 2 ? drawer.palette.alternateBase : drawer.palette.base
+                            RowLayout {
+                                id: row
+                                anchors.fill: parent
+                                Label {
+                                    Layout.fillWidth: true
+                                    text: entry.destination || "—"
+                                    textFormat: Text.PlainText
+                                    elide: Text.ElideRight
+                                    ToolTip.visible: destinationHover.hovered && truncated
+                                    ToolTip.text: text
+                                    HoverHandler { id: destinationHover }
+                                }
+                                Label {
+                                    Layout.preferredWidth: 64
+                                    text: entry.route === "proxy" ? qsTr("Proxy")
+                                        : entry.route === "direct" ? qsTr("Direct") : "—"
+                                }
+                                Label {
+                                    Layout.preferredWidth: 65
+                                    visible: drawer.wide
+                                    text: entry.transport ? entry.transport.toUpperCase() : "—"
+                                    textFormat: Text.PlainText
+                                }
+                                Label {
+                                    Layout.preferredWidth: 68
+                                    text: drawer.sized(entry.rx)
+                                    horizontalAlignment: Text.AlignRight
+                                }
+                                Label {
+                                    Layout.preferredWidth: 68
+                                    text: drawer.sized(entry.tx)
+                                    horizontalAlignment: Text.AlignRight
+                                }
+                            }
+                        }
+
+                        Label {
+                            visible: !connections.count
+                            anchors.centerIn: parent
+                            width: Math.max(0, parent.width - 16)
+                            wrapMode: Text.Wrap
+                            horizontalAlignment: Text.AlignHCenter
+                            textFormat: Text.PlainText
+                            text: !drawer.session ? qsTr("No active session.")
+                                : drawer.problem ? drawer.problem
+                                : !drawer.supported ? qsTr("This backend does not report individual connections.")
+                                : drawer.sample.session === undefined ? qsTr("Waiting for connection details…")
+                                : !drawer.sample.connections ? qsTr("The connection list is unavailable for this session.")
+                                : qsTr("No open connections.")
+                        }
+                    }
+                }
+
+                ScrollView {
+                    Layout.preferredWidth: Math.min(215, drawer.availableWidth * 0.38)
+                    Layout.fillHeight: true
+                    clip: true
+                    contentWidth: availableWidth
+                    ScrollBar.horizontal.policy: ScrollBar.AlwaysOff
+
+                    ColumnLayout {
+                        width: parent.width
+                        Stats {
+                            title: qsTr("Proxy")
+                            counters: drawer.sample.proxy || ({})
+                            address: counters.ip || drawer.active.health?.result?.ip || ""
+                        }
+                        Stats {
+                            title: qsTr("Host")
+                            counters: drawer.sample.host || ({})
+                        }
+                    }
+                }
+            }
+
+            LogView {
+                model: backend.coreLog.filtered
+                recordsAvailable: backend.coreLog.hasEntries
+                core: true
+                notice: {
+                    if (backend.coreLogProblem) return backend.coreLogProblem
+                    const notices = []
+                    if (backend.coreMissed || backend.coreDropped)
+                        notices.push(qsTr("%1 missed in replay · %2 dropped by the backend")
+                            .arg(backend.coreMissed).arg(backend.coreDropped))
+                    if (backend.coreLog.evicted)
+                        notices.push(qsTr("%1 older entries removed").arg(backend.coreLog.evicted))
+                    return notices.join(" · ")
+                }
+                emptyText: !backend.ready ? qsTr("The VPN backend is unavailable.")
+                    : !backend.capabilities.core_logs ? qsTr("This backend does not provide core logs.")
+                    : backend.coreLogProblem ? "" : qsTr("No core log entries.")
+            }
+
+            LogView {
+                model: backend.applicationLog.filtered
+                recordsAvailable: backend.applicationLog.hasEntries
+                notice: backend.applicationLog.evicted
+                    ? qsTr("%1 older entries removed").arg(backend.applicationLog.evicted) : ""
+                emptyText: qsTr("No application activity.")
+            }
+        }
+    }
+}

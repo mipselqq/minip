@@ -1,0 +1,225 @@
+#!/usr/bin/env python3
+import json
+import os
+import sys
+import time
+import threading
+
+def emit(**obj):
+    print(json.dumps(obj), flush=True)
+
+def reply(msg, data=None, failure=None):
+    if failure:
+        emit(reply=msg["id"], ok=False, failure=failure)
+    else:
+        emit(reply=msg["id"], ok=True, data=data)
+
+def event(name, **obj):
+    emit(event=name, **obj)
+
+def op(number, phase, **obj):
+    event("operation", operation=number, phase=phase, **obj)
+
+def changed(domain):
+    state["revision"] += 1
+    event("state_changed", domain=domain, revision=state["revision"])
+
+network = {"generation": 1, "key": "controlled"}
+conn = dict(phase="disconnected", network=network, intent=dict(requested=False, mode="proxy", selected=None))
+groups = [dict(id="a", name="Manual"), dict(id="b", name="Imported", managed_by="src")]
+settings = dict(preferred_core="xray", deep_scan=False, autostart=False, auto_refresh=False,
+    honor_source_interval=True, refresh_interval_secs=3600, routing_interval_secs=3600,
+    probes=[dict(url="https://example.invalid/", expect=dict(type="ip"))],
+    identity=dict(preset="happ_linux", device_headers=True, model="Desktop", os="Linux", os_version="Linux",
+    hwid="mock", http="auto", tls="auto"), speed_endpoint="https://example.invalid/test")
+profiles = [dict(id=f"p{i}", group="a" if i % 2 else "b", name=f"Sample {i}", protocol="vless",
+    adapter=dict(core="xray", reason="Configured preference"), rx=i*10, tx=i*50, missing=i%17==0) for i in range(int(os.environ.get("TEST_PROFILE_COUNT", "2500")))]
+state = dict(revision=1, connection=conn, groups=groups, profiles=profiles,
+    sources=[dict(id="src", group="b", automatic=True)], settings=settings,
+    routing="proxy_all", rules=[dict(id="custom", name="Custom route", text="default direct\n")],
+    ranks=[dict(profile="p1", place=1.5, estimated_ms=200.0, headers_us=40000, mbps=100.0),
+           dict(profile="p3", place=3, estimated_ms=850.0, headers_us=150000, mbps=20.0),
+           dict(profile="p5", place=4, estimated_ms=5200.0, headers_us=400000, mbps=2.0)],
+    scan_outcomes={}, ui={}, user_agent="Happ/mock")
+
+core_subscriptions = 0
+snapshots = 0
+background_batches = 0
+
+
+def core_entry(sequence, severity, message, source="active", instance="0a1b2c3d-test"):
+    return dict(sequence=sequence, timestamp="2026-12-03T08:13:27.410Z", core="sing_box", source=source,
+                stream="stderr", message=message, severity=severity, session=7, operation=7, instance=instance)
+
+
+def core_batch(entries, cursor, missed=0, dropped=0):
+    event("core_logs", data=dict(entries=entries, cursor=cursor, missed=missed, dropped_total=dropped))
+
+
+event("hello", protocol=1, proxy="127.0.0.1:10808", capabilities=["speedtest", "defaults", "session_traffic", "core_logs"])
+for line in sys.stdin:
+    msg = json.loads(line)
+    cmd = msg["command"]
+    if cmd == "snapshot":
+        snapshots += 1
+        reply(msg, state)
+    elif cmd == "test_counters":
+        reply(msg, {"snapshots": snapshots, "log_subscriptions": core_subscriptions})
+    elif cmd == "test_background":
+        background_batches += 1
+        profiles[background_batches - 1]["name"] = "Updated while away"
+        for domain in ["profiles", "routing", "settings"]:
+            changed(domain)
+        conn.update(phase="recovering", failure=None)
+        event("connection", connection=conn)
+        reply(msg, {"revision": state["revision"]})
+    elif cmd == "test_activity_burst":
+        diagnostic = dict(scope="operation", stage="validation", cause="invalid_input", message="Log test event")
+        for _ in range(540):
+            event("diagnostic", failure=diagnostic)
+        reply(msg)
+    elif cmd == "test_core_burst":
+        for start in range(6, 548, 32):
+            end = min(start + 32, 548)
+            core_batch([core_entry(sequence, "info", "retained event")
+                        for sequence in range(start, end)], end - 1, dropped=3)
+        reply(msg)
+    elif cmd == "defaults":
+        reply(msg, settings)
+    elif cmd == "select":
+        conn["intent"]["selected"] = msg["profile"]
+        event("connection", connection=conn)
+        reply(msg)
+    elif cmd == "connect":
+        conn.update(phase="active", intent=dict(selected=msg["profile"], mode=msg["mode"], requested=True),
+            active=dict(profile=msg["profile"], core="sing_box", session=1, routing=state["routing"],
+                checking=True, health=dict(state="checking"), rx=4, tx=6))
+        event("connection", connection=conn)
+        reply(msg)
+    elif cmd == "subscribe_core_logs":
+        warning = core_entry(3, "warn", "<b>connection refused</b>")
+        informational = core_entry(4, "info", "ready")
+        late = core_entry(5, "debug", "old process cleanup", "test", "88336611-test")
+        if msg["enabled"]:
+            if core_subscriptions == 0:
+                assert msg["after"] == 0
+                core_batch([warning, informational], 4, missed=2)
+                core_batch([informational], 4, missed=2)
+                core_batch([], 4, dropped=3)
+            elif core_subscriptions == 1:
+                assert msg["after"] == 4
+                core_batch([informational, late], 5, dropped=3)
+            else:
+                assert msg["after"] in [5, 547]
+                core_batch([], msg["after"], dropped=3)
+            core_subscriptions += 1
+        else:
+            assert "after" not in msg
+            core_batch([late], 5, dropped=3)
+        reply(msg)
+    elif cmd == "session_traffic":
+        active = conn.get("active")
+        reply(msg, {
+            "session": active["session"],
+            "connections": [{"id": 1, "destination": "example.invalid:443", "route": "proxy", "transport": "tcp",
+                             "rx": 13024, "tx": 913},
+                            {"id": 2, "destination": "peer.invalid:80", "route": "direct", "transport": "tcp"}],
+            "proxy": {"ip": "192.0.2.1", "rx": 25600, "tx": 6144, "peak_rx_mbps": 7.5}
+        } if active else None)
+    elif cmd == "verify":
+        failure = dict(scope="service", stage="get_headers", cause="http_status", message="Controlled service unavailable")
+        op(20, "verifying")
+        conn["active"].update(checking=False, health=dict(state="verification_failed", failure=failure))
+        event("connection", connection=conn)
+        op(20, "failed", failure=failure)
+        reply(msg, {"operation": 20})
+    elif cmd == "test_verified":
+        conn["active"].update(checking=False, health=dict(state="connected",
+            result=dict(ip="192.0.2.1", headers_us=5000)))
+        event("connection", connection=conn)
+        reply(msg)
+    elif cmd == "test_scan_failure":
+        op(26, "scanning", total=2, network_generation=1)
+        event("scan_progress", operation=26, network_generation=1,
+            result=dict(profile="p2", outcome="failed", failure=dict(scope="client",
+                stage="core_startup", cause="missing_core", message="Controlled missing core")))
+        op(26, "failed", failure=dict(scope="client", stage="core_startup", cause="missing_core",
+            message="Controlled missing core"), data=dict(coverage=dict(attempted=0, total=2,
+                confirmed=0, stop="setup_failed")))
+        changed("measurements")
+        reply(msg, {"operation": 26})
+    elif cmd == "speedtest":
+        assert msg["by_connection_time"] and set(msg["profiles"]) == {"p1", "p2"}
+        op(25, "scanning", total=2, network_generation=1)
+        event("scan_progress", operation=25, network_generation=0,
+            result=dict(profile="p1", outcome="confirmed", measurement=dict(headers_us=1000, body_us=1000, bytes=999999)))
+        event("scan_progress", operation=25, network_generation=1,
+            result=dict(profile="p2", outcome="screening", headers_us=2500, body_us=3000, bytes=15000))
+        reply(msg, {"operation": 25})
+    elif cmd == "cancel":
+        assert msg["operation"] == 25
+        op(25, "cancelled")
+        event("scan_progress", operation=25, network_generation=1,
+            result=dict(profile="p2", outcome="confirmed", measurement=dict(headers_us=1000, body_us=1000, bytes=999999)))
+        reply(msg)
+    elif cmd == "reorder_groups":
+        assert msg["groups"] == ["b", "a"]
+        state["groups"] = sorted(groups, key=lambda group: msg["groups"].index(group["id"]))
+        changed("groups")
+        reply(msg)
+    elif cmd == "preview_import":
+        op(30, "reading_archive")
+        op(30, "completed", data=dict(token="mock-token", revision=2, schema=1, groups=2, sources=1, profiles=2500))
+        reply(msg, {"operation": 30})
+    elif cmd == "import":
+        assert msg["token"] == "mock-token"
+        state["ui"]["grouped"] = True
+        changed("import")
+        reply(msg)
+    elif cmd == "apply_settings":
+        state["settings"] = msg["settings"]
+        changed("settings")
+        reply(msg)
+    elif cmd == "apply_routing":
+        state["routing"] = msg["route"]
+        if "active" in conn:
+            conn["active"]["routing"] = msg["route"]
+        changed("routing")
+        reply(msg)
+    elif cmd == "save_routing":
+        reply(msg, failure=dict(scope="operation", stage="validation", cause="invalid_input", line=2, message="Line 2: unknown directive"))
+    elif cmd == "create_group":
+        assert msg["name"] == "Imported profiles"
+        state["groups"] = state["groups"] + [{"id": "clipboard-test", "name": msg["name"]}]
+        changed("groups")
+        reply(msg, {"group": "clipboard-test"})
+    elif cmd == "paste":
+        if msg["text"] == "vless://synthetic":
+            assert msg["group"] == "clipboard-test"
+            reply(msg, {"rejected": [], "operations": []})
+        else:
+            assert msg["group"] == "a"
+            reply(msg, {"rejected": [{"entry": 2, "reason": "Unsupported option"}], "operations": []})
+    elif cmd == "set_ui":
+        state["ui"] = msg["value"]
+        changed("ui")
+        reply(msg)
+    elif cmd == "test_performance":
+        def stream():
+            for i in range(1, 60):
+                event("scan_progress", operation=99, network_generation=1,
+                    result=dict(profile=f"p{(i * 43) % len(profiles)}", outcome="screening",
+                                headers_us=i * 1500, body_us=3000, bytes=i * 50))
+                time.sleep(0.055)
+        op(99, "scanning", total=60, network_generation=1)
+        reply(msg, {"operation": 99})
+        threading.Thread(target=stream, daemon=True).start()
+    elif cmd == "quit":
+        reply(msg)
+        sys.exit(0)
+    elif cmd == "test_eof":
+        os.close(1)
+        time.sleep(2)
+        sys.exit(0)
+    else:
+        reply(msg)

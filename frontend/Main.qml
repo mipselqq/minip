@@ -1,0 +1,862 @@
+import QtQuick
+import QtQuick.Controls
+import QtQuick.Dialogs as NativeDialogs
+import QtQuick.Layouts
+
+ApplicationWindow {
+    id: window
+    objectName: "mainWindow"
+    visible: !startInTray || !desktop.trayAvailable
+    title: "minip"
+    width: 1200
+    height: 720
+    minimumWidth: 660
+    minimumHeight: 420
+
+    readonly property var intent: backend.connection.intent || ({})
+    readonly property var active: backend.connection.active || ({})
+    readonly property var settings: acceptedSettings || backend.state.settings || ({})
+    readonly property bool canScan: backend.ready && (!!backend.capabilities.speedtest || backend.state.ranks !== undefined)
+    property var acceptedSettings: null
+    property var pendingSettings: null
+    property var settingsDefaults: null
+    property int defaultsRequest: 0
+    readonly property string selectedProfile: profiles.currentId || intent.selected || ""
+    property string mode: "proxy"
+    property bool loadedUi: false
+    property int settingsRequest: 0
+    property int shareRequest: 0
+    property string shareObject: ""
+    property string menuProfile: ""
+    property var menuProfiles: []
+    property string menuGroup: ""
+    property var importPreview: ({})
+    property string problem: ""
+    readonly property bool foreground: visible && visibility !== Window.Minimized && visibility !== Window.Hidden
+    readonly property bool canUseTableShortcut: !(Overlay.overlay && Overlay.overlay.visible) && !archive.visible
+        && (!activeFocusItem || activeFocusItem.cursorPosition === undefined || activeFocusItem.readOnly === true)
+
+    function activate(profile) {
+        if (!backend.ready || !profile) return
+        problem = ""
+        backend.request("connect", {profile: profile, mode: mode})
+    }
+
+    function applySettings(patch) {
+        if (!backend.ready || settingsRequest) return 0
+        pendingSettings = Object.assign({}, settings, patch)
+        settingsRequest = backend.request("apply_settings", { settings: pendingSettings })
+        return settingsRequest
+    }
+
+    function saveUi() {
+        if (!loadedUi || !backend.ready) return
+        const previous = backend.state.ui || {}
+        const value = Object.assign({}, previous, {grouped: profileTable.grouped})
+        if (visibility === Window.Windowed || visibility === Window.Hidden || visibility === Window.Minimized) {
+            value.width = width
+            value.height = height
+        }
+        if (value.width !== previous.width || value.height !== previous.height
+                || value.grouped !== previous.grouped)
+            backend.request("set_ui", {value: value})
+    }
+
+    function closeApplication(restart) {
+        rememberLayout.stop()
+        saveUi()
+        backend.shutdown(restart)
+    }
+
+    function currentGroup(id) {
+        return (backend.state.groups || []).find(item => item.id === id)
+    }
+
+    function paste(group) {
+        if (!backend.ready) return
+        const text = backend.clipboard()
+        if (!text.trim()) return
+        if (!group) {
+            importClipboard(text)
+            return
+        }
+        const item = currentGroup(group)
+        if (!item || item.managed_by) {
+            problem = qsTr("Select a manual group before pasting profiles or subscription URLs.")
+            return
+        }
+        backend.request("paste", {group: group, text: text})
+    }
+
+    function importClipboard(text) {
+        if (!text.trim()) return
+        const lines = text.split("\n").map(line => line.trim()).filter(line => line.length > 0)
+        if (lines.length === 1 && /^https?:\/\/[^\s]+$/i.test(lines[0]))
+            subscriptionDialog.edit("", lines[0])
+        else
+            clipboardDialog.edit(text, lines.every(line => /^https?:\/\/[^\s]+$/i.test(line)) ? lines : [])
+    }
+
+    function share(group, kind) {
+        window.shareObject = kind
+        window.shareRequest = backend.request("share", {group: group})
+    }
+
+    function requestScan(byConnectionTime) {
+        problem = ""
+        backend.request("speedtest", {profiles: menuProfiles, by_connection_time: byConnectionTime})
+    }
+
+    function editSettings() {
+        if (backend.capabilities.defaults || backend.state.ranks !== undefined)
+            defaultsRequest = backend.request("defaults")
+        advanced.happAgent = backend.happAgent()
+        advanced.edit()
+    }
+
+    onClosing: function(event) {
+        event.accepted = false
+        if (desktop.trayAvailable) {
+            rememberLayout.stop()
+            saveUi()
+            hide()
+        } else {
+            closeApplication(false)
+        }
+    }
+    onWidthChanged: if (loadedUi && foreground) rememberLayout.restart()
+    onHeightChanged: if (loadedUi && foreground) rememberLayout.restart()
+    onForegroundChanged: syncForeground()
+    Component.onCompleted: syncForeground()
+
+    function syncForeground() {
+        if (!foreground && rememberLayout?.running) {
+            rememberLayout.stop()
+            saveUi()
+        }
+        backend.setForeground(foreground)
+        if (foreground && importPreview.token && !confirmation.visible)
+            confirmation.open()
+    }
+
+    Timer {
+        id: rememberLayout
+        interval: 450
+        onTriggered: window.saveUi()
+    }
+
+    Connections {
+        target: profileTable
+        function onGroupedChanged() { if (window.loadedUi && window.foreground) rememberLayout.restart() }
+        function onScanProgress(operation, reported, total) {
+            operations.observe({operation: operation, reported: reported, total: total})
+        }
+    }
+
+    Connections {
+        target: desktop
+        function onShowWindow() {
+            if (window.visibility === Window.Minimized) window.showNormal()
+            else window.show()
+            window.raise()
+            window.requestActivate()
+        }
+        function onCloseApplication(restart) { window.closeApplication(restart) }
+    }
+
+    Connections {
+        target: backend
+        function onStateChanged() {
+            window.acceptedSettings = null
+            if (window.loadedUi) return
+            const ui = backend.state.ui || {}
+            if (ui.width >= window.minimumWidth && ui.width <= Screen.width)
+                window.width = ui.width
+            if (ui.height >= window.minimumHeight && ui.height <= Screen.height)
+                window.height = ui.height
+            profileTable.grouped = !!ui.grouped
+            window.mode = window.intent.mode || "proxy"
+            profiles.restoreSelection(window.intent.selected)
+            window.loadedUi = true
+        }
+        function onUnavailable(message) {
+            window.problem = message
+            window.settingsRequest = 0
+            window.pendingSettings = null
+            clipboardDialog.unavailable(message)
+            operations.lost()
+        }
+        function onReply(id, command, ok, data, failure) {
+            if (id === window.settingsRequest) {
+                if (ok) window.acceptedSettings = window.pendingSettings
+                window.pendingSettings = null
+                window.settingsRequest = 0
+            }
+            if (id === window.defaultsRequest) {
+                window.defaultsRequest = 0
+                if (ok) window.settingsDefaults = data
+                return
+            }
+            if (command === "session_traffic" || command === "subscribe_core_logs") return
+            if (clipboardDialog.handleReply(id, command, ok, data, failure)) return
+            operations.cancelReply(id, ok)
+            if (id === window.shareRequest) {
+                window.shareRequest = 0
+                if (ok) {
+                    const entries = window.shareObject === "subscriptions"
+                                  ? data.subscription_urls
+                                  : data.profile_links || (data.manual_profiles || []).filter(item => typeof item === "string")
+                    if (entries && entries.length) {
+                        backend.copy(entries.join("\n"))
+                        operations.recent = window.shareObject === "subscriptions"
+                            ? qsTr("Subscription URLs copied") : qsTr("Profile links copied")
+                    } else {
+                        window.problem = window.shareObject === "subscriptions"
+                            ? qsTr("This group has no subscription URLs.")
+                            : qsTr("The backend did not supply shareable profile links for this group.")
+                    }
+                }
+            }
+            if (routingEditor.acceptsReply(id)) {
+                routingEditor.handleReply(id, ok, data, failure)
+                return
+            }
+            if (advanced.acceptsReply(id)) {
+                advanced.handleReply(id, ok, failure)
+                return
+            }
+            if (!ok) {
+                window.problem = desktop.explain(failure) || qsTr("The backend rejected the request.")
+                if (!window.foreground && command === "apply_routing")
+                    desktop.notify(qsTr("Routing policy could not be applied"), window.problem)
+                return
+            }
+            if (command === "import") {
+                window.loadedUi = false
+                operations.recent = qsTr("Application state imported")
+            }
+            if (command === "select" || command === "set_ui" || command === "snapshot") return
+            operations.acknowledged(command, data)
+        }
+        function onEventReceived(name, event) {
+            if (name === "operation") operations.observe(event)
+            else if (name === "diagnostic") window.problem = desktop.explain(event.failure || {})
+            else if (name === "notification" && event.kind === "missing_profile_verification_failed") {
+                const message = event.replacement
+                    ? qsTr("%1 is missing from its subscription and failed verification. Switching to %2.")
+                        .arg(event.name).arg(event.replacement.name)
+                    : qsTr("%1 is missing from its subscription and failed verification.").arg(event.name)
+                desktop.notify(qsTr("Subscription profile disappeared"), message)
+            }
+        }
+    }
+
+    Shortcut {
+        sequence: "/"
+        autoRepeat: false
+        enabled: window.canUseTableShortcut
+        onActivated: profiles.showFilters()
+    }
+
+    Shortcut {
+        sequences: [StandardKey.Paste]
+        autoRepeat: false
+        enabled: window.canUseTableShortcut && backend.ready
+        onActivated: window.paste(profiles.sidebarGroup)
+    }
+
+    Shortcut {
+        sequence: "Esc"
+        autoRepeat: false
+        enabled: window.canUseTableShortcut && (profiles.filtersVisible || profiles.sidebarGroup !== "")
+        onActivated: profiles.escapeTable()
+    }
+
+    header: ToolBar {
+        RowLayout {
+            anchors.fill: parent
+            anchors.leftMargin: 5
+            anchors.rightMargin: 5
+
+            ToolButton {
+                text: qsTr("Add")
+                icon.name: "list-add"
+                enabled: backend.ready
+                onClicked: addMenu.open()
+                Menu {
+                    id: addMenu
+                    y: parent.height
+                    MenuItem { text: qsTr("Add Subscription…"); onTriggered: subscriptionDialog.edit("") }
+                    MenuItem { text: qsTr("Import from Clipboard…"); onTriggered: window.paste("") }
+                    MenuItem { text: qsTr("Create Manual Group…"); onTriggered: groupDialog.edit() }
+                }
+            }
+            ToolButton {
+                text: profileTable.grouped ? qsTr("Group View") : qsTr("List View")
+                icon.name: profileTable.grouped ? "view-list-tree" : "view-list-details"
+                onClicked: profileTable.grouped = !profileTable.grouped
+            }
+            ComboBox {
+                id: modePicker
+                Layout.preferredWidth: 105
+                textRole: "name"
+                valueRole: "value"
+                model: [{name: qsTr("Proxy"), value: "proxy"}, {name: qsTr("TUN"), value: "tun"}]
+                currentIndex: window.mode === "tun" ? 1 : 0
+                Accessible.name: qsTr("Connection mode")
+                onActivated: window.mode = currentValue
+            }
+            ToolButton {
+                text: qsTr("Connect")
+                icon.name: "network-connect"
+                enabled: backend.ready && !!window.selectedProfile
+                onClicked: window.activate(window.selectedProfile)
+            }
+            ToolButton {
+                text: qsTr("Disconnect")
+                icon.name: "network-disconnect"
+                enabled: backend.ready && (!!window.intent.requested || !!window.active.profile)
+                onClicked: backend.request("disconnect")
+            }
+            Item { Layout.fillWidth: true }
+            ToolButton {
+                text: profiles.filterCount ? qsTr("Filters (%1)").arg(profiles.filterCount) : qsTr("Filters")
+                icon.name: "view-filter"
+                display: profiles.filterCount ? AbstractButton.TextBesideIcon : AbstractButton.IconOnly
+                checkable: true
+                checked: profiles.filtersVisible
+                onClicked: {
+                    if (profiles.filtersVisible) profiles.hideFilters()
+                    else profiles.showFilters()
+                    checked = Qt.binding(() => profiles.filtersVisible)
+                }
+                ToolTip.visible: hovered
+                ToolTip.text: profiles.filtersVisible
+                    ? qsTr("Hide filters (Esc). Applied filters stay active.")
+                    : qsTr("Show column filters (/)")
+            }
+            ToolButton {
+                visible: profiles.filtersVisible && profiles.filterCount > 0
+                text: qsTr("Clear Filters")
+                icon.name: "edit-clear"
+                display: AbstractButton.IconOnly
+                onClicked: profiles.clearFilters()
+                ToolTip.visible: hovered
+                ToolTip.text: text
+            }
+            ToolButton {
+                text: qsTr("Routing")
+                icon.name: "network-vpn"
+                enabled: backend.ready
+                onClicked: routingMenu.open()
+                Menu {
+                    id: routingMenu
+                    y: parent.height
+                    Instantiator {
+                        model: desktop.policies
+                        delegate: MenuItem {
+                            required property var modelData
+                            text: modelData.name
+                            checkable: true
+                            checked: modelData.id === desktop.appliedPolicy
+                            onTriggered: {
+                                // Keep the mark on the applied policy while this request runs.
+                                checked = Qt.binding(() => modelData.id === desktop.appliedPolicy)
+                                backend.request("apply_routing", {route: modelData.id})
+                            }
+                        }
+                        onObjectAdded: (index, item) => routingMenu.insertItem(index, item)
+                        onObjectRemoved: (index, item) => routingMenu.removeItem(item)
+                    }
+                    MenuSeparator {}
+                    MenuItem { text: qsTr("Edit Routing Profiles…"); onTriggered: routingEditor.edit() }
+                }
+            }
+            ToolButton {
+                text: qsTr("Quick Settings")
+                icon.name: "settings-configure"
+                enabled: backend.ready
+                onClicked: quickMenu.open()
+                Menu {
+                    id: quickMenu
+                    y: parent.height
+                    MenuItem {
+                        text: qsTr("Autostart")
+                        checkable: true
+                        checked: !!window.settings.autostart
+                        enabled: window.settingsRequest === 0
+                        onTriggered: {
+                            window.applySettings({autostart: checked})
+                            checked = Qt.binding(() => !!window.settings.autostart)
+                        }
+                    }
+                    MenuItem {
+                        text: qsTr("Deep Scan")
+                        checkable: true
+                        checked: !!window.settings.deep_scan
+                        enabled: window.settingsRequest === 0
+                        onTriggered: {
+                            window.applySettings({deep_scan: checked})
+                            checked = Qt.binding(() => !!window.settings.deep_scan)
+                        }
+                    }
+                    MenuSeparator {}
+                    MenuItem { text: qsTr("Advanced Settings…"); onTriggered: window.editSettings() }
+                }
+            }
+            ToolButton {
+                text: qsTr("Application")
+                icon.name: "application-menu"
+                display: AbstractButton.IconOnly
+                onClicked: applicationMenu.open()
+                Menu {
+                    id: applicationMenu
+                    y: parent.height
+                    MenuItem {
+                        text: qsTr("Restart Application")
+                        enabled: !backend.stopping
+                        onTriggered: window.closeApplication(true)
+                    }
+                    MenuItem {
+                        text: qsTr("Exit")
+                        enabled: !backend.stopping
+                        onTriggered: window.closeApplication(false)
+                    }
+                }
+            }
+        }
+    }
+
+    ProfileView {
+        id: profiles
+        objectName: "profiles"
+        foreground: window.foreground
+        anchors.fill: parent
+        onActivation: profile => window.activate(profile)
+        onFocusedProfileChanged: function(profile) {
+            if (backend.ready && !window.intent.requested)
+                backend.request("select", {profile: profile})
+        }
+        onRowMenu: function(profile, ids) {
+            window.menuProfile = profile
+            window.menuProfiles = ids
+            rowMenu.popup()
+        }
+        onGroupMenu: function(group) {
+            window.menuGroup = group
+            groupMenu.popup()
+        }
+    }
+
+    footer: ToolBar {
+        ColumnLayout {
+            anchors.fill: parent
+            anchors.leftMargin: 7
+            anchors.rightMargin: 7
+            spacing: 0
+            RowLayout {
+                Layout.fillWidth: true
+                Label {
+                    Layout.fillWidth: true
+                    textFormat: Text.PlainText
+                    elide: Text.ElideRight
+                    text: {
+                        const ip = window.active.health && window.active.health.result && window.active.health.result.ip
+                        const cleanup = backend.connection.cleanup
+                        return desktop.status + (ip ? qsTr(" · Exit IP %1").arg(ip) : "")
+                               + (cleanup ? qsTr(" · Releasing previous sessions (%1)").arg(cleanup) : "")
+                    }
+                    ToolTip.visible: statusHover.hovered
+                    ToolTip.delay: 450
+                    ToolTip.text: desktop.healthTip
+                    HoverHandler { id: statusHover }
+                }
+                Label {
+                    visible: backend.ready && backend.proxy !== ""
+                    text: qsTr("Proxy %1").arg(backend.proxy)
+                    textFormat: Text.PlainText
+                }
+                ToolButton {
+                    text: qsTr("Cancel connection change")
+                    visible: !!backend.connection.pending
+                             && !operations.running[backend.connection.pending]
+                    onClicked: operations.cancel(backend.connection.pending)
+                }
+                ToolButton {
+                    text: qsTr("Authorize TUN…")
+                    visible: !!backend.connection.failure
+                             && backend.connection.failure.cause === "authorization_required"
+                    onClicked: backend.request("connect", {profile: window.intent.selected, mode: "tun"})
+                }
+                ToolButton {
+                    text: qsTr("Diagnostics")
+                    icon.name: "network-workgroup"
+                    checkable: true
+                    checked: profiles.trafficOpen
+                    onClicked: {
+                        profiles.trafficOpen = !profiles.trafficOpen
+                        checked = Qt.binding(() => profiles.trafficOpen)
+                    }
+                }
+                ToolButton {
+                    text: qsTr("Verify now")
+                    enabled: backend.ready && !!window.active.profile && !window.active.checking
+                    onClicked: backend.request("verify")
+                }
+            }
+            RowLayout {
+                Layout.fillWidth: true
+                visible: window.problem !== ""
+                Label {
+                    text: window.problem
+                    textFormat: Text.PlainText
+                    Layout.fillWidth: true
+                    wrapMode: Text.Wrap
+                }
+                ToolButton {
+                    text: qsTr("Dismiss")
+                    onClicked: window.problem = ""
+                }
+            }
+            Operations {
+                id: operations
+                objectName: "operations"
+                foreground: window.foreground
+                Layout.fillWidth: true
+                onProblem: function(text) {
+                    window.problem = text
+                    if (!window.foreground) desktop.notify(qsTr("minip"), text)
+                }
+                onPreviewReady: function(data) {
+                    window.importPreview = data
+                    if (window.foreground) confirmation.open()
+                }
+            }
+        }
+    }
+
+    Menu {
+        id: rowMenu
+        objectName: "rowMenu"
+        MenuItem {
+            text: qsTr("Connect")
+            enabled: backend.ready
+            onTriggered: window.activate(window.menuProfile)
+        }
+        MenuItem {
+            text: qsTr("Speedtest")
+            enabled: window.canScan
+            onTriggered: window.requestScan(false)
+        }
+        MenuItem {
+            text: qsTr("Speedtest by Connection Time")
+            enabled: window.canScan
+            onTriggered: window.requestScan(true)
+        }
+    }
+
+    Menu {
+        id: groupMenu
+        readonly property var group: window.currentGroup(window.menuGroup)
+        readonly property var sources: (backend.state.sources || []).filter(item => item.group === window.menuGroup)
+        MenuItem {
+            text: qsTr("Refresh Subscription")
+            visible: groupMenu.sources.length === 1
+            enabled: backend.ready && visible
+            onTriggered: backend.request("refresh", {source: groupMenu.sources[0].id})
+        }
+        MenuItem {
+            text: qsTr("Subscription Sources…")
+            visible: groupMenu.sources.length > 0
+            enabled: backend.ready && visible
+            onTriggered: sourcesDialog.open()
+        }
+        MenuItem {
+            text: groupMenu.sources.length === 1 ? qsTr("Copy Subscription URL") : qsTr("Copy Subscription URLs")
+            visible: groupMenu.sources.length > 0
+            enabled: backend.ready && visible && !window.shareRequest
+            onTriggered: window.share(window.menuGroup, "subscriptions")
+        }
+        MenuItem {
+            text: qsTr("Copy Profile Links")
+            visible: groupMenu.group && !groupMenu.group.managed_by ? true : false
+            enabled: backend.ready && visible && !window.shareRequest
+            onTriggered: window.share(window.menuGroup, "profiles")
+        }
+        MenuItem {
+            text: qsTr("Add Subscription to Group…")
+            visible: groupMenu.group && !groupMenu.group.managed_by ? true : false
+            enabled: backend.ready && visible
+            onTriggered: subscriptionDialog.edit(window.menuGroup)
+        }
+        MenuItem {
+            text: qsTr("Paste from Clipboard")
+            visible: groupMenu.group && !groupMenu.group.managed_by ? true : false
+            enabled: backend.ready && visible
+            onTriggered: window.paste(window.menuGroup)
+        }
+        MenuItem {
+            text: qsTr("Create Manual Group…")
+            enabled: backend.ready
+            onTriggered: groupDialog.edit()
+        }
+    }
+
+    Dialog {
+        id: groupDialog
+        width: Math.min(390, window.width - 30)
+        anchors.centerIn: parent
+        title: qsTr("Create Manual Group")
+        modal: true
+        standardButtons: Dialog.Ok | Dialog.Cancel
+        function edit() {
+            groupName.clear()
+            open()
+            groupName.forceActiveFocus()
+        }
+        contentItem: TextField { id: groupName; placeholderText: qsTr("Group name") }
+        onAccepted: if (groupName.text.trim()) backend.request("create_group", {name: groupName.text.trim()})
+    }
+
+    Dialog {
+        id: subscriptionDialog
+        property string group: ""
+        width: Math.min(560, window.width - 30)
+        anchors.centerIn: parent
+        title: qsTr("Add Subscription")
+        modal: true
+        standardButtons: Dialog.Ok | Dialog.Cancel
+        function edit(id, initial) {
+            group = id
+            url.text = initial || ""
+            open()
+            url.forceActiveFocus()
+        }
+        contentItem: TextField {
+            id: url
+            placeholderText: qsTr("Subscription URL")
+            inputMethodHints: Qt.ImhUrlCharactersOnly
+        }
+        onAccepted: {
+            if (url.text.trim()) {
+                const payload = {url: url.text.trim()}
+                if (group) payload.group = group
+                backend.request("add_subscription", payload)
+            }
+            url.clear()
+        }
+        onRejected: url.clear()
+    }
+
+    Dialog {
+        id: clipboardDialog
+        objectName: "clipboardImport"
+        anchors.centerIn: parent
+        width: Math.min(460, window.width - 30)
+        title: qsTr("Import from Clipboard")
+        modal: true
+        closePolicy: request ? Popup.NoAutoClose : Popup.CloseOnEscape
+        property int request: 0
+        property string importedText: ""
+        property string target: ""
+        property var urls: []
+        property string detail: ""
+
+        function edit(text, standaloneUrls) {
+            importedText = text
+            urls = standaloneUrls
+            target = ""
+            detail = ""
+            importGroupName.text = qsTr("Imported profiles")
+            open()
+            if (!urls.length) importGroupName.forceActiveFocus()
+        }
+
+        function submit() {
+            if (urls.length) {
+                for (const address of urls)
+                    backend.request("add_subscription", {url: address})
+                close()
+            } else if (target) {
+                request = backend.request("paste", {group: target, text: importedText})
+            } else if (importGroupName.text.trim()) {
+                request = backend.request("create_group", {name: importGroupName.text.trim()})
+            }
+        }
+
+        function handleReply(id, command, ok, data, failure) {
+            if (!request || request !== id) return false
+            request = 0
+            if (!ok) {
+                detail = desktop.explain(failure) || qsTr("Import failed")
+                return true
+            }
+            if (command === "create_group") {
+                target = data.group
+                submit()
+            } else {
+                operations.acknowledged(command, data)
+                close()
+            }
+            return true
+        }
+
+        function unavailable(message) {
+            if (!request) return
+            request = 0
+            detail = message
+        }
+
+        onClosed: {
+            importedText = ""
+            urls = []
+        }
+
+        contentItem: ColumnLayout {
+            Label {
+                Layout.fillWidth: true
+                wrapMode: Text.Wrap
+                text: clipboardDialog.urls.length
+                    ? qsTr("Add %1 subscriptions as separate groups?").arg(clipboardDialog.urls.length)
+                    : qsTr("Import the clipboard into a new manual group.")
+            }
+            TextField {
+                id: importGroupName
+                Layout.fillWidth: true
+                visible: !clipboardDialog.urls.length
+                enabled: !clipboardDialog.request && !clipboardDialog.target
+                placeholderText: qsTr("Group name")
+                onAccepted: if (enabled) clipboardDialog.submit()
+            }
+            Label {
+                Layout.fillWidth: true
+                visible: text.length > 0
+                text: clipboardDialog.detail
+                textFormat: Text.PlainText
+                wrapMode: Text.Wrap
+            }
+        }
+
+        footer: DialogButtonBox {
+            Button {
+                text: qsTr("Import")
+                enabled: backend.ready && !clipboardDialog.request
+                         && (clipboardDialog.urls.length > 0 || importGroupName.text.trim() !== "")
+                DialogButtonBox.buttonRole: DialogButtonBox.ActionRole
+                onClicked: clipboardDialog.submit()
+            }
+            Button {
+                text: qsTr("Cancel")
+                enabled: !clipboardDialog.request
+                DialogButtonBox.buttonRole: DialogButtonBox.RejectRole
+            }
+            onRejected: clipboardDialog.close()
+        }
+    }
+
+    Dialog {
+        id: sourcesDialog
+        width: Math.min(520, window.width - 30)
+        height: Math.min(360, window.height - 30)
+        anchors.centerIn: parent
+        title: qsTr("Subscription Sources")
+        modal: true
+        standardButtons: Dialog.Close
+        contentItem: ListView {
+            model: groupMenu.sources
+            clip: true
+            ScrollBar.vertical: ScrollBar { policy: ScrollBar.AsNeeded }
+            delegate: RowLayout {
+                required property var modelData
+                required property int index
+                width: ListView.view.width
+                ColumnLayout {
+                    Layout.fillWidth: true
+                    Label {
+                        Layout.fillWidth: true
+                        textFormat: Text.PlainText
+                        text: modelData.label || qsTr("Source %1").arg(index + 1)
+                        elide: Text.ElideRight
+                    }
+                    Label {
+                        Layout.fillWidth: true
+                        text: modelData.last_refresh
+                              ? qsTr("Updated %1").arg(new Date(modelData.last_refresh * 1000).toLocaleString(Qt.locale(), Locale.ShortFormat))
+                              : qsTr("No recorded refresh")
+                        elide: Text.ElideRight
+                    }
+                }
+                CheckBox {
+                    text: qsTr("Automatic updates")
+                    checked: modelData.automatic
+                    onToggled: backend.request("source_automatic", {source: modelData.id, enabled: checked})
+                }
+                Button {
+                    text: qsTr("Refresh")
+                    onClicked: backend.request("refresh", {source: modelData.id})
+                }
+            }
+        }
+    }
+
+    NativeDialogs.FileDialog {
+        id: archive
+        title: fileMode === NativeDialogs.FileDialog.SaveFile
+             ? qsTr("Export Application State · Archive Contains Credentials")
+             : qsTr("Preview Application State Archive")
+        onAccepted: {
+            const path = backend.localPath(selectedFile)
+            if (path)
+                backend.request(fileMode === NativeDialogs.FileDialog.SaveFile ? "export" : "preview_import", {path: path})
+            else
+                window.problem = qsTr("Choose an archive on the local filesystem.")
+        }
+    }
+
+    Dialog {
+        id: confirmation
+        objectName: "confirmation"
+        width: Math.min(510, window.width - 30)
+        anchors.centerIn: parent
+        title: qsTr("Replace Application State?")
+        modal: true
+        standardButtons: Dialog.Yes | Dialog.Cancel
+        Label {
+            width: confirmation.availableWidth
+            wrapMode: Text.Wrap
+            textFormat: Text.PlainText
+            text: qsTr("Archive schema %1, revision %2. It contains %3 groups, %4 subscriptions and %5 profiles. Import replaces all local application state, including connection intent.")
+                  .arg(window.importPreview.schema).arg(window.importPreview.revision)
+                  .arg(window.importPreview.groups).arg(window.importPreview.sources)
+                  .arg(window.importPreview.profiles)
+        }
+        onAccepted: backend.request("import", {token: window.importPreview.token})
+        onClosed: window.importPreview = ({})
+    }
+
+    RoutingEditor {
+        id: routingEditor
+        objectName: "routingEditor"
+        modal: true
+        anchors.centerIn: parent
+        width: Math.min(700, window.width - 32)
+        height: Math.min(565, window.height - 32)
+    }
+
+    AdvancedSettings {
+        id: advanced
+        objectName: "advanced"
+        modal: true
+        anchors.centerIn: parent
+        width: Math.min(780, window.width - 32)
+        height: Math.min(660, window.height - 32)
+        currentSettings: window.settings
+        defaultSettings: window.settingsDefaults || backend.state.settings_defaults || ({})
+        onApply: update => { advanced.requestId = window.applySettings(update) }
+        onOpenArchive: function(save) {
+            advanced.close()
+            archive.fileMode = save ? NativeDialogs.FileDialog.SaveFile : NativeDialogs.FileDialog.OpenFile
+            archive.open()
+        }
+    }
+}

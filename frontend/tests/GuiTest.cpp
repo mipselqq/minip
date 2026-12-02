@@ -1,0 +1,555 @@
+#include "Backend.h"
+#include "Desktop.h"
+#include "ProfileTable.h"
+#include "StatusIcon.h"
+
+#include <QApplication>
+#include <QQmlApplicationEngine>
+#include <QQmlContext>
+#include <QQmlExpression>
+#include <QQuickItem>
+#include <QQuickStyle>
+#include <QQuickWindow>
+#include <QSignalSpy>
+#include <QScreen>
+#include <chrono>
+#include <mutex>
+#include <QtTest>
+
+static QVariant evaluate(QObject *object, const QString &script)
+{
+    QQmlExpression expression(qmlContext(object), object, script);
+    const auto value = expression.evaluate();
+    if (expression.hasError())
+        qFatal() << expression.error().toString();
+    return value;
+}
+
+class GuiTest : public QObject
+{
+    Q_OBJECT
+private slots:
+    void essentialPaths();
+    void stdoutClosure();
+    void backgroundWindow();
+    void benchmark();
+};
+
+void GuiTest::essentialPaths()
+{
+    Backend backend;
+    Desktop desktop(backend);
+    ProfileTable profiles(backend);
+    QQmlApplicationEngine engine;
+    engine.addImageProvider("status", new StatusIcon);
+    engine.rootContext()->setContextProperty("backend", &backend);
+    engine.rootContext()->setContextProperty("desktop", &desktop);
+    engine.rootContext()->setContextProperty("profileTable", &profiles);
+    engine.rootContext()->setContextProperty("startInTray", false);
+    engine.load(QUrl::fromLocalFile(QStringLiteral(APP_DIR "/Main.qml")));
+    QVERIFY(!engine.rootObjects().isEmpty());
+    auto *window = qobject_cast<QQuickWindow *>(engine.rootObjects().first());
+    auto *view = window->findChild<QObject *>("profiles");
+    auto *table = window->findChild<QQuickItem *>("table");
+    auto *sidebar = window->findChild<QQuickItem *>("sidebar");
+    auto *menu = window->findChild<QObject *>("rowMenu");
+    auto *operations = window->findChild<QObject *>("operations");
+    auto *confirmation = window->findChild<QObject *>("confirmation");
+    auto *advanced = window->findChild<QObject *>("advanced");
+    auto *editor = window->findChild<QObject *>("routingEditor");
+    auto *rejections = window->findChild<QObject *>("rejectionDialog");
+    auto *drawer = window->findChild<QObject *>("connectionDrawer");
+    auto *connectionRows = window->findChild<QObject *>("connectionRows");
+    auto *coreRows = window->findChild<QObject *>("coreLogRows");
+    auto *coreLevel = window->findChild<QObject *>("coreLogLevel");
+    QVERIFY(view && table && sidebar && menu && operations && confirmation && advanced && editor && rejections);
+    QVERIFY(drawer && connectionRows && coreRows && coreLevel);
+    backend.start();
+    QTRY_COMPARE(profiles.rowCount(), 2500);
+    QVERIFY(table->height() > 200);
+    QCOMPARE(profiles.keyAt(1), "p1");
+    auto cells = [&](const QString &id) {
+        return profiles.data(profiles.index(profiles.indexOf(id)), Qt::UserRole + 5).toList();
+    };
+    QCOMPARE(cells("p1").at(6).toString(), "1.5");
+    QVERIFY(!view->property("filtersVisible").toBool());
+    QVERIFY(QTest::qWaitForWindowActive(window));
+    // Let ListView finish incubating its initial buffer before resetting its model.
+    QTest::qWait(100);
+    evaluate(view, "focusTable()");
+    const QPointF wheelPoint = table->mapToScene(QPointF(120, 80));
+    auto wheel = [&](QPoint pixels, QPoint angle, Qt::ScrollPhase phase) {
+        QWheelEvent event(wheelPoint, window->mapToGlobal(wheelPoint.toPoint()), pixels, angle,
+                          Qt::NoButton, Qt::NoModifier, phase, false);
+        QCoreApplication::sendEvent(window, &event);
+    };
+    const qreal firstOffset = table->property("contentY").toReal();
+    wheel(QPoint(0, -13), QPoint(), Qt::ScrollUpdate);
+    QCOMPARE(table->property("contentY").toReal(), firstOffset + 13);
+    wheel(QPoint(0, -41), QPoint(), Qt::ScrollMomentum);
+    QTest::qWait(100);
+    QCOMPARE(table->property("contentY").toReal(), firstOffset + 13);
+    wheel(QPoint(), QPoint(0, -120), Qt::NoScrollPhase);
+    const qreal wheelOffset = firstOffset + 13 + QApplication::wheelScrollLines()
+                              * evaluate(view, "rowHeight").toReal();
+    QCOMPARE(table->property("contentY").toReal(), wheelOffset);
+    QTest::qWait(100);
+    QCOMPARE(table->property("contentY").toReal(), wheelOffset);
+
+    QTest::keyClick(window, Qt::Key_Slash);
+    QTRY_VERIFY(view->property("filtersVisible").toBool());
+    auto *filter = window->activeFocusItem();
+    QVERIFY(filter);
+    QCOMPARE(filter->objectName(), "columnFilter3");
+    QCOMPARE(filter->property("text").toString(), "");
+    QTest::keyClick(window, Qt::Key_Slash);
+    QCOMPARE(filter->property("text").toString(), "/");
+    QTRY_COMPARE(profiles.rowCount(), 0);
+    QTest::keyClick(window, Qt::Key_Escape);
+    QVERIFY(!view->property("filtersVisible").toBool());
+    QCOMPARE(window->activeFocusItem(), table);
+    QCOMPARE(profiles.rowCount(), 0);
+    QTest::keyClick(window, Qt::Key_Slash);
+    QTRY_COMPARE(window->activeFocusItem(), filter);
+    QCOMPARE(filter->property("text").toString(), "/");
+    evaluate(view, "clearFilters()");
+    QTRY_COMPARE(filter->property("text").toString(), "");
+    QTRY_COMPARE(profiles.rowCount(), 2500);
+    QTest::keyClick(window, Qt::Key_Escape);
+
+    evaluate(window, "groupDialog.edit()");
+    QTRY_VERIFY(evaluate(window, "groupDialog.opened").toBool());
+    QTest::keyClick(window, Qt::Key_Slash);
+    QCOMPARE(evaluate(window, "groupDialog.contentItem.text").toString(), "/");
+    backend.copy("clipboard");
+    QTest::keyClick(window, Qt::Key_V, Qt::ControlModifier);
+    QCOMPARE(evaluate(window, "groupDialog.contentItem.text").toString(), "/clipboard");
+    QVERIFY(!view->property("filtersVisible").toBool());
+    QTest::keyClick(window, Qt::Key_Escape);
+    QTRY_VERIFY(!evaluate(window, "groupDialog.visible").toBool());
+
+    auto *header = window->findChild<QQuickItem *>("headerStrip");
+    QVERIFY(header);
+    const int latencyX = evaluate(view, "widths.slice(0, 5).reduce((x, _, column) => x + cellWidth(column), 0)")
+        .toInt() + 10;
+    const auto latencyHeader = header->mapToScene(QPointF(latencyX, header->height() / 2)).toPoint();
+    QTest::mouseClick(window, Qt::LeftButton, Qt::NoModifier, latencyHeader);
+    QCOMPARE(profiles.sortColumn(), 5);
+    QCOMPARE(profiles.sortDirection(), 1);
+    QTest::mouseClick(window, Qt::LeftButton, Qt::NoModifier, latencyHeader);
+    QCOMPARE(profiles.sortDirection(), -1);
+    QTest::mouseClick(window, Qt::LeftButton, Qt::NoModifier, latencyHeader);
+    QCOMPARE(profiles.sortDirection(), 0);
+
+    profiles.cycleSort(7);
+    QCOMPARE(profiles.keyAt(0), "p0");
+    profiles.cycleSort(7);
+    QCOMPARE(profiles.keyAt(0), "p2499");
+    profiles.cycleSort(7);
+    QCOMPARE(profiles.keyAt(0), "p0");
+
+    evaluate(table, "positionViewAtBeginning()");
+    QTest::qWait(50);
+    const QPoint first = table->mapToScene(QPointF(120, 10)).toPoint();
+    const QPoint second = table->mapToScene(QPointF(120, evaluate(view, "rowHeight").toInt() + 10)).toPoint();
+    QTest::mouseClick(window, Qt::LeftButton, Qt::NoModifier, first);
+    QTRY_COMPARE(view->property("currentId").toString(), "p0");
+    QTest::mouseClick(window, Qt::LeftButton, Qt::ControlModifier, second);
+    QTRY_COMPARE(evaluate(view, "Object.keys(selected).join(',')").toString(), "p0,p1");
+    QTest::mouseClick(window, Qt::RightButton, Qt::NoModifier, first);
+    QTRY_VERIFY(menu->property("opened").toBool());
+    QCOMPARE(evaluate(window, "menuProfiles.join(',')").toString(), "p0,p1");
+    evaluate(menu, "close()");
+    QTRY_VERIFY(!menu->property("opened").toBool());
+
+    profiles.setGrouped(true);
+    profiles.filter(3, "Sample 1");
+    evaluate(view, "groupClicked('a'); focusTable()");
+    QTest::keyPress(window, Qt::Key_Control);
+    const auto selectAll = [&] {
+        QKeyEvent press(QEvent::KeyPress, Qt::Key_A, Qt::ControlModifier);
+        QCoreApplication::sendEvent(window, &press);
+        QKeyEvent release(QEvent::KeyRelease, Qt::Key_A, Qt::ControlModifier);
+        QCoreApplication::sendEvent(window, &release);
+    };
+    selectAll();
+    QTRY_COMPARE(evaluate(view, "Object.keys(selected).length").toInt(), profiles.matching("a").size());
+    selectAll();
+    QTRY_COMPARE(evaluate(view, "Object.keys(selected).length").toInt(), profiles.matching().size());
+    QTest::keyRelease(window, Qt::Key_Control);
+    QCOMPARE(view->property("groupSelectedAll").toBool(), false);
+    profiles.filter(3, "");
+    const int rowHeight = evaluate(view, "rowHeight").toInt();
+    const QPoint start = sidebar->mapToScene(QPointF(30, rowHeight / 2.)).toPoint();
+    const QPoint end = start + QPoint(0, rowHeight);
+    QTest::mousePress(window, Qt::LeftButton, Qt::NoModifier, start);
+    QTest::mouseMove(window, start + QPoint(0, 15));
+    QTest::mouseMove(window, end);
+    QTest::mouseRelease(window, Qt::LeftButton, Qt::NoModifier, end);
+    QTRY_COMPARE_WITH_TIMEOUT(profiles.keyAt(0), "group:b", 2000);
+    profiles.setGrouped(false);
+
+    backend.copy("synthetic paste");
+    evaluate(window, "paste('b')");
+    QVERIFY(window->property("problem").toString().contains("manual group"));
+    evaluate(view, "groupClicked('a'); focusTable()");
+    QCOMPARE(view->property("sidebarGroup").toString(), "a");
+    QTest::keyClick(window, Qt::Key_V, Qt::ControlModifier);
+    QTRY_VERIFY(rejections->property("opened").toBool());
+    QVERIFY(rejections->property("report").toString().contains("Entry 2: Unsupported option"));
+    evaluate(rejections, "close()");
+    QTRY_VERIFY(!rejections->property("visible").toBool());
+    evaluate(view, "focusTable()");
+    QTest::keyClick(window, Qt::Key_Escape);
+    QTRY_VERIFY(view->property("sidebarGroup").toString().isEmpty());
+
+    backend.copy("https://example.invalid/subscription");
+    QTest::keyClick(window, Qt::Key_V, Qt::ControlModifier);
+    QTRY_VERIFY(evaluate(window, "subscriptionDialog.opened").toBool());
+    QCOMPARE(evaluate(window, "subscriptionDialog.contentItem.text").toString(),
+             "https://example.invalid/subscription");
+    QCOMPARE(evaluate(window, "subscriptionDialog.group").toString(), "");
+    QTest::keyClick(window, Qt::Key_Escape);
+    QTRY_VERIFY(!evaluate(window, "subscriptionDialog.visible").toBool());
+
+    evaluate(view, "focusTable()");
+    backend.copy("vless://synthetic");
+    QTest::keyClick(window, Qt::Key_V, Qt::ControlModifier);
+    QTRY_VERIFY(evaluate(window, "clipboardDialog.opened").toBool());
+    evaluate(window, "clipboardDialog.submit()");
+    QTRY_VERIFY(!evaluate(window, "clipboardDialog.visible").toBool());
+
+    backend.request("connect", {{"profile", "p1"}, {"mode", "proxy"}});
+    QTRY_COMPARE(desktop.marker(), "checking");
+    QTRY_COMPARE(cells("p1").at(2).toString(), "sing-box");
+    // An unrelated user-facing error survives a failed check and its recovery.
+    evaluate(window, "paste('b')");
+    const auto unrelated = window->property("problem").toString();
+    QVERIFY(unrelated.contains("manual group"));
+    backend.request("verify");
+    QTRY_COMPARE(desktop.marker(), "unavailable");
+    QTRY_VERIFY(evaluate(operations, "!!finished[20]").toBool());
+    QVERIFY(desktop.healthTip().contains("Controlled service unavailable"));
+    QCOMPARE(window->property("problem").toString(), unrelated);
+    backend.request("test_verified");
+    QTRY_COMPARE(desktop.marker(), "connected");
+    QVERIFY(!drawer->property("visible").toBool());
+    evaluate(view, "trafficOpen = true");
+    QTRY_COMPARE(connectionRows->property("count").toInt(), 2);
+    QCOMPARE(evaluate(drawer, "sample.connections[0].destination").toString(), "example.invalid:443");
+    QCOMPARE(evaluate(drawer, "sample.proxy.rx").toInt(), 25600);
+    QVERIFY(evaluate(drawer, "sample.host === undefined").toBool());
+    QCOMPARE(backend.coreLog()->rowCount(), 0);
+    drawer->setProperty("currentTab", 1);
+    QTRY_COMPARE(backend.coreLog()->rowCount(), 2);
+    QTRY_COMPARE(backend.coreMissed(), 2);
+    QTRY_COMPARE(backend.coreDropped(), 3);
+    QCOMPARE(coreLevel->property("currentIndex").toInt(), 1);
+    QCOMPARE(coreRows->property("count").toInt(), 0);
+    coreLevel->setProperty("currentIndex", 2);
+    QTRY_COMPARE(coreRows->property("count").toInt(), 1);
+    coreLevel->setProperty("currentIndex", 0);
+    QTRY_COMPARE(coreRows->property("count").toInt(), 2);
+    auto *item = qvariant_cast<QQuickItem *>(evaluate(coreRows, "itemAtIndex(0)"));
+    QTRY_VERIFY((item = qvariant_cast<QQuickItem *>(evaluate(coreRows, "itemAtIndex(0)"))));
+    auto *severity = item->findChild<QObject *>("logSeverity");
+    auto *message = item->findChild<QObject *>("logMessage");
+    QVERIFY(severity && message);
+    QCOMPARE(severity->property("text").toString(), "Warning");
+    QCOMPARE(message->property("text").toString(), "<b>connection refused</b>");
+    QVERIFY(evaluate(message, "textFormat === Text.PlainText").toBool());
+    QVERIFY(severity->property("color").value<QColor>() != message->property("color").value<QColor>());
+
+    QSignalSpy subscriptions(&backend, &Backend::reply);
+    drawer->setProperty("currentTab", 2);
+    QTRY_VERIFY(std::any_of(subscriptions.cbegin(), subscriptions.cend(), [](const auto &reply) {
+        return reply.at(1).toString() == "subscribe_core_logs";
+    }));
+    QCOMPARE(backend.coreLog()->rowCount(), 0);
+    auto *applicationLog = backend.applicationLog();
+    QStringList appMessages;
+    for (int i = 0; i < applicationLog->rowCount(); ++i)
+        appMessages.append(applicationLog->index(i, 0).data(Qt::UserRole).toMap().value("message").toString());
+    const QString activity = appMessages.join('\n');
+    QVERIFY(activity.contains("Verify connection") && activity.contains("Checking connectivity"));
+    QVERIFY(activity.contains("Connected"));
+    QVERIFY(!activity.contains("vless://synthetic") && !activity.contains("https://example.invalid/subscription"));
+
+    drawer->setProperty("currentTab", 1);
+    QTRY_COMPARE(backend.coreLog()->rowCount(), 3);
+    const auto late = backend.coreLog()->index(2, 0).data(Qt::UserRole).toMap();
+    QCOMPARE(late.value("instance").toString(), "88336611-test");
+    QCOMPARE(late.value("source").toString(), "test");
+    QCOMPARE(backend.coreDropped(), 3);
+
+    backend.request("test_core_burst");
+    QTRY_COMPARE(backend.coreLog()->rowCount(), 511);
+    QVERIFY(backend.coreLog()->property("evicted").toInt() > 0);
+    const auto tail = backend.coreLog()->index(510, 0).data(Qt::UserRole).toMap();
+    QCOMPARE(tail.value("sequence").toInt(), 547);
+    auto *logContent = qvariant_cast<QQuickItem *>(coreRows->property("contentItem"));
+    QVERIFY(logContent && logContent->childItems().size() < 100);
+    evaluate(coreRows, "positionViewAtIndex(200, ListView.Beginning)");
+    evaluate(coreRows, "parent.parent.rememberScroll()");
+    const int anchor = evaluate(coreRows, "indexAt(1, contentY + 1)").toInt();
+    QVERIFY(anchor > 100 && anchor < 300);
+    evaluate(view, "trafficOpen = false");
+    QTRY_COMPARE(connectionRows->property("count").toInt(), 0);
+    QTRY_COMPARE(backend.coreLog()->rowCount(), 0);
+    evaluate(view, "trafficOpen = true");
+    QTRY_COMPARE(backend.coreLog()->rowCount(), 511);
+    QTRY_COMPARE(evaluate(coreRows, "indexAt(1, contentY + 1)").toInt(), anchor);
+    evaluate(view, "trafficOpen = false");
+    QVERIFY(!desktop.healthTip().contains("Controlled service unavailable"));
+    QCOMPARE(window->property("problem").toString(), unrelated);
+
+    profiles.setGrouped(true);
+    profiles.cycleSort(4);
+    evaluate(window, "menuProfiles = ['p1', 'p2']; requestScan(true)");
+    QTRY_COMPARE(evaluate(operations, "running[25] && running[25].reported").toInt(), 1);
+    QCOMPARE(cells("p1").at(4).toString(), "100.00 Mbps");
+    QVERIFY(cells("p2").at(4).toString().startsWith("~"));
+    QCOMPARE(profiles.keyAt(profiles.groupIndex("b") + 1), "p2");
+    evaluate(operations, "cancel(25)");
+    QTRY_COMPARE(evaluate(operations, "Object.keys(running).length").toInt(), 0);
+    QTRY_VERIFY(cells("p2").at(4).toString().isEmpty());
+    QCOMPARE(profiles.keyAt(profiles.groupIndex("b") + 1), "p0");
+    profiles.setGrouped(false);
+    backend.request("test_scan_failure");
+    QTRY_VERIFY(window->property("problem").toString().contains("VPN core is missing"));
+    QVERIFY(cells("p2").at(4).toString().isEmpty());
+    QCOMPARE(cells("p1").at(4).toString(), "100.00 Mbps");
+
+    evaluate(window, "editSettings()");
+    QTRY_VERIFY(advanced->property("opened").toBool());
+    evaluate(advanced, "update('deep_scan', true); apply(draft)");
+    QTRY_VERIFY(!advanced->property("opened").toBool());
+    QTRY_VERIFY(backend.state().value("settings").toMap().value("deep_scan").toBool());
+
+    evaluate(editor, "edit(); choose(3); save(false)");
+    QTRY_VERIFY(editor->property("feedback").toString().contains("Line 2"));
+    evaluate(editor, "close()");
+    backend.request("preview_import", {{"path", "/tmp/mock.minip"}});
+    QTRY_VERIFY(confirmation->property("opened").toBool());
+    evaluate(confirmation, "accept()");
+    QTRY_VERIFY(profiles.grouped());
+
+    QSignalSpy stopped(&backend, &Backend::stopped);
+    backend.shutdown(false);
+    QTRY_COMPARE(stopped.count(), 1);
+    QVERIFY(desktop.marker().isEmpty());
+}
+
+void GuiTest::stdoutClosure()
+{
+    Backend backend;
+    backend.start();
+    QTRY_VERIFY(backend.ready());
+    QCOMPARE(backend.coreLog()->rowCount(), 0);
+    QCOMPARE(backend.coreMissed(), 0);
+    backend.setCoreLogsEnabled(true);
+    QTRY_COMPARE(backend.coreLog()->rowCount(), 2);
+    backend.request("test_eof");
+    QTRY_VERIFY_WITH_TIMEOUT(!backend.ready(), 500);
+}
+
+
+void GuiTest::backgroundWindow()
+{
+    Backend backend;
+    Desktop desktop(backend);
+    ProfileTable profiles(backend);
+    QQmlApplicationEngine engine;
+    engine.addImageProvider("status", new StatusIcon);
+    engine.rootContext()->setContextProperty("backend", &backend);
+    engine.rootContext()->setContextProperty("desktop", &desktop);
+    engine.rootContext()->setContextProperty("profileTable", &profiles);
+    engine.rootContext()->setContextProperty("startInTray", false);
+    engine.load(QUrl::fromLocalFile(QStringLiteral(APP_DIR "/Main.qml")));
+    auto *window = qobject_cast<QQuickWindow *>(engine.rootObjects().value(0));
+    QVERIFY(window);
+    auto *view = window->findChild<QObject *>("profiles");
+    auto *table = window->findChild<QObject *>("table");
+    auto *drawer = window->findChild<QObject *>("connectionDrawer");
+    QVERIFY(view && table && drawer);
+    backend.start();
+    QTRY_COMPARE(profiles.rowCount(), 2500);
+
+    QSignalSpy replies(&backend, &Backend::reply);
+    const auto dataFor = [&](int id) {
+        for (const auto &reply : replies)
+            if (reply.at(0).toInt() == id)
+                return reply.at(3).toMap();
+        return QVariantMap();
+    };
+
+    evaluate(view, "restoreSelection('p3'); editFilter(3, 'Sample'); trafficOpen = true");
+    drawer->setProperty("currentTab", 1);
+    QTRY_COMPARE(backend.coreLog()->rowCount(), 2);
+    evaluate(table, "positionViewAtIndex(200, ListView.Beginning)");
+    const auto anchor = [&] { return profiles.keyAt(evaluate(view, "firstVisibleRow()").toInt()); };
+    const QString key = anchor();
+    QVERIFY(!key.isEmpty());
+
+    const int before = backend.request("test_counters");
+    QTRY_VERIFY(!dataFor(before).isEmpty());
+    int expectedSnapshots = dataFor(before).value("snapshots").toInt();
+    int expectedRows = 2500;
+    for (bool minimize : {false, true}) {
+        if (minimize) {
+            window->showMinimized();
+        } else {
+            // The resize debounce is still pending when the window is hidden.
+            evaluate(window, "width = 1160");
+            QTRY_VERIFY(evaluate(window, "rememberLayout.running").toBool());
+            window->hide();
+        }
+        QTRY_VERIFY(!backend.foreground());
+        if (minimize)
+            QCOMPARE(window->visibility(), QWindow::Minimized);
+        QTRY_COMPARE(backend.coreLog()->rowCount(), 0);
+        const int change = backend.request("test_background");
+        QTRY_VERIFY(!dataFor(change).isEmpty());
+        const int nextRevision = dataFor(change).value("revision").toInt();
+        QTRY_VERIFY(desktop.status().contains("Recovering"));
+        QTest::qWait(150);
+        QCOMPARE(profiles.rowCount(), expectedRows);
+        QVERIFY(backend.state().value("revision").toInt() < nextRevision);
+        const int hidden = backend.request("test_counters");
+        QTRY_VERIFY(!dataFor(hidden).isEmpty());
+        QCOMPARE(dataFor(hidden).value("snapshots").toInt(), expectedSnapshots);
+
+        window->showNormal();
+        QTRY_VERIFY(backend.foreground());
+        QTRY_COMPARE(backend.state().value("revision").toInt(), nextRevision);
+        QCOMPARE(backend.state().value("ui").toMap().value("width").toInt(), 1160);
+        --expectedRows;
+        QTRY_COMPARE(profiles.rowCount(), expectedRows);
+        QCOMPARE(view->property("currentId").toString(), "p3");
+        QCOMPARE(evaluate(view, "filters[3]").toString(), "Sample");
+        QCOMPARE(anchor(), key);
+        const int visible = backend.request("test_counters");
+        QTRY_VERIFY(!dataFor(visible).isEmpty());
+        QCOMPARE(dataFor(visible).value("snapshots").toInt(), ++expectedSnapshots);
+    }
+
+    drawer->setProperty("currentTab", 2);
+    QTRY_VERIFY(backend.applicationLog()->rowCount() > 0);
+    window->hide();
+    QTRY_VERIFY(!backend.foreground());
+    QCOMPARE(backend.applicationLog()->rowCount(), 0);
+    QSignalSpy inserts(backend.applicationLog(), &QAbstractItemModel::rowsInserted);
+    const int burst = backend.request("test_activity_burst");
+    QTRY_VERIFY(std::any_of(replies.cbegin(), replies.cend(), [burst](const auto &reply) {
+        return reply.at(0).toInt() == burst;
+    }));
+    QCOMPARE(inserts.count(), 0);
+    QCOMPARE(backend.applicationLog()->rowCount(), 0);
+
+    window->showNormal();
+    QTRY_COMPARE(backend.applicationLog()->rowCount(), 511);
+    QVERIFY(backend.applicationLog()->property("evicted").toInt() > 0);
+    QSignalSpy stopped(&backend, &Backend::stopped);
+    backend.shutdown(false);
+    QTRY_COMPARE(stopped.count(), 1);
+}
+
+void GuiTest::benchmark()
+{
+    if (qEnvironmentVariableIsEmpty("TEST_PERFORMANCE"))
+        QSKIP("Performance scenario runs only on request");
+    Backend backend;
+    Desktop desktop(backend);
+    ProfileTable profiles(backend);
+    QQmlApplicationEngine engine;
+    engine.addImageProvider("status", new StatusIcon);
+    engine.rootContext()->setContextProperty("backend", &backend);
+    engine.rootContext()->setContextProperty("desktop", &desktop);
+    engine.rootContext()->setContextProperty("profileTable", &profiles);
+    engine.rootContext()->setContextProperty("startInTray", true);
+    engine.load(QUrl::fromLocalFile(QStringLiteral(APP_DIR "/Main.qml")));
+    auto *window = qobject_cast<QQuickWindow *>(engine.rootObjects().first());
+    auto *table = window->findChild<QQuickItem *>("table");
+    QVERIFY(window && table);
+    window->setFlag(Qt::WindowDoesNotAcceptFocus, true);
+    QScreen *panel = nullptr;
+    for (auto *screen : QGuiApplication::screens()) {
+        if (screen->name().startsWith("eDP")) {
+            panel = screen;
+            break;
+        }
+    }
+    QVERIFY(panel);
+    window->setScreen(panel);
+    window->setPosition(panel->geometry().topLeft() + QPoint(40, 40));
+    window->show();
+    QVERIFY(QTest::qWaitForWindowExposed(window));
+    panel = window->screen();
+    backend.start();
+    QTRY_COMPARE(profiles.rowCount(), qEnvironmentVariableIntValue("TEST_PROFILE_COUNT"));
+    profiles.cycleSort(4);
+    QTest::qWait(500);
+
+    using Clock = std::chrono::steady_clock;
+    auto last = Clock::time_point();
+    std::vector<double> intervals;
+    std::mutex lock;
+    auto frames = connect(window, &QQuickWindow::frameSwapped, this, [&] {
+        std::lock_guard guard(lock);
+        const auto now = Clock::now();
+        if (last != Clock::time_point())
+            intervals.push_back(std::chrono::duration<double, std::milli>(now - last).count());
+        last = now;
+    }, Qt::DirectConnection);
+    auto *content = qvariant_cast<QQuickItem *>(table->property("contentItem"));
+    int delegates = 0;
+    int tick = 0;
+    QTimer driver;
+    driver.setTimerType(Qt::PreciseTimer);
+    driver.start(8);
+    connect(&driver, &QTimer::timeout, this, [&] {
+        table->setProperty("contentY", table->property("contentY").toDouble() + 8.0);
+        const double wave = std::sin(++tick / 12.);
+        window->resize(1160 + int(40 * wave), 680 + int(28 * wave));
+        int count = 0;
+        for (auto *item : content->childItems())
+            count += item->metaObject()->indexOfProperty("profileId") >= 0;
+        delegates = std::max(delegates, count);
+    });
+    backend.request("test_performance");
+    QEventLoop interval;
+    QTimer::singleShot(3400, &interval, &QEventLoop::quit);
+    interval.exec();
+    driver.stop();
+    disconnect(frames);
+    window->hide();
+    {
+        std::lock_guard guard(lock);
+        QVERIFY2(intervals.size() > 5, "No exposed frames");
+        std::sort(intervals.begin(), intervals.end());
+        const auto framePeriod = 1000 / panel->refreshRate();
+        int dropped = 0;
+        for (double interval : intervals)
+            dropped += std::max(0, qRound(interval / framePeriod) - 1);
+        qInfo().noquote() << QString("Render test on %1 (%2 Hz), %3 profiles, %4 intervals, p50=%5 ms, p95=%6 ms, "
+                                    "max=%7 ms, estimated missed periods=%8, peak profile delegates=%9")
+            .arg(panel->name()).arg(panel->refreshRate()).arg(profiles.rowCount()).arg(intervals.size())
+            .arg(intervals.at(intervals.size() / 2), 0, 'f', 2)
+            .arg(intervals.at(intervals.size() * 95 / 100), 0, 'f', 2)
+            .arg(intervals.back(), 0, 'f', 2).arg(dropped).arg(delegates);
+    }
+    QSignalSpy stopped(&backend, &Backend::stopped);
+    backend.shutdown(false);
+    QTRY_COMPARE(stopped.count(), 1);
+}
+
+int main(int argc, char **argv)
+{
+    QApplication app(argc, argv);
+    app.setQuitOnLastWindowClosed(false);
+    if (qEnvironmentVariableIsEmpty("QT_QUICK_CONTROLS_STYLE"))
+        QQuickStyle::setStyle("Fusion");
+    GuiTest test;
+    return QTest::qExec(&test, argc, argv);
+}
+#include "GuiTest.moc"
