@@ -37,6 +37,41 @@ impl Profile {
         digest(&serde_json::to_vec(&self.config).expect("configuration is serializable"))
     }
 
+    // Used only as a refresh hint after exact matches, and only if unique in both snapshots.
+    pub fn source_identity(&self) -> Option<String> {
+        let endpoint = match &self.config {
+            Configuration::Share(share) => (&share.host[..], u64::from(share.port)),
+            Configuration::Native {
+                core: Core::Xray,
+                outbound,
+            } => {
+                let settings = &outbound["settings"];
+                let server = [&settings["vnext"][0], &settings["servers"][0], settings]
+                    .into_iter()
+                    .find(|value| value["address"].is_string() && value["port"].is_u64())?;
+                (server["address"].as_str()?, server["port"].as_u64()?)
+            }
+            Configuration::Native { core, outbound } => (
+                outbound["server"].as_str()?,
+                outbound[if *core == Core::Mihomo {
+                    "port"
+                } else {
+                    "server_port"
+                }]
+                .as_u64()?,
+            ),
+        };
+        let key = (
+            &self.name,
+            self.protocol(),
+            endpoint.0.to_ascii_lowercase(),
+            endpoint.1,
+        );
+        Some(digest(
+            &serde_json::to_vec(&key).expect("source identity is serializable"),
+        ))
+    }
+
     pub fn protocol(&self) -> &str {
         match &self.config {
             Configuration::Share(share) => &share.protocol,

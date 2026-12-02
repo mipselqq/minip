@@ -1166,6 +1166,15 @@ impl Control {
     }
 
     async fn start_fetch(&mut self, target: FetchTarget) -> Result<u64> {
+        if let FetchTarget::Refresh { source } = &target
+            && let Some(previous) = self.fetches.iter().find_map(|(id, (target, _))| {
+                matches!(target,FetchTarget::Refresh { source:current } if current == source)
+                    .then_some(*id)
+            })
+        {
+            self.fetches.remove(&previous);
+            self.outcome(previous, Err(Failure::cancelled())).await;
+        }
         ensure!(
             self.fetches.len() < 4,
             "four subscription operations are already running"
@@ -1185,7 +1194,6 @@ impl Control {
                 url.clone()
             }
             FetchTarget::Refresh { source } => {
-                ensure!(!self.fetches.values().any(|(target,_)| matches!(target, FetchTarget::Refresh { source:id } if id == source)), "subscription refresh is already running");
                 let entry = self
                     .store
                     .state

@@ -515,9 +515,39 @@ impl State {
                     .push(index);
             }
         }
-        let mut imported = HashSet::new();
-        for profile in import.profiles {
-            if let Some(index) = available.get_mut(&profile.revision()).and_then(Vec::pop) {
+        let matches: Vec<_> = import
+            .profiles
+            .iter()
+            .map(|profile| available.get_mut(&profile.revision()).and_then(Vec::pop))
+            .collect();
+        let mut imported: HashSet<_> = matches.iter().filter_map(|index| *index).collect();
+        let mut previous = BTreeMap::<_, Vec<_>>::new();
+        for (index, entry) in self.profiles.iter().enumerate() {
+            if entry.source.as_deref() == Some(id)
+                && !imported.contains(&index)
+                && let Some(key) = entry.profile.source_identity()
+            {
+                previous.entry(key).or_default().push(index);
+            }
+        }
+        let mut incoming = BTreeMap::<_, usize>::new();
+        for (index, profile) in matches.iter().zip(&import.profiles) {
+            if index.is_none()
+                && let Some(key) = profile.source_identity()
+            {
+                *incoming.entry(key).or_default() += 1;
+            }
+        }
+        for (profile, exact) in import.profiles.into_iter().zip(matches) {
+            let index = exact.or_else(|| {
+                let key = profile.source_identity()?;
+                if incoming.get(&key) != Some(&1) {
+                    return None;
+                }
+                let candidates = previous.get(&key)?;
+                (candidates.len() == 1).then(|| candidates[0])
+            });
+            if let Some(index) = index {
                 let entry = &mut self.profiles[index];
                 entry.profile = profile;
                 entry.missing_since_revision = None;
@@ -712,6 +742,36 @@ mod tests {
         assert_eq!(state.profiles[1].missing_since_revision, None);
         state.publish_source(&a, parse(first), 4, None).unwrap();
         assert_eq!(state.profiles[0].id, id);
+        assert_eq!(state.profiles[0].missing_since_revision, None);
+    }
+
+    #[test]
+    fn reuses_id_on_an_unambiguous_subscription_configuration_change() {
+        let mut state = State::default();
+        let source = state
+            .add_source("https://example.test/list".into(), None)
+            .unwrap();
+        state
+            .publish_source(
+                &source,
+                parse(b"socks5://u:old@localhost:1080#unique"),
+                1,
+                None,
+            )
+            .unwrap();
+        let id = state.profiles[0].id.clone();
+        let old_revision = state.profiles[0].profile.revision();
+        state
+            .publish_source(
+                &source,
+                parse(b"socks5://u:new@localhost:1080#unique"),
+                2,
+                None,
+            )
+            .unwrap();
+        assert_eq!(state.profiles.len(), 1);
+        assert_eq!(state.profiles[0].id, id);
+        assert_ne!(state.profiles[0].profile.revision(), old_revision);
         assert_eq!(state.profiles[0].missing_since_revision, None);
     }
 
