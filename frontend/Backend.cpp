@@ -1,0 +1,276 @@
+#include "Backend.h"
+
+#include <QApplication>
+#include <QClipboard>
+#include <QJsonDocument>
+#include <QUrl>
+
+Backend::Backend(QObject *parent) : QObject(parent)
+{
+    m_snapshotTimer.setSingleShot(true);
+    m_snapshotTimer.setInterval(80);
+    connect(&m_snapshotTimer, &QTimer::timeout, this, &Backend::requestSnapshot);
+    m_deadline.setSingleShot(true);
+    connect(&m_deadline, &QTimer::timeout, this, [this] {
+        if (!m_stopping)
+            loseBackend(tr("The VPN backend did not start."));
+        m_process.kill();
+    });
+    connect(&m_process, &QProcess::readyReadStandardOutput, this, &Backend::readOutput);
+    connect(&m_process, &QProcess::readyReadStandardError, this, [this] {
+        m_process.readAllStandardError();
+    });
+    connect(&m_process, &QProcess::readChannelFinished, this, [this] {
+        readOutput();
+        loseBackend(tr("The VPN backend closed its output."));
+    });
+    connect(&m_process, &QProcess::finished, this, [this] {
+        m_deadline.stop();
+        loseBackend(tr("The VPN backend exited."));
+        if (m_stopping)
+            emit stopped(m_restart);
+    });
+    connect(&m_process, &QProcess::errorOccurred, this, [this](QProcess::ProcessError error) {
+        if (error == QProcess::FailedToStart) {
+            m_deadline.stop();
+            loseBackend(tr("Could not start minip-backend. Check the installation and restart the application."));
+            if (m_stopping)
+                emit stopped(m_restart);
+        }
+    });
+}
+
+void Backend::start()
+{
+    const QString sibling = QCoreApplication::applicationDirPath() + "/minip-backend";
+    const QString program = qEnvironmentVariable("MINIP_BACKEND", sibling);
+    m_process.start(program, {});
+    m_deadline.start(5000);
+}
+
+int Backend::request(const QString &command, const QVariantMap &fields)
+{
+    if (!m_ready || (m_stopping && command != "quit" && command != "set_ui"))
+        return 0;
+    const int id = ++m_serial;
+    QJsonObject message = QJsonObject::fromVariantMap(fields);
+    message.insert("id", id);
+    message.insert("command", command);
+    m_requests.insert(id, command);
+    m_process.write(QJsonDocument(message).toJson(QJsonDocument::Compact) + '\n');
+    return id;
+}
+
+void Backend::shutdown(bool restart)
+{
+    if (m_stopping)
+        return;
+    m_stopping = true;
+    m_restart = restart;
+    emit stoppingChanged();
+    if (m_process.state() == QProcess::NotRunning) {
+        emit stopped(restart);
+        return;
+    }
+    request("quit");
+    m_process.closeWriteChannel();
+    m_deadline.start(3500);
+}
+
+void Backend::copy(const QString &text)
+{
+    QApplication::clipboard()->setText(text);
+}
+
+QString Backend::clipboard() const
+{
+    return QApplication::clipboard()->text();
+}
+
+QString Backend::localPath(const QUrl &url) const
+{
+    return url.toLocalFile();
+}
+
+void Backend::readOutput()
+{
+    m_buffer += m_process.readAllStandardOutput();
+    qsizetype start = 0;
+    while (!m_lost) {
+        const qsizetype end = m_buffer.indexOf('\n', start);
+        if (end < 0)
+            break;
+        const auto json = QJsonDocument::fromJson(m_buffer.mid(start, end - start));
+        if (!json.isObject()) {
+            loseBackend(tr("The VPN backend sent an invalid protocol message."));
+            m_process.kill();
+            break;
+        }
+        handle(json.object());
+        start = end + 1;
+    }
+    m_buffer.remove(0, start);
+}
+
+void Backend::handle(const QJsonObject &message)
+{
+    const QString name = message.value("event").toString();
+    if (!m_ready) {
+        if (name != "hello" || message.value("protocol").toInt() != 1) {
+            loseBackend(tr("The VPN backend uses an incompatible protocol."));
+            m_process.kill();
+            return;
+        }
+        m_deadline.stop();
+        m_ready = true;
+        m_proxy = message.value("proxy").toString();
+        requestSnapshot();
+        emit readyChanged();
+        return;
+    }
+
+    if (message.contains("reply")) {
+        const int id = message.value("reply").toInt();
+        const QString command = m_requests.take(id);
+        if (command.isEmpty())
+            return;
+        const bool ok = message.value("ok").toBool();
+        const QVariant data = message.value("data").toVariant();
+        if (id == m_snapshot) {
+            m_snapshot = 0;
+            if (ok) {
+                m_state = data.toMap();
+                setConnection(m_state.value("connection").toMap());
+                emit stateChanged();
+            }
+            if (m_snapshotDirty && !m_snapshotTimer.isActive())
+                m_snapshotTimer.start();
+        }
+        emit reply(id, command, ok, data, message.value("failure").toObject().toVariantMap());
+        return;
+    }
+
+    if (name == "connection") {
+        setConnection(message.value("connection").toObject().toVariantMap());
+    } else if (name == "state_changed") {
+        m_snapshotDirty = true;
+        if (!m_snapshot && !m_snapshotTimer.isActive())
+            m_snapshotTimer.start();
+    } else if (!name.isEmpty()) {
+        emit eventReceived(name, message.toVariantMap());
+    }
+}
+
+void Backend::setConnection(const QVariantMap &connection)
+{
+    if (m_connection == connection)
+        return;
+    m_connection = connection;
+    emit connectionChanged();
+}
+
+void Backend::loseBackend(const QString &message)
+{
+    if (m_lost)
+        return;
+    m_lost = true;
+    m_ready = false;
+    m_proxy.clear();
+    m_requests.clear();
+    m_snapshotTimer.stop();
+    setConnection({});
+    emit readyChanged();
+    if (!m_stopping)
+        emit unavailable(message);
+}
+
+void Backend::requestSnapshot()
+{
+    m_snapshotDirty = false;
+    m_snapshot = request("snapshot");
+}
+
+QString Backend::failureText(const QVariantMap &failure)
+{
+    const QString stage = failure.value("stage").toString();
+    const QString cause = failure.value("cause").toString();
+    const QString scope = failure.value("scope").toString();
+    const QString detail = failure.value("message").toString();
+    QString summary;
+    if (cause == "missing_core")
+        summary = tr("VPN core is missing");
+    else if (stage == "core_startup")
+        summary = tr("VPN core failed to start");
+    else if (stage == "tun_setup")
+        summary = tr("VPN interface could not be configured");
+    else if (cause == "process_exited")
+        summary = tr("VPN core exited");
+    else if (cause == "session_interrupted")
+        summary = tr("The VPN session was interrupted");
+    else if (cause == "host_network_unavailable")
+        summary = tr("Host network unavailable");
+    else if (cause == "network_changed")
+        summary = tr("The network changed");
+    else if (scope == "service")
+        summary = tr("Test service failed");
+    else if (stage == "get_headers")
+        summary = tr("HTTPS GET failed");
+    else if (stage == "get_body")
+        summary = tr("Could not read the HTTPS response");
+    else if (cause == "invalid_response")
+        summary = tr("The response did not pass validation");
+
+    return summary.isEmpty() ? detail
+         : detail.isEmpty() ? summary
+         : tr("%1. %2").arg(summary, detail);
+}
+
+QString Backend::statusText(const QVariantMap &connection)
+{
+    if (connection.isEmpty())
+        return tr("Connection health unavailable");
+    const auto active = connection.value("active").toMap();
+    const auto health = active.value("health").toMap();
+    const auto failure = connection.value("failure").toMap();
+    const QString phase = connection.value("phase").toString();
+    if (!failure.isEmpty() && phase != "active") {
+        const QString detail = failureText(failure);
+        return phase == "recovering" ? tr("Recovering: %1").arg(detail) : detail;
+    }
+    if (phase == "starting")
+        return tr("Starting VPN");
+    if (phase == "recovering")
+        return tr("Recovering connection");
+    if (phase == "waiting_for_network")
+        return tr("Waiting for network");
+    if (active.isEmpty())
+        return tr("Disconnected");
+    const QString state = health.value("state").toString();
+    if (state == "connected")
+        return tr("Connected");
+    if (state == "verification_failed") {
+        const auto checkFailure = health.value("failure").toMap();
+        const QString scope = checkFailure.value("scope").toString();
+        if (scope == "client" || scope == "network" || scope == "service") {
+            const QString detail = failureText(checkFailure);
+            return detail.isEmpty() ? tr("Verification unavailable") : detail;
+        }
+        return tr("Verification failed");
+    }
+    return tr("Checking");
+}
+
+QString Backend::marker(const QVariantMap &connection)
+{
+    const auto active = connection.value("active").toMap();
+    if (active.isEmpty())
+        return {};
+    const auto health = active.value("health").toMap();
+    const QString state = health.value("state").toString();
+    if (state == "verification_failed") {
+        const QString scope = health.value("failure").toMap().value("scope").toString();
+        if (scope == "client" || scope == "network" || scope == "service")
+            return "unavailable";
+    }
+    return state;
+}
