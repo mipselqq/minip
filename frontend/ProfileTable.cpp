@@ -37,11 +37,12 @@ QString displayRank(const QVariant &value)
     return displayNumber(value, rank == qFloor(rank) ? 0 : 1);
 }
 
-QString displayBytes(const QVariant &value)
+QString displayBytes(const QVariant &value, bool hideZero = false)
 {
     if (value.isNull())
         return {};
-    return QLocale().formattedDataSize(value.toLongLong());
+    const auto bytes = value.toLongLong();
+    return hideZero && bytes == 0 ? QString() : QLocale().formattedDataSize(bytes);
 }
 
 QVariant addTraffic(const QVariant &persisted, const QVariant &session)
@@ -404,7 +405,7 @@ ProfileTable::Row ProfileTable::makeRow(const QVariantMap &item, int number) con
     row.cells = {QString::number(number), row.values[Type], row.values[Core], row.values[Name],
                  prefix + displayNumber(rate, 2, tr(" Mbps")),
                  prefix + displayNumber(headers, 1, tr(" ms")),
-                 displayRank(place), displayBytes(row.values[Rx]), displayBytes(row.values[Tx])};
+                 displayRank(place), displayBytes(row.values[Rx], true), displayBytes(row.values[Tx], true)};
     if (!estimate.isNull())
         row.estimate = tr("Estimated page load: %1 ms").arg(displayNumber(estimate, 0));
 
@@ -414,7 +415,13 @@ ProfileTable::Row ProfileTable::makeRow(const QVariantMap &item, int number) con
 bool ProfileTable::matches(const Row &row) const
 {
     for (int i = 0; i < ColumnCount; ++i) {
-        if (!m_filters[i].isEmpty() && !row.cells.at(i).toString().contains(m_filters[i], Qt::CaseInsensitive))
+        if (m_filters[i].isEmpty())
+            continue;
+        auto text = row.cells.at(i).toString();
+        // Zero traffic is hidden in the table but remains searchable.
+        if (i >= Rx && text.isEmpty())
+            text = displayBytes(row.values[i]);
+        if (!text.contains(m_filters[i], Qt::CaseInsensitive))
             return false;
     }
     return true;

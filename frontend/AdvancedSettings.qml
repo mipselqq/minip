@@ -277,34 +277,50 @@ Dialog {
                         onToggled: dialog.updateIdentity("device_headers", checked)
                     }
                     GridLayout {
+                        id: deviceFields
                         columns: 2
+                        columnSpacing: 8
+                        rowSpacing: 8
                         Layout.fillWidth: true
+                        readonly property var fields: [["hwid", qsTr("Hardware ID")], ["model", qsTr("Model")],
+                                                       ["os", qsTr("Operating system")], ["os_version", qsTr("OS version")]]
                         Repeater {
-                            model: [["hwid", qsTr("Hardware ID")], ["model", qsTr("Model")],
-                                    ["os", qsTr("Operating system")], ["os_version", qsTr("OS version")]]
-                            delegate: RowLayout {
+                            model: deviceFields.fields
+                            Label {
+                                required property int index
                                 required property var modelData
-                                Layout.fillWidth: true
-                                Layout.columnSpan: 2
-                                Label { text: modelData[1]; Layout.preferredWidth: 130 }
-                                TextField {
-                                    Layout.fillWidth: true
-                                    Accessible.name: modelData[1]
-                                    text: dialog.identity[modelData[0]] || ""
-                                    onTextEdited: dialog.updateIdentity(modelData[0], text)
-                                }
+                                Layout.row: index
+                                Layout.column: 0
+                                text: modelData[1]
                             }
                         }
-                        Label { text: qsTr("HTTP version") }
+                        Repeater {
+                            model: deviceFields.fields
+                            TextField {
+                                required property int index
+                                required property var modelData
+                                Layout.row: index
+                                Layout.column: 1
+                                Layout.fillWidth: true
+                                Accessible.name: modelData[1]
+                                text: dialog.identity[modelData[0]] || ""
+                                onTextEdited: dialog.updateIdentity(modelData[0], text)
+                            }
+                        }
+                        Label { Layout.row: deviceFields.fields.length; Layout.column: 0; text: qsTr("HTTP version") }
                         ChoiceBox {
+                            Layout.row: deviceFields.fields.length
+                            Layout.column: 1
                             value: dialog.identity.http || "auto"
                             model: [{name: qsTr("Auto"), value: "auto"}, {name: "HTTP/1.1", value: "http1"},
                                     {name: "HTTP/2", value: "http2"}]
                             Accessible.name: qsTr("HTTP version")
                             onValueEdited: value => dialog.updateIdentity("http", value)
                         }
-                        Label { text: qsTr("TLS version") }
+                        Label { Layout.row: deviceFields.fields.length + 1; Layout.column: 0; text: qsTr("TLS version") }
                         ChoiceBox {
+                            Layout.row: deviceFields.fields.length + 1
+                            Layout.column: 1
                             value: dialog.identity.tls || "auto"
                             model: [{name: qsTr("Auto"), value: "auto"}, {name: "TLS 1.2", value: "tls12"},
                                     {name: "TLS 1.3", value: "tls13"}]

@@ -245,12 +245,19 @@ void GuiTest::essentialPaths()
     QTest::mouseClick(window, Qt::LeftButton, Qt::NoModifier, latencyHeader);
     QCOMPARE(profiles.sortDirection(), 0);
 
-    profiles.cycleSort(7);
-    QCOMPARE(profiles.keyAt(0), "p0");
-    profiles.cycleSort(7);
-    QCOMPARE(profiles.keyAt(0), "p2499");
-    profiles.cycleSort(7);
-    QCOMPARE(profiles.keyAt(0), "p0");
+    for (const int column : {7, 8}) {
+        QVERIFY(cells("p0").at(column).toString().isEmpty());
+        QCOMPARE(cells("p1").at(column).toString(), QLocale().formattedDataSize(column == 7 ? 10 : 50));
+        profiles.filter(column, QLocale().formattedDataSize(0));
+        QCOMPARE(profiles.keyAt(0), "p0");
+        profiles.clearFilters();
+        profiles.cycleSort(column);
+        QCOMPARE(profiles.keyAt(0), "p0");
+        QCOMPARE(profiles.keyAt(1), "p1");
+        profiles.cycleSort(column);
+        QCOMPARE(profiles.keyAt(profiles.rowCount() - 1), "p0");
+        profiles.cycleSort(column);
+    }
 
     evaluate(table, "positionViewAtBeginning()");
     QTest::qWait(50);
@@ -264,7 +271,7 @@ void GuiTest::essentialPaths()
     QTRY_VERIFY(menu->property("opened").toBool());
     QCOMPARE(evaluate(window, "menuProfiles.join(',')").toString(), "p0,p1");
     evaluate(menu, "close()");
-    QTRY_VERIFY(!menu->property("opened").toBool());
+    QTRY_VERIFY(!menu->property("visible").toBool());
 
     profiles.setGrouped(true);
     profiles.filter(3, "Sample 1");
@@ -283,9 +290,14 @@ void GuiTest::essentialPaths()
     QTest::keyRelease(window, Qt::Key_Control);
     QCOMPARE(view->property("groupSelectedAll").toBool(), false);
     profiles.filter(3, "");
-    const int rowHeight = evaluate(view, "rowHeight").toInt();
+    const int rowHeight = evaluate(sidebar, "itemAtIndex(0).height").toInt();
+    QCOMPARE(sidebar->property("wheelStep").toReal(), rowHeight);
+    evaluate(view, "sidebarGroup = ''");
+    const QPoint edge = sidebar->mapToScene(QPointF(30, rowHeight - 2)).toPoint();
+    QTest::mouseClick(window, Qt::LeftButton, Qt::NoModifier, edge);
+    QCOMPARE(view->property("sidebarGroup").toString(), "a");
     const QPoint start = sidebar->mapToScene(QPointF(30, rowHeight / 2.)).toPoint();
-    const QPoint end = start + QPoint(0, rowHeight);
+    const QPoint end = edge + QPoint(0, rowHeight);
     QTest::mousePress(window, Qt::LeftButton, Qt::NoModifier, start);
     QTest::mouseMove(window, start + QPoint(0, 15));
     QTest::mouseMove(window, end);
@@ -323,14 +335,14 @@ void GuiTest::essentialPaths()
     evaluate(window, "clipboardDialog.submit()");
     QTRY_VERIFY(!evaluate(window, "clipboardDialog.visible").toBool());
 
-    auto *footer = window->findChild<QQuickItem *>("mainFooter");
+    auto *toolbar = window->findChild<QQuickItem *>("mainToolbar");
     auto *diagnostics = window->findChild<QQuickItem *>("diagnosticsButton");
     auto *verify = window->findChild<QQuickItem *>("verifyButton");
     auto *status = window->findChild<QQuickItem *>("connectionStatus");
     auto *listener = window->findChild<QQuickItem *>("listenerAddress");
     auto *progress = window->findChild<QObject *>("operationProgress");
-    QVERIFY(footer && diagnostics && verify && status && listener && progress);
-    const auto footerHeight = footer->height();
+    QVERIFY(toolbar && diagnostics && verify && status && listener && progress);
+    const auto toolbarHeight = toolbar->height();
     auto click = [&](QQuickItem *button) {
         QTest::mouseClick(window, Qt::LeftButton, Qt::NoModifier, button->mapToScene(
             QPointF(button->width() / 2, button->height() / 2)).toPoint());
@@ -354,7 +366,7 @@ void GuiTest::essentialPaths()
     QVERIFY(checking.red() > checking.blue() && checking.green() > checking.blue());
     QVERIFY(!verify->isEnabled());
     QVERIFY(evaluate(activeRow, "Accessible.description").toString().contains("Checking"));
-    QCOMPARE(footer->height(), footerHeight);
+    QCOMPARE(toolbar->height(), toolbarHeight);
     QTRY_COMPARE(cells("p1").at(2).toString(), "sing-box");
     // An unrelated user-facing error survives a failed check and its recovery.
     evaluate(window, "paste('b')");
@@ -414,7 +426,7 @@ void GuiTest::essentialPaths()
     auto *proxyStats = drawer->findChild<QObject *>("proxySessionStats");
     QVERIFY(proxyStats);
     QCOMPARE(proxyStats->property("address").toString(), "192.0.2.1");
-    QCOMPARE(footer->height(), footerHeight);
+    QCOMPARE(toolbar->height(), toolbarHeight);
     QCOMPARE(evaluate(drawer, "sample.connections[0].destination").toString(), "example.invalid:443");
     QCOMPARE(evaluate(drawer, "sample.proxy.rx").toInt(), 25600);
     QVERIFY(evaluate(drawer, "sample.host === undefined").toBool());
@@ -435,9 +447,17 @@ void GuiTest::essentialPaths()
     QTRY_COMPARE(backend.coreDropped(), 3);
     QCOMPARE(coreLevel->property("currentIndex").toInt(), 1);
     QCOMPARE(coreRows->property("count").toInt(), 0);
-    coreLevel->setProperty("currentIndex", 2);
+    auto *warningLevel = qvariant_cast<QQuickItem *>(evaluate(coreLevel, "levels.itemAt(2)"));
+    QVERIFY(warningLevel);
+    click(warningLevel);
+    QCOMPARE(coreLevel->property("currentIndex").toInt(), 2);
+    QVERIFY(warningLevel->property("checked").toBool());
     QTRY_COMPARE(coreRows->property("count").toInt(), 1);
-    coreLevel->setProperty("currentIndex", 0);
+    warningLevel->forceActiveFocus();
+    QTest::keyClick(window, Qt::Key_Left);
+    QCOMPARE(coreLevel->property("currentIndex").toInt(), 1);
+    QTest::keyClick(window, Qt::Key_Left);
+    QCOMPARE(coreLevel->property("currentIndex").toInt(), 0);
     QTRY_COMPARE(coreRows->property("count").toInt(), 2);
     auto *item = qvariant_cast<QQuickItem *>(evaluate(coreRows, "itemAtIndex(0)"));
     QTRY_VERIFY((item = qvariant_cast<QQuickItem *>(evaluate(coreRows, "itemAtIndex(0)"))));
@@ -509,7 +529,7 @@ void GuiTest::essentialPaths()
     QCOMPARE(profiles.keyAt(profiles.groupIndex("b") + 1), "p2");
     QVERIFY(!drawer->property("visible").toBool());
     QCOMPARE(diagnostics->property("running").toInt(), 1);
-    QCOMPARE(footer->height(), footerHeight);
+    QCOMPARE(toolbar->height(), toolbarHeight);
     click(diagnostics);
     QTRY_COMPARE(progress->property("count").toInt(), 1);
     QQuickItem *progressRow = nullptr;
@@ -518,7 +538,7 @@ void GuiTest::essentialPaths()
     QVERIFY(cancel && cancel->isVisible());
     click(cancel);
     QTRY_COMPARE(evaluate(operations, "Object.keys(running).length").toInt(), 0);
-    QCOMPARE(footer->height(), footerHeight);
+    QCOMPARE(toolbar->height(), toolbarHeight);
     click(diagnostics);
     QTRY_VERIFY(cells("p2").at(4).toString().isEmpty());
     QCOMPARE(profiles.keyAt(profiles.groupIndex("b") + 1), "p0");
