@@ -6,6 +6,13 @@ ColumnLayout {
     id: pane
     property bool foreground: true
     property var running: ({})
+    property var pending: backend.connection.pending || 0
+    readonly property var activeOperations: {
+        const rows = Object.values(running)
+        if (pending && !running[pending] && !finished[pending])
+            rows.push({operation: pending, phase: "starting", label: qsTr("Connection change")})
+        return rows
+    }
     property var finished: ({})
     property var cancelRequests: ({})
     property string recent: ""
@@ -18,6 +25,7 @@ ColumnLayout {
 
     function phaseText(phase) {
         switch (phase) {
+        case "starting": return qsTr("Starting")
         case "starting_core": return qsTr("Starting VPN core")
         case "authorizing_tun": return qsTr("Requesting system authorization for TUN")
         case "verifying": return qsTr("Verifying connection over HTTPS")
@@ -144,18 +152,27 @@ ColumnLayout {
         visible: text.length > 0
     }
 
-    ListView {
+    ToolButton {
+        id: cancelSize
+        text: qsTr("Cancel")
+        visible: false
+    }
+
+    PixelListView {
+        readonly property real rowHeight: cancelSize.implicitHeight
+        wheelStep: rowHeight
         Layout.fillWidth: true
-        Layout.preferredHeight: Math.min(contentHeight, 100)
+        Layout.preferredHeight: Math.min(count * rowHeight, rowHeight * 3)
         visible: count > 0
         clip: true
-        model: pane.foreground ? Object.values(pane.running) : []
-        boundsBehavior: Flickable.StopAtBounds
+        objectName: "operationProgress"
+        model: pane.foreground && pane.visible ? pane.activeOperations : []
         ScrollBar.vertical: ScrollBar { policy: ScrollBar.AsNeeded }
 
         delegate: RowLayout {
             required property var modelData
             width: ListView.view.width
+            height: ListView.view.rowHeight
             Label {
                 Layout.fillWidth: true
                 elide: Text.ElideRight
@@ -180,8 +197,9 @@ ColumnLayout {
                 value: indeterminate ? 0 : (modelData.completed !== undefined ? modelData.completed : modelData.reported)
             }
             ToolButton {
+                objectName: "cancelOperation"
                 text: qsTr("Cancel")
-                enabled: !modelData.cancelling
+                enabled: backend.ready && !modelData.cancelling
                 onClicked: pane.cancel(modelData.operation)
             }
         }

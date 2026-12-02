@@ -139,7 +139,7 @@ Item {
             wrapMode: Text.Wrap
         }
 
-        ListView {
+        PixelListView {
             id: log
             objectName: view.core ? "coreLogRows" : "applicationLogRows"
             Layout.fillWidth: true
@@ -147,7 +147,6 @@ Item {
             clip: true
             reuseItems: true
             cacheBuffer: 80
-            boundsBehavior: Flickable.StopAtBounds
             ScrollBar.vertical: ScrollBar {
                 id: logScroll
                 policy: ScrollBar.AsNeeded
@@ -159,6 +158,7 @@ Item {
 
             onMovementStarted: view.follow = false
             onMovementEnded: view.rememberScroll()
+            onWheelScrolled: view.rememberScroll()
             onCountChanged: if (view.follow && visible) Qt.callLater(view.followLog)
             onVisibleChanged: if (visible) Qt.callLater(view.restoreScroll)
 

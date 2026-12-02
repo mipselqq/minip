@@ -32,6 +32,7 @@ ApplicationWindow {
     property string menuGroup: ""
     property var importPreview: ({})
     property string problem: ""
+    readonly property alias operations: profiles.operations
     readonly property bool foreground: visible && visibility !== Window.Minimized && visibility !== Window.Hidden
     readonly property bool canUseTableShortcut: !(Overlay.overlay && Overlay.overlay.visible) && !archive.visible
         && (!activeFocusItem || activeFocusItem.cursorPosition === undefined || activeFocusItem.readOnly === true)
@@ -431,6 +432,9 @@ ApplicationWindow {
         id: profiles
         objectName: "profiles"
         foreground: window.foreground
+        diagnostic: window.problem
+        onDismissDiagnostic: window.problem = ""
+        onAuthorizeTun: backend.request("connect", {profile: window.intent.selected, mode: "tun"})
         anchors.fill: parent
         onActivation: profile => window.activate(profile)
         onFocusedProfileChanged: function(profile) {
@@ -448,89 +452,51 @@ ApplicationWindow {
         }
     }
 
+    Connections {
+        target: window.operations
+        function onProblem(text) {
+            window.problem = text
+            if (!window.foreground) desktop.notify(qsTr("minip"), text)
+        }
+        function onPreviewReady(data) {
+            window.importPreview = data
+            if (window.foreground) confirmation.open()
+        }
+    }
+
     footer: ToolBar {
-        ColumnLayout {
+        objectName: "mainFooter"
+        RowLayout {
             anchors.fill: parent
             anchors.leftMargin: 7
             anchors.rightMargin: 7
-            spacing: 0
-            RowLayout {
-                Layout.fillWidth: true
-                Label {
-                    Layout.fillWidth: true
-                    textFormat: Text.PlainText
-                    elide: Text.ElideRight
-                    text: {
-                        const ip = window.active.health && window.active.health.result && window.active.health.result.ip
-                        const cleanup = backend.connection.cleanup
-                        return desktop.status + (ip ? qsTr(" · Exit IP %1").arg(ip) : "")
-                               + (cleanup ? qsTr(" · Releasing previous sessions (%1)").arg(cleanup) : "")
-                    }
-                    ToolTip.visible: statusHover.hovered
-                    ToolTip.delay: 450
-                    ToolTip.text: desktop.healthTip
-                    HoverHandler { id: statusHover }
+
+            Item { Layout.fillWidth: true }
+            ToolButton {
+                objectName: "diagnosticsButton"
+                readonly property int running: window.operations.activeOperations.length
+                readonly property bool attention: window.problem !== "" || !!backend.connection.failure
+                    || window.active.health?.state === "verification_failed"
+                text: running ? qsTr("Diagnostics · %1 running").arg(running) : qsTr("Diagnostics")
+                icon.name: attention ? "dialog-warning" : "network-workgroup"
+                checkable: true
+                checked: profiles.trafficOpen
+                Accessible.description: attention ? qsTr("Connection or operation details need attention") : ""
+                onClicked: {
+                    if (!profiles.trafficOpen && (running || attention))
+                        profiles.trafficTab = 0
+                    profiles.trafficOpen = !profiles.trafficOpen
+                    checked = Qt.binding(() => profiles.trafficOpen)
                 }
-                Label {
-                    visible: backend.ready && backend.proxy !== ""
-                    text: qsTr("Proxy %1").arg(backend.proxy)
-                    textFormat: Text.PlainText
-                }
-                ToolButton {
-                    text: qsTr("Cancel connection change")
-                    visible: !!backend.connection.pending
-                             && !operations.running[backend.connection.pending]
-                    onClicked: operations.cancel(backend.connection.pending)
-                }
-                ToolButton {
-                    text: qsTr("Authorize TUN…")
-                    visible: !!backend.connection.failure
-                             && backend.connection.failure.cause === "authorization_required"
-                    onClicked: backend.request("connect", {profile: window.intent.selected, mode: "tun"})
-                }
-                ToolButton {
-                    text: qsTr("Diagnostics")
-                    icon.name: "network-workgroup"
-                    checkable: true
-                    checked: profiles.trafficOpen
-                    onClicked: {
-                        profiles.trafficOpen = !profiles.trafficOpen
-                        checked = Qt.binding(() => profiles.trafficOpen)
-                    }
-                }
-                ToolButton {
-                    text: qsTr("Verify now")
-                    enabled: backend.ready && !!window.active.profile && !window.active.checking
-                    onClicked: backend.request("verify")
-                }
+                ToolTip.visible: hovered && (attention || running > 0)
+                ToolTip.text: window.problem || (attention ? desktop.status
+                    : qsTr("Open Diagnostics to see progress or cancel an operation."))
             }
-            RowLayout {
-                Layout.fillWidth: true
-                visible: window.problem !== ""
-                Label {
-                    text: window.problem
-                    textFormat: Text.PlainText
-                    Layout.fillWidth: true
-                    wrapMode: Text.Wrap
-                }
-                ToolButton {
-                    text: qsTr("Dismiss")
-                    onClicked: window.problem = ""
-                }
-            }
-            Operations {
-                id: operations
-                objectName: "operations"
-                foreground: window.foreground
-                Layout.fillWidth: true
-                onProblem: function(text) {
-                    window.problem = text
-                    if (!window.foreground) desktop.notify(qsTr("minip"), text)
-                }
-                onPreviewReady: function(data) {
-                    window.importPreview = data
-                    if (window.foreground) confirmation.open()
-                }
+            ToolButton {
+                objectName: "verifyButton"
+                text: qsTr("Verify now")
+                enabled: backend.ready && !!window.active.profile && !window.active.checking
+                onClicked: backend.request("verify")
             }
         }
     }
@@ -762,7 +728,7 @@ ApplicationWindow {
         title: qsTr("Subscription Sources")
         modal: true
         standardButtons: Dialog.Close
-        contentItem: ListView {
+        contentItem: PixelListView {
             model: groupMenu.sources
             clip: true
             ScrollBar.vertical: ScrollBar { policy: ScrollBar.AsNeeded }

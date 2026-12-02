@@ -14,13 +14,13 @@ The installed `bin/minip` launches `minip-backend` from the same directory. Set 
 
 Press `/` or use **Filters** to show the per-column fields and focus the Name filter. Escape clears the group selection and closes the fields while keeping filters applied. The toolbar shows the active filter count and provides a clear action while the fields are open.
 
-Measurement colors use fixed display thresholds. Lower connection times and higher measured download rates are greener. Missing measurements stay blank. Selected rows use the system selection palette with readable text.
+Measurement colors use fixed display thresholds. Lower connection times and higher measured download rates are greener. Missing measurements stay blank. The active profile's full row shows the last verification outcome. Selection changes the fill strength and keyboard focus emphasizes the profile name.
 
-Ctrl+V imports into the selected manual group. Without a selected group it opens the same import flow as **Add → Import from Clipboard**. The table scrolls by pixels and stops when input stops.
+Ctrl+V imports into the selected manual group. Without a selected group it opens the same import flow as **Add → Import from Clipboard**. Application lists scroll by pixels and stop when input stops. Profile table input uses twice the usual distance.
 
 ## Diagnostics
 
-Use **Diagnostics** in the footer to open Connections, Core, or Application. Core logs are replayed from the last cursor and are shown only while subscribed. The Application tab records state changes and actions without request arguments. Each log tab opens with **Error** selected, including fatal errors. Select **All** at the left of the level selector to see every retained entry. Each history has 512 slots, including its combined loss notice. Hidden views retain bounded history without applying row updates.
+Use **Diagnostics** in the footer to open Connections, Core, or Application. Connections shows status, local proxy address, and operation progress and cancellation. The footer keeps the Diagnostics and Verify now controls on one line. Core logs are replayed from the last cursor and are shown only while subscribed. The Application tab records state changes and actions without request arguments. Each log tab opens with **Error** selected, including fatal errors. Select **All** at the left of the level selector to see every retained entry. Each history has 512 slots, including its combined loss notice. Hidden views retain bounded history without applying row updates.
 
 Connections uses optional `session_traffic` backend telemetry. A backend without that capability can still provide the verified proxy exit IP. The remaining fields show their unavailable state until the backend provides their actual values.
 

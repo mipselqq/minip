@@ -42,6 +42,18 @@ function selectionSurface(base, accent) {
     return blend(base, accent, 0.24)
 }
 
+function healthSurface(base, health, selected) {
+    let tint
+    switch (health) {
+    case "checking": tint = "#f4c450"; break
+    case "connected": tint = "#43cf77"; break
+    case "verification_failed": tint = "#ed6567"; break
+    default: return base
+    }
+    const color = Qt.color(tint)
+    return blend(base, color, selected ? 0.36 : 0.23)
+}
+
 function selectionText(foreground, background, fallback) {
     return readable(foreground, luminance(background), fallback, 4.5)
 }

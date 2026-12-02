@@ -8,6 +8,11 @@ Item {
     property var groups: backend.state.groups || []
     property bool foreground: true
     property alias trafficOpen: traffic.visible
+    property alias trafficTab: traffic.currentTab
+    property alias operations: traffic.operations
+    property alias diagnostic: traffic.diagnostic
+    signal dismissDiagnostic()
+    signal authorizeTun()
     property string sidebarGroup: ""
     property string focusedGroup: ""
     property string currentId: ""
@@ -21,8 +26,6 @@ Item {
     readonly property int filterCount: Object.values(filters).filter(value => value.trim() !== "").length
     readonly property int nameColumn: 3
     readonly property int cellPadding: 7
-    readonly property int markerSize: 16
-    readonly property int markerGap: 5
     readonly property var columns: [qsTr("No."), qsTr("Type"), qsTr("Core"), qsTr("Name"),
                                     qsTr("Rx speed"), qsTr("Connection time"), qsTr("Site Rank"),
                                     qsTr("Rx traffic"), qsTr("Tx traffic")]
@@ -223,8 +226,9 @@ Item {
     SplitView {
         anchors.fill: parent
 
-        ListView {
+        PixelListView {
             id: sidebar
+            wheelStep: view.rowHeight
             objectName: "sidebar"
             SplitView.preferredWidth: 178
             SplitView.minimumWidth: 105
@@ -232,7 +236,6 @@ Item {
             model: view.groups
             reuseItems: true
             cacheBuffer: 80
-            boundsBehavior: Flickable.StopAtBounds
 
             ScrollBar.vertical: ScrollBar { policy: ScrollBar.AsNeeded }
             delegate: ItemDelegate {
@@ -398,8 +401,10 @@ Item {
                 }
             }
 
-            ListView {
+            PixelListView {
                 id: table
+                wheelStep: view.rowHeight
+                wheelMultiplier: 2
                 objectName: "table"
                 Layout.fillWidth: true
                 Layout.fillHeight: true
@@ -409,42 +414,10 @@ Item {
                 model: profileTable
                 reuseItems: true
                 cacheBuffer: 100
-                boundsBehavior: Flickable.StopAtBounds
                 flickableDirection: Flickable.AutoFlickIfNeeded
                 contentWidth: Math.max(view.baseWidth + view.scrollbarGutter, width)
                 currentIndex: -1
                 keyNavigationEnabled: false
-                maximumFlickVelocity: 0
-
-                function scrollPixels(event) {
-                    if (event.phase === Qt.ScrollMomentum) return
-                    const precise = !!(event.pixelDelta.x || event.pixelDelta.y)
-                    const units = precise ? event.pixelDelta : event.angleDelta
-                    const scale = precise ? 1 : Qt.styleHints.wheelScrollLines * view.rowHeight / 120
-                    let dx = units.x
-                    let dy = units.y
-                    if (event.modifiers & Qt.ShiftModifier && !dx) {
-                        dx = dy
-                        dy = 0
-                    }
-                    contentX = Math.max(originX, Math.min(originX + Math.max(0, contentWidth - width),
-                                                           contentX - dx * scale))
-                    contentY = Math.max(originY, Math.min(originY + Math.max(0, contentHeight - height),
-                                                           contentY - dy * scale))
-                }
-
-                WheelHandler {
-                    target: null
-                    acceptedDevices: PointerDevice.Mouse | PointerDevice.TouchPad
-                    onWheel: event => table.scrollPixels(event)
-                }
-                WheelHandler {
-                    target: null
-                    orientation: Qt.Horizontal
-                    acceptedDevices: PointerDevice.Mouse | PointerDevice.TouchPad
-                    onWheel: event => table.scrollPixels(event)
-                }
-
                 ScrollBar.vertical: ScrollBar {
                     id: tableScroll
                     policy: ScrollBar.AsNeeded
@@ -492,14 +465,29 @@ Item {
                     required property var headersValue
                     readonly property bool activeProfile: !groupHeader && !!backend.connection.active
                                                           && backend.connection.active.profile === profileId
-                    readonly property bool showMarker: activeProfile && desktop.marker !== ""
-                    readonly property color foreground: highlighted
+                    readonly property string health: {
+                        if (!activeProfile) return ""
+                        const state = desktop.marker
+                        if (state === "verification_failed"
+                                && backend.connection.active.health?.failure?.scope !== "profile")
+                            return "unavailable"
+                        return state
+                    }
+                    readonly property bool hasTint: health === "checking" || health === "connected"
+                                                    || health === "verification_failed"
+                    readonly property bool keyboardFocus: !groupHeader && table.activeFocus
+                                                           && view.currentId === profileId
+                    readonly property color foreground: highlighted || hasTint
                         ? Colors.selectionText(palette.text, surface, palette.highlightedText)
                         : groupHeader ? palette.windowText : palette.text
                     readonly property color stripe: index % 2 ? palette.alternateBase : palette.base
-                    readonly property color surface: highlighted ? Colors.selectionSurface(stripe, palette.highlight)
+                    readonly property color surface: hasTint ? Colors.healthSurface(stripe, health, highlighted)
+                        : highlighted ? Colors.selectionSurface(stripe, palette.highlight)
                         : groupHeader ? palette.window
                         : hovered ? Colors.blend(stripe, palette.highlight, 0.10) : stripe
+                    readonly property string healthDescription: activeProfile ? desktop.healthTip : ""
+                    readonly property string missingDescription: missing ? qsTr("Missing from subscription") : ""
+                    objectName: "profileRow"
                     width: table.contentWidth
                     height: view.rowHeight
                     highlighted: !groupHeader && !!view.selected[profileId]
@@ -507,26 +495,26 @@ Item {
                     hoverEnabled: true
                     focusPolicy: Qt.NoFocus
                     Accessible.name: groupHeader ? groupName : cells[3] || ""
-                    Accessible.description: activeProfile ? desktop.healthTip : missing ? qsTr("Missing from subscription") : ""
+                    Accessible.description: [healthDescription, missingDescription].filter(Boolean).join("\n")
                     HoverHandler { id: rowHover }
                     readonly property string tip: {
                         if (groupHeader || !rowHover.hovered) return ""
                         let x = rowHover.point.position.x
+                        let detail = ""
                         for (let column = 0; column < view.columns.length; ++column) {
                             if (x < view.cellWidth(column)) {
                                 switch (column) {
-                                case 2: return coreReason
-                                case 3: return ((activeProfile ? desktop.healthTip : "")
-                                               + (missing ? "\n" + qsTr("Missing from subscription") : "")).trim()
+                                case 2: detail = coreReason; break
+                                case 3: detail = missingDescription; break
                                 case 4:
-                                case 5: return measurementTip
-                                case 6: return rankEstimate
-                                default: return ""
+                                case 5: detail = measurementTip; break
+                                case 6: detail = rankEstimate; break
                                 }
+                                break
                             }
                             x -= view.cellWidth(column)
                         }
-                        return ""
+                        return [healthDescription, detail].filter(Boolean).join("\n")
                     }
                     ToolTip.visible: tip.length > 0
                     ToolTip.delay: 450
@@ -577,13 +565,13 @@ Item {
                                     required property int index
                                     width: view.cellWidth(index)
                                     height: row.height
-                                    leftPadding: view.cellPadding + (index === view.nameColumn && row.showMarker
-                                                                   ? view.markerSize + view.markerGap : 0)
+                                    leftPadding: view.cellPadding
+                                    font.bold: index === view.nameColumn && row.keyboardFocus
                                     rightPadding: view.cellPadding
                                     text: (row.cells[index] || "") + (index === 3 && row.missing
                                          ? " · " + qsTr("Missing") : "")
                                     textFormat: Text.PlainText
-                                    color: row.highlighted || (index !== 4 && index !== 5) ? row.foreground
+                                    color: (row.highlighted && !row.hasTint) || (index !== 4 && index !== 5) ? row.foreground
                                         : Colors.measurement(index === 4 ? row.rateValue : row.headersValue,
                                                              index === 5, row.foreground, row.surface)
                                     elide: Text.ElideRight
@@ -591,21 +579,6 @@ Item {
                                     horizontalAlignment: index === 0 || index >= 4 ? Text.AlignRight : Text.AlignLeft
                                 }
                             }
-                        }
-                        Image {
-                            x: view.cellWidth(0) + view.cellWidth(1) + view.cellWidth(2) + view.cellPadding
-                            // The font's visible glyphs sit slightly below the row midpoint.
-                            y: Math.round((parent.height - height) / 2) + 1
-                            width: view.markerSize
-                            height: view.markerSize
-                            visible: row.showMarker
-                            source: visible ? "image://status/" + desktop.marker : ""
-                        }
-                        Rectangle {
-                            anchors.fill: parent
-                            color: "transparent"
-                            border.color: row.palette.highlight
-                            visible: !row.groupHeader && table.activeFocus && view.currentId === row.profileId
                         }
                     }
                 }
@@ -622,6 +595,8 @@ Item {
                 Layout.fillWidth: true
                 Layout.preferredHeight: Math.min(290, Math.max(148, view.height * 0.43))
                 activeWindow: view.foreground
+                onDismissDiagnostic: view.dismissDiagnostic()
+                onAuthorizeTun: view.authorizeTun()
             }
         }
     }
