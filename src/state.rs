@@ -1,0 +1,714 @@
+use crate::{
+    adapter::{Core, select},
+    profile::{Import, Profile, Rejection},
+    routing::{DIRECT, PROXY, Policy},
+};
+use anyhow::{Context, Result, bail, ensure};
+use nix::fcntl::{Flock, FlockArg};
+use serde::{Deserialize, Serialize};
+use std::{
+    collections::{BTreeMap, HashSet},
+    fs::{self, File, OpenOptions},
+    io::{BufReader, BufWriter, Write},
+    os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt},
+    path::{Path, PathBuf},
+};
+use url::Url;
+
+pub const MAX_STATE_BYTES: u64 = 128 * 1024 * 1024;
+pub const SCHEMA: u32 = 1;
+
+pub type Id = String;
+
+pub fn new_id() -> Id {
+    uuid::Uuid::new_v4().to_string()
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Mode {
+    #[default]
+    Proxy,
+    Tun,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Intent {
+    pub selected: Option<Id>,
+    pub requested: bool,
+    pub mode: Mode,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Probe {
+    pub url: String,
+    pub expect: Expect,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(tag = "type", content = "value", rename_all = "snake_case")]
+pub enum Expect {
+    Ip,
+    JsonIp(String),
+    ExactBody(String),
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Identity {
+    pub preset: IdentityPreset,
+    pub custom_user_agent: String,
+    pub device_headers: bool,
+    pub hwid: String,
+    pub model: String,
+    pub os: String,
+    pub os_version: String,
+    pub http: HttpVersion,
+    pub tls: TlsVersion,
+}
+
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum IdentityPreset {
+    #[default]
+    HappLinux,
+    Custom,
+}
+
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HttpVersion {
+    #[default]
+    Auto,
+    Http1,
+    Http2,
+}
+
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TlsVersion {
+    #[default]
+    Auto,
+    Tls12,
+    Tls13,
+}
+
+impl Default for Identity {
+    fn default() -> Self {
+        Self {
+            preset: IdentityPreset::HappLinux,
+            custom_user_agent: String::new(),
+            device_headers: true,
+            hwid: new_id(),
+            model: "Desktop".into(),
+            os: "Linux".into(),
+            os_version: "Linux".into(),
+            http: HttpVersion::Auto,
+            tls: TlsVersion::Auto,
+        }
+    }
+}
+
+impl Identity {
+    pub fn user_agent(&self, day: u32) -> &str {
+        match (self.preset, day % 2) {
+            (IdentityPreset::Custom, _) => &self.custom_user_agent,
+            (IdentityPreset::HappLinux, 0) => "Happ/4.8.3/Linux/2611171047614",
+            (IdentityPreset::HappLinux, _) => "Happ/4.8.3/Linux/2611171047514",
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Settings {
+    pub preferred_core: Core,
+    pub probes: Vec<Probe>,
+    pub auto_refresh: bool,
+    pub refresh_interval_secs: u64,
+    pub honor_source_interval: bool,
+    pub routing_interval_secs: u64,
+    pub identity: Identity,
+    pub deep_scan: bool,
+    pub autostart: bool,
+    pub speed_endpoint: String,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            preferred_core: Core::default(),
+            probes: vec![
+                Probe {
+                    url: "https://api64.ipify.org/".into(),
+                    expect: Expect::Ip,
+                },
+                Probe {
+                    url: "https://api.ipify.org/?format=json".into(),
+                    expect: Expect::JsonIp("ip".into()),
+                },
+            ],
+            auto_refresh: false,
+            refresh_interval_secs: 3600,
+            honor_source_interval: true,
+            routing_interval_secs: 3600,
+            identity: Identity::default(),
+            deep_scan: false,
+            autostart: false,
+            speed_endpoint: "https://speed.cloudflare.com/__down".into(),
+        }
+    }
+}
+
+impl Settings {
+    pub fn validate(&self) -> Result<()> {
+        ensure!(
+            !self.probes.is_empty() && self.probes.len() <= 16,
+            "provide 1–16 verification services"
+        );
+        for probe in &self.probes {
+            https_url(&probe.url)?;
+            match &probe.expect {
+                Expect::JsonIp(field) | Expect::ExactBody(field) => ensure!(
+                    !field.is_empty() && field.len() <= 4096,
+                    "invalid response expectation"
+                ),
+                Expect::Ip => {}
+            }
+        }
+        https_url(&self.speed_endpoint)?;
+        ensure!(
+            (60..=31_536_000).contains(&self.refresh_interval_secs),
+            "invalid refresh interval"
+        );
+        ensure!(
+            (60..=31_536_000).contains(&self.routing_interval_secs),
+            "invalid routing interval"
+        );
+        for value in [
+            self.identity.user_agent(1),
+            &self.identity.hwid,
+            &self.identity.model,
+            &self.identity.os,
+            &self.identity.os_version,
+        ] {
+            ensure!(
+                value.len() <= 1024 && reqwest::header::HeaderValue::from_str(value).is_ok(),
+                "invalid subscription header"
+            );
+        }
+        Ok(())
+    }
+}
+
+pub fn subscription_url(input: &str) -> Result<Url> {
+    let url = Url::parse(input).map_err(|_| anyhow::anyhow!("invalid URL"))?;
+    ensure!(
+        matches!(url.scheme(), "http" | "https") && url.host().is_some(),
+        "expected an HTTP(S) URL"
+    );
+    ensure!(
+        url.username().is_empty() && url.password().is_none() && url.fragment().is_none(),
+        "URL userinfo and fragments are unsupported"
+    );
+    Ok(url)
+}
+
+pub fn https_url(input: &str) -> Result<Url> {
+    let url = subscription_url(input)?;
+    ensure!(url.scheme() == "https", "expected an HTTPS URL");
+    Ok(url)
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Group {
+    pub id: Id,
+    pub name: String,
+    pub managed_by: Option<Id>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Source {
+    pub id: Id,
+    pub group: Id,
+    pub url: String,
+    pub automatic: bool,
+    pub last_refresh: Option<i64>,
+    pub advertised_interval_secs: Option<u64>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Entry {
+    pub id: Id,
+    pub group: Id,
+    pub source: Option<Id>,
+    pub profile: Profile,
+    pub missing_since_revision: Option<u64>,
+    pub failover_attempted: bool,
+    #[serde(default)]
+    pub rx: u64,
+    #[serde(default)]
+    pub tx: u64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Routing {
+    pub id: Id,
+    pub name: String,
+    pub text: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Measurement {
+    pub profile: Id,
+    pub revision: String,
+    pub core: Core,
+    pub endpoint: String,
+    pub network: String,
+    pub headers_us: u64,
+    pub body_us: u64,
+    pub bytes: u64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ScanCoverage {
+    pub total: usize,
+    pub attempted: usize,
+    pub confirmed: usize,
+    pub stop: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct State {
+    pub schema: u32,
+    pub revision: u64,
+    pub settings: Settings,
+    pub intent: Intent,
+    pub routing: Id,
+    pub rules: Vec<Routing>,
+    pub groups: Vec<Group>,
+    pub sources: Vec<Source>,
+    pub profiles: Vec<Entry>,
+    pub measurements: Vec<Measurement>,
+    pub scan_coverage: Option<ScanCoverage>,
+    pub ui: serde_json::Value,
+    pub assets: BTreeMap<String, Vec<u8>>,
+}
+
+impl Default for State {
+    fn default() -> Self {
+        Self {
+            schema: SCHEMA,
+            revision: 0,
+            settings: Settings::default(),
+            intent: Intent::default(),
+            routing: "proxy_all".into(),
+            rules: Vec::new(),
+            groups: Vec::new(),
+            sources: Vec::new(),
+            profiles: Vec::new(),
+            measurements: Vec::new(),
+            scan_coverage: None,
+            ui: serde_json::Value::Null,
+            assets: BTreeMap::new(),
+        }
+    }
+}
+
+impl State {
+    pub fn policy(&self, id: &str) -> Result<Policy> {
+        let text = match id {
+            "direct_all" => DIRECT,
+            "proxy_all" => PROXY,
+            _ => {
+                &self
+                    .rules
+                    .iter()
+                    .find(|rule| rule.id == id)
+                    .context("unknown routing profile")?
+                    .text
+            }
+        };
+        Ok(Policy::parse(text)?)
+    }
+
+    pub fn entry(&self, id: &str) -> Option<&Entry> {
+        self.profiles.iter().find(|entry| entry.id == id)
+    }
+
+    pub fn validate(&self) -> Result<()> {
+        ensure!(self.schema == SCHEMA, "unsupported state archive schema");
+        self.settings.validate()?;
+        self.policy(&self.routing)?;
+        let mut ids = HashSet::new();
+        for rule in &self.rules {
+            ensure!(
+                !rule.id.is_empty()
+                    && !matches!(rule.id.as_str(), "direct_all" | "proxy_all")
+                    && ids.insert(&rule.id),
+                "invalid routing ID"
+            );
+            Policy::parse(&rule.text)?;
+        }
+        ids.clear();
+        let groups: BTreeMap<_, _> = self.groups.iter().map(|group| (&group.id, group)).collect();
+        let sources: BTreeMap<_, _> = self
+            .sources
+            .iter()
+            .map(|source| (&source.id, source))
+            .collect();
+        ensure!(
+            groups.len() == self.groups.len() && sources.len() == self.sources.len(),
+            "duplicate group or source ID"
+        );
+        for group in &self.groups {
+            if let Some(id) = &group.managed_by {
+                ensure!(
+                    sources
+                        .get(id)
+                        .is_some_and(|source| source.group == group.id),
+                    "invalid source owner"
+                );
+            }
+        }
+        for source in &self.sources {
+            subscription_url(&source.url)?;
+            ensure!(
+                groups.get(&source.group).is_some_and(|group| group
+                    .managed_by
+                    .as_ref()
+                    .is_none_or(|id| id == &source.id)),
+                "invalid source group"
+            );
+            ensure!(
+                source
+                    .advertised_interval_secs
+                    .is_none_or(|value| (60..=31_536_000).contains(&value)),
+                "invalid advertised interval"
+            );
+        }
+        for entry in &self.profiles {
+            ensure!(
+                !entry.id.is_empty() && ids.insert(&entry.id),
+                "invalid profile ID"
+            );
+            let group = groups.get(&entry.group).context("unknown profile group")?;
+            if let Some(source) = &entry.source {
+                ensure!(
+                    sources
+                        .get(source)
+                        .is_some_and(|source| source.group == entry.group),
+                    "invalid profile owner"
+                );
+            }
+            ensure!(
+                group
+                    .managed_by
+                    .as_ref()
+                    .is_none_or(|id| Some(id) == entry.source.as_ref()),
+                "manual entry in a subscription group"
+            );
+            ensure!(
+                entry
+                    .missing_since_revision
+                    .is_none_or(|revision| entry.source.is_some() && revision <= self.revision),
+                "invalid disappearance revision"
+            );
+            select(&entry.profile, self.settings.preferred_core).map_err(anyhow::Error::msg)?;
+        }
+        ensure!(
+            self.intent
+                .selected
+                .as_ref()
+                .is_none_or(|id| ids.contains(id))
+                && (!self.intent.requested || self.intent.selected.is_some()),
+            "invalid connection intent"
+        );
+        for sample in &self.measurements {
+            ensure!(
+                sample.body_us != 0 && sample.bytes != 0,
+                "invalid measurement"
+            );
+            https_url(&sample.endpoint)?;
+        }
+        Ok(())
+    }
+
+    pub fn group(&mut self, name: String) -> Id {
+        let id = new_id();
+        self.groups.push(Group {
+            id: id.clone(),
+            name,
+            managed_by: None,
+        });
+        id
+    }
+
+    pub fn add_source(&mut self, url: String, group: Option<Id>) -> Result<Id> {
+        let parsed = subscription_url(&url)?;
+        let id = new_id();
+        let group = if let Some(group) = group {
+            ensure!(
+                self.groups
+                    .iter()
+                    .any(|entry| entry.id == group && entry.managed_by.is_none()),
+                "expected a manual group"
+            );
+            group
+        } else {
+            let group = self.group(parsed.host_str().expect("validated hostname").into());
+            self.groups.last_mut().expect("created group").managed_by = Some(id.clone());
+            group
+        };
+        self.sources.push(Source {
+            id: id.clone(),
+            group,
+            url,
+            automatic: true,
+            last_refresh: None,
+            advertised_interval_secs: None,
+        });
+        Ok(id)
+    }
+
+    pub fn publish_source(
+        &mut self,
+        id: &str,
+        import: Import,
+        now: i64,
+        interval: Option<u64>,
+    ) -> Result<Vec<Rejection>> {
+        ensure!(
+            import.recognized && (!import.profiles.is_empty() || import.rejected.is_empty()),
+            "subscription contained no usable entries"
+        );
+        let source = self
+            .sources
+            .iter_mut()
+            .find(|source| source.id == id)
+            .context("unknown subscription source")?;
+        source.last_refresh = Some(now);
+        source.advertised_interval_secs = interval;
+        let mut available = BTreeMap::<_, Vec<usize>>::new();
+        for (index, entry) in self.profiles.iter().enumerate().rev() {
+            if entry.source.as_deref() == Some(id) {
+                available
+                    .entry(entry.profile.revision())
+                    .or_default()
+                    .push(index);
+            }
+        }
+        let mut imported = HashSet::new();
+        for profile in import.profiles {
+            if let Some(index) = available.get_mut(&profile.revision()).and_then(Vec::pop) {
+                let entry = &mut self.profiles[index];
+                entry.profile = profile;
+                entry.missing_since_revision = None;
+                entry.failover_attempted = false;
+                imported.insert(index);
+            } else {
+                imported.insert(self.profiles.len());
+                self.profiles
+                    .push(new_entry(source.group.clone(), Some(id.into()), profile));
+            }
+        }
+        for (index, entry) in self.profiles.iter_mut().enumerate() {
+            if entry.source.as_deref() == Some(id)
+                && !imported.contains(&index)
+                && entry.missing_since_revision.is_none()
+            {
+                entry.missing_since_revision = Some(self.revision + 1);
+            }
+        }
+        Ok(import.rejected)
+    }
+}
+
+pub fn new_entry(group: Id, source: Option<Id>, profile: Profile) -> Entry {
+    Entry {
+        id: new_id(),
+        group,
+        source,
+        profile,
+        missing_since_revision: None,
+        failover_attempted: false,
+        rx: 0,
+        tx: 0,
+    }
+}
+
+pub struct Store {
+    path: PathBuf,
+    _lock: Flock<File>,
+    pub state: State,
+}
+
+impl Store {
+    pub fn open(dir: &Path) -> Result<Self> {
+        fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(dir)?;
+        ensure!(
+            dir.symlink_metadata()?.file_type().is_dir(),
+            "expected a state directory"
+        );
+        ensure!(
+            dir.metadata()?.permissions().mode() & 0o077 == 0,
+            "state directory must be private"
+        );
+        let lock = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .mode(0o600)
+            .open(dir.join("backend.lock"))?;
+        let lock = Flock::lock(lock, FlockArg::LockExclusiveNonblock)
+            .map_err(|(_, _)| anyhow::anyhow!("application state is already in use"))?;
+        let path = dir.join("state.json");
+        let state = match File::open(&path) {
+            Ok(file) => read_file(file)?,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                let state = State::default();
+                publish(prepare_write(&path, &state)?, &path)?;
+                state
+            }
+            Err(error) => return Err(error.into()),
+        };
+        Ok(Self {
+            path,
+            _lock: lock,
+            state,
+        })
+    }
+
+    pub fn commit(&mut self, mut state: State) -> Result<()> {
+        state.revision = state
+            .revision
+            .max(self.state.revision)
+            .checked_add(1)
+            .context("state revision exhausted")?;
+        publish(prepare_write(&self.path, &state)?, &self.path)?;
+        self.state = state;
+        Ok(())
+    }
+}
+
+pub fn read_archive(path: &Path) -> Result<State> {
+    let file = File::open(path)?;
+    read_file(file)
+}
+
+fn read_file(file: File) -> Result<State> {
+    let metadata = file.metadata()?;
+    ensure!(
+        metadata.is_file() && metadata.len() <= MAX_STATE_BYTES,
+        "invalid state file size or type"
+    );
+    let state: State = serde_json::from_reader(BufReader::new(file))
+        .map_err(|_| anyhow::anyhow!("invalid or incomplete state archive"))?;
+    if state.schema != SCHEMA {
+        bail!("unsupported state archive schema");
+    }
+    state.validate()?;
+    Ok(state)
+}
+
+pub fn prepare_write(path: &Path, state: &State) -> Result<tempfile::NamedTempFile> {
+    let parent = path
+        .parent()
+        .filter(|path| !path.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let mut file = tempfile::NamedTempFile::new_in(parent)?;
+    {
+        let mut writer = BufWriter::new(file.as_file_mut());
+        serde_json::to_writer(&mut writer, state)?;
+        writer.write_all(b"\n")?;
+        writer.flush()?;
+    }
+    ensure!(
+        file.as_file().metadata()?.len() <= MAX_STATE_BYTES,
+        "state exceeds the archive size limit"
+    );
+    file.as_file().sync_all()?;
+    Ok(file)
+}
+
+pub fn publish(file: tempfile::NamedTempFile, path: &Path) -> Result<()> {
+    file.persist(path)?;
+    let parent = path
+        .parent()
+        .filter(|path| !path.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    // The rename is the commit point. A directory fsync failure cannot undo publication.
+    let _ = File::open(parent).and_then(|dir| dir.sync_all());
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::profile::parse;
+
+    #[test]
+    fn refresh_changes_only_its_source_and_retains_missing_entries() {
+        let mut state = State::default();
+        let group = state.group("Manual".into());
+        let a = state
+            .add_source("https://example.test/a".into(), Some(group.clone()))
+            .unwrap();
+        let b = state
+            .add_source("https://example.test/b".into(), Some(group))
+            .unwrap();
+        let first = b"socks5://127.0.0.1:1080#first";
+        let second = b"socks5://127.0.0.1:1081#second";
+        state.publish_source(&a, parse(first), 1, None).unwrap();
+        state.publish_source(&b, parse(second), 1, None).unwrap();
+        let id = state.profiles[0].id.clone();
+        assert!(
+            state
+                .publish_source(&a, parse(b"<html>failure</html>"), 2, None)
+                .is_err()
+        );
+        assert_eq!(state.profiles[0].missing_since_revision, None);
+        state.publish_source(&a, parse(b"[]"), 3, None).unwrap();
+        assert_eq!(state.profiles[0].missing_since_revision, Some(1));
+        assert_eq!(state.profiles[1].missing_since_revision, None);
+        state.publish_source(&a, parse(first), 4, None).unwrap();
+        assert_eq!(state.profiles[0].id, id);
+        assert_eq!(state.profiles[0].missing_since_revision, None);
+    }
+
+    #[test]
+    fn archives_round_trip_committed_revision_and_preserve_destination_until_publish() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path().join("state");
+        let mut store = Store::open(&dir).unwrap();
+        assert!(Store::open(&dir).is_err());
+        let mut state = store.state.clone();
+        let group = state.group("Manual".into());
+        let profile = parse(b"socks5://a:secret@127.0.0.1:1080")
+            .profiles
+            .remove(0);
+        let entry = new_entry(group, None, profile);
+        state.intent.selected = Some(entry.id.clone());
+        state.intent.requested = true;
+        state.profiles.push(entry);
+        state.assets.insert("test".into(), vec![1, 2, 3]);
+        store.commit(state).unwrap();
+        let archive = temp.path().join("archive");
+        fs::write(&archive, b"old").unwrap();
+        drop(prepare_write(&archive, &store.state).unwrap());
+        assert_eq!(fs::read(&archive).unwrap(), b"old");
+        publish(prepare_write(&archive, &store.state).unwrap(), &archive).unwrap();
+        let restored = read_archive(&archive).unwrap();
+        assert_eq!(
+            serde_json::to_value(restored).unwrap(),
+            serde_json::to_value(&store.state).unwrap()
+        );
+        fs::write(&archive, b"{").unwrap();
+        assert!(read_archive(&archive).is_err());
+        assert_eq!(store.state.revision, 1);
+    }
+}
