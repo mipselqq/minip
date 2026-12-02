@@ -1,6 +1,7 @@
 use anyhow::{Context, Result, bail};
 use minip_backend::{
     control::{Control, Request},
+    core_log::Subscriber,
     platform,
     runtime::{Proxy, Runner},
     state::Store,
@@ -10,7 +11,10 @@ use std::{
     io::{self, BufRead},
     net::SocketAddr,
 };
-use tokio::{io::AsyncWriteExt, sync::mpsc};
+use tokio::{
+    io::AsyncWriteExt,
+    sync::{mpsc, watch},
+};
 
 const MAX_REQUEST: usize = 32 * 1024 * 1024;
 
@@ -96,9 +100,16 @@ async fn run() -> Result<()> {
         }
         Ok::<(), io::Error>(())
     });
+    let (subscription, settings) = watch::channel(None);
+    let mut logs = Subscriber::new(runner.logs(), settings);
     let writer = tokio::spawn(async move {
         let mut stdout = tokio::io::stdout();
-        while let Some(event) = output.recv().await {
+        loop {
+            let event = tokio::select! {
+                biased;
+                event = output.recv() => match event { Some(event) => event, None => break },
+                Some(batch) = logs.next() => json!({"event":"core_logs","data":batch}),
+            };
             let mut line = serde_json::to_vec(&event)?;
             line.push(b'\n');
             stdout.write_all(&line).await?;
@@ -106,7 +117,7 @@ async fn run() -> Result<()> {
         }
         Ok::<(), io::Error>(())
     });
-    let control = Control::new(store, runner, proxy, initial, events);
+    let control = Control::new(store, runner, proxy, initial, events, subscription);
     let result = control.run(requests, network).await;
     monitor.abort();
     writer.await??;

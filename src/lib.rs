@@ -1,5 +1,6 @@
 pub mod adapter;
 pub mod control;
+pub mod core_log;
 pub mod failure;
 pub mod http;
 pub mod platform;

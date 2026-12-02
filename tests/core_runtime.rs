@@ -1,4 +1,10 @@
-use minip_backend::{adapter::Core, profile::parse_link, routing::Policy, runtime::Runner};
+use minip_backend::{
+    adapter::Core,
+    core_log::{Severity, Source, Stream},
+    profile::parse_link,
+    routing::Policy,
+    runtime::Runner,
+};
 use nix::{
     sys::signal::{Signal, kill},
     unistd::Pid,
@@ -14,6 +20,12 @@ async fn real_cores_route_traffic_and_report_process_exit() {
     let Some(dir) = std::env::var_os("MINIP_TEST_CORE_DIR") else {
         return;
     };
+    let context = || minip_backend::core_log::Context {
+        source: minip_backend::core_log::Source::Active,
+        session: Some(1),
+        operation: Some(1),
+        profile: Some("test-profile".into()),
+    };
     let runner = Runner::new(std::fs::canonicalize(dir).unwrap());
     let direct = hello_server(false).await;
     let proxy = hello_server(true).await;
@@ -21,14 +33,20 @@ async fn real_cores_route_traffic_and_report_process_exit() {
     // The test HTTP proxy authenticates the path with its body and does not resolve or contact any requested host.
     for core in Core::ALL {
         let config = Policy::parse("default direct\n[proxy]\nkeyword:youtube.com").unwrap();
-        let session = runner.start(&profile, core, &config, None).await.unwrap();
+        let session = runner
+            .start(&profile, core, &config, None, context())
+            .await
+            .unwrap();
         let user = minip_backend::http::client(Some(session.traffic), None).unwrap();
         assert_eq!(get(&user, &format!("http://{direct}/")).await, "direct");
         assert_eq!(get(&user, "http://notyoutube.com:8080/").await, "proxy");
         let gateway = minip_backend::http::client(Some(session.gateway), None).unwrap();
         assert_eq!(get(&gateway, &format!("http://{direct}/")).await, "proxy");
 
-        let other = runner.start(&profile, core, &config, None).await.unwrap();
+        let other = runner
+            .start(&profile, core, &config, None, context())
+            .await
+            .unwrap();
         kill(
             Pid::from_raw(session.pid.unwrap().try_into().unwrap()),
             Signal::SIGKILL,
@@ -40,6 +58,42 @@ async fn real_cores_route_traffic_and_report_process_exit() {
         assert_eq!(
             get(&other_gateway, &format!("http://{direct}/")).await,
             "proxy"
+        );
+    }
+    let logs = runner.logs();
+    let mut cursor = 0;
+    let mut entries = Vec::new();
+    loop {
+        let batch = logs.batch(cursor);
+        if batch.entries.is_empty() {
+            break;
+        }
+        cursor = batch.cursor;
+        entries.extend(batch.entries);
+    }
+    for (core, stream) in [
+        (Core::Xray, Stream::Stdout),
+        (Core::SingBox, Stream::Stderr),
+        (Core::Mihomo, Stream::Stdout),
+    ] {
+        let matched: Vec<_> = entries
+            .iter()
+            .filter(|entry| {
+                entry.core == core && entry.stream == stream && entry.source == Source::Active
+            })
+            .collect();
+        assert!(
+            matched
+                .iter()
+                .any(|entry| entry.severity == Severity::Info && entry.session == Some(1))
+        );
+        assert!(
+            matched
+                .iter()
+                .map(|entry| entry.instance)
+                .collect::<std::collections::HashSet<_>>()
+                .len()
+                >= 2
         );
     }
 }
@@ -87,4 +141,70 @@ async fn hello_server(proxy: bool) -> SocketAddr {
         }
     });
     address
+}
+
+#[tokio::test]
+async fn noisy_failed_startup_drains_both_pipes_without_a_log_subscriber() {
+    use minip_backend::{
+        core_log::{Context, Severity, Source, Stream},
+        failure::Cause,
+    };
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let binary = dir.path().join("xray");
+    std::fs::write(
+        &binary,
+        r#"#!/bin/sh
+printf '%s\n' '[Info] opening listeners'
+printf '%s\n' '[Error] configured value is fixture-secret' >&2
+i=0
+while [ "$i" -lt 6000 ]; do
+  printf '%s\n' '[Warning] synthetic burst line with enough content to fill the pipe' >&2
+  i=$((i + 1))
+done
+exit 1
+"#,
+    )
+    .unwrap();
+    std::fs::set_permissions(binary, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let runner = Runner::new(dir.path().into());
+    let profile = parse_link("socks5://fixture:fixture-secret@127.0.0.1:12345").unwrap();
+    let result = tokio::time::timeout(
+        std::time::Duration::from_secs(3),
+        runner.start(
+            &profile,
+            Core::Xray,
+            &Policy::parse("default proxy").unwrap(),
+            None,
+            Context {
+                source: Source::Active,
+                session: Some(14),
+                operation: Some(14),
+                profile: None,
+            },
+        ),
+    )
+    .await
+    .expect("child must drain both pipes before exiting");
+    assert!(matches!(result,Err(error) if error.cause == Cause::StartFailed));
+
+    let logs = runner.logs();
+    let mut cursor = 0;
+    let mut stdout = false;
+    let mut stderr = false;
+    let dropped = loop {
+        let batch = logs.batch(cursor);
+        if batch.entries.is_empty() {
+            break batch.dropped_total;
+        }
+        for entry in batch.entries {
+            assert_eq!(entry.session, Some(14));
+            assert!(!entry.message.contains("fixture-secret"));
+            stdout |= entry.stream == Stream::Stdout && entry.severity == Severity::Info;
+            stderr |= entry.stream == Stream::Stderr && entry.severity == Severity::Warn;
+        }
+        cursor = batch.cursor;
+    };
+    assert!(stdout && stderr);
+    assert!(dropped > 0);
 }

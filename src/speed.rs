@@ -1,5 +1,6 @@
 use crate::{
     adapter::Core,
+    core_log::{self, Source},
     failure::{Cause, Failure, Scope, Stage},
     http,
     profile::Profile,
@@ -79,6 +80,7 @@ pub struct Candidate {
 
 #[derive(Clone)]
 pub struct Plan {
+    pub operation: u64,
     pub runner: Runner,
     pub network: String,
     pub interface: Option<String>,
@@ -624,6 +626,12 @@ async fn measure(
                 candidate.core,
                 &policy,
                 plan.interface.as_deref(),
+                core_log::Context {
+                    source: Source::Test,
+                    session: None,
+                    operation: Some(plan.operation),
+                    profile: Some(candidate.id.clone()),
+                },
             )
             .await?;
         let request = async {

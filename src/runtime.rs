@@ -1,5 +1,6 @@
 use crate::{
     adapter::{Core, Listeners, render},
+    core_log::{self, LogHub, Origin, Redactor},
     failure::{Cause, Failure, Scope, Stage},
     profile::Profile,
     routing::Policy,
@@ -34,6 +35,7 @@ pub struct Runner {
     dir: PathBuf,
     slots: Arc<Semaphore>,
     runtime: Option<PathBuf>,
+    logs: LogHub,
 }
 
 impl Runner {
@@ -42,12 +44,17 @@ impl Runner {
             dir,
             slots: Arc::new(Semaphore::new(12)),
             runtime: None,
+            logs: LogHub::default(),
         }
     }
 
     pub fn with_runtime(mut self, runtime: PathBuf) -> Self {
         self.runtime = Some(runtime);
         self
+    }
+
+    pub fn logs(&self) -> LogHub {
+        self.logs.clone()
     }
 
     pub fn require(&self, core: Core) -> Result<PathBuf, Failure> {
@@ -69,6 +76,7 @@ impl Runner {
         core: Core,
         policy: &Policy,
         interface: Option<&str>,
+        log_context: core_log::Context,
     ) -> Result<Session, Failure> {
         let binary = self.require(core)?;
         let _slot = self
@@ -82,6 +90,8 @@ impl Runner {
             render(profile, core, policy, Listeners { traffic, gateway }).map_err(|message| {
                 Failure::new(Scope::Profile, Stage::Setup, Cause::InvalidInput, message)
             })?;
+        core_log::enable(core, &mut config);
+        let redactor = Arc::new(Redactor::config(&config));
         if let Some(interface) = interface {
             bind_outbounds(&mut config, core, interface);
         }
@@ -99,10 +109,16 @@ impl Runner {
             .current_dir(directory.path())
             .args(core.arguments(false))
             .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
             .spawn()
             .map_err(|_| startup(format!("could not launch {}", core.binary())))?;
+        let output = core_log::Output::capture(
+            &mut child,
+            &self.logs,
+            Origin::new(core, log_context),
+            redactor,
+        );
         let (done_sender, done_receiver) = watch::channel(None);
         let stop = CancellationToken::new();
         let process_stop = stop.clone();
@@ -124,6 +140,7 @@ impl Runner {
             process_stop.cancel();
             drop(directory);
             drop(_slot);
+            output.finish().await;
         });
         let session = Session {
             core,

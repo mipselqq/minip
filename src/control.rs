@@ -1,5 +1,6 @@
 use crate::{
     adapter::select,
+    core_log::{self, Source},
     failure::{Cause, Failure, Scope, Stage},
     http::{self, Verified},
     platform::{self, Network},
@@ -36,6 +37,11 @@ pub struct Request {
 #[serde(tag = "command", rename_all = "snake_case")]
 pub enum Command {
     Snapshot,
+    SubscribeCoreLogs {
+        enabled: bool,
+        #[serde(default)]
+        after: u64,
+    },
     Defaults,
     Select {
         profile: Option<Id>,
@@ -189,6 +195,7 @@ pub struct Control {
     proxy: Proxy,
     network: Network,
     events: mpsc::Sender<Value>,
+    log_subscription: watch::Sender<Option<u64>>,
     completed: mpsc::Sender<Completion>,
     rx: mpsc::Receiver<Completion>,
     serial: u64,
@@ -222,6 +229,7 @@ impl Control {
         proxy: Proxy,
         network: Network,
         events: mpsc::Sender<Value>,
+        log_subscription: watch::Sender<Option<u64>>,
     ) -> Self {
         let (completed, rx) = mpsc::channel(32);
         let (cleanup, cleaned) = mpsc::unbounded_channel();
@@ -231,6 +239,7 @@ impl Control {
             proxy,
             network,
             events,
+            log_subscription,
             completed,
             rx,
             serial: 0,
@@ -263,7 +272,7 @@ impl Control {
         mut commands: mpsc::Receiver<Request>,
         mut network: watch::Receiver<Network>,
     ) -> Result<()> {
-        self.emit(json!({"event":"hello", "protocol":1, "proxy":self.proxy.endpoint}))
+        self.emit(json!({"event":"hello", "protocol":1, "proxy":self.proxy.endpoint, "capabilities":["core_logs"]}))
             .await;
         if platform::autostart(self.store.state.settings.autostart).is_err() {
             self.emit(json!({"event":"diagnostic","failure":io_failure(Stage::Setup, "could not reconcile desktop autostart")})).await;
@@ -410,6 +419,9 @@ impl Control {
     async fn command(&mut self, command: Command) -> Result<Value> {
         match command {
             Command::Snapshot => return Ok(self.snapshot()),
+            Command::SubscribeCoreLogs { enabled, after } => {
+                self.log_subscription.send_replace(enabled.then_some(after));
+            }
             Command::Defaults => {
                 let mut defaults = Settings::default();
                 defaults.identity.hwid = self.store.state.settings.identity.hwid.clone();
@@ -776,6 +788,12 @@ impl Control {
             ))
             .await;
         }
+        let log_context = core_log::Context {
+            source: Source::Active,
+            session: Some(id),
+            operation: announce.then_some(id),
+            profile: intent.selected.clone(),
+        };
         let handle = tokio::spawn(async move {
             let result = async {
                 if !online {
@@ -787,6 +805,7 @@ impl Control {
                         core,
                         &policy,
                         if bypass { interface.as_deref() } else { None },
+                        log_context.clone(),
                     )
                     .await?;
                 let capture = if need_capture {
@@ -799,7 +818,18 @@ impl Control {
                     }
                     let _ = tx.send(Completion::AuthorizingTun(id)).await;
                     let interface = interface.expect("online interface");
-                    Some(Tun::start(proxy, interface).await?)
+                    Some(
+                        Tun::start(
+                            proxy,
+                            interface,
+                            runner.logs(),
+                            core_log::Context {
+                                source: Source::Tun,
+                                ..log_context
+                            },
+                        )
+                        .await?,
+                    )
                 } else {
                     None
                 };
@@ -1314,6 +1344,7 @@ impl Control {
         if !self.network.online() {
             return Err(network_failure(false).into());
         }
+        let id = self.next_id();
         let state = &self.store.state;
         let entries: HashMap<_, _> = state
             .profiles
@@ -1360,6 +1391,7 @@ impl Control {
                 .as_ref()
                 .is_some_and(|pending| pending.intent.mode == Mode::Tun);
         let plan = Plan {
+            operation: id,
             runner: self.runner.clone(),
             network: self.network.key.clone(),
             endpoint: state.settings.speed_endpoint.clone(),
@@ -1373,7 +1405,6 @@ impl Control {
         let total = candidates.len();
         self.stop_scan(Failure::cancelled()).await;
         let generation = self.network.generation;
-        let id = self.next_id();
         let tx = self.completed.clone();
         let handle = tokio::spawn(async move {
             let (progress, mut lines) = mpsc::channel(16);

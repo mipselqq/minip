@@ -1,4 +1,6 @@
 use crate::{
+    adapter::Core,
+    core_log::{self, Batch, LogHub, Origin, Redactor, Source, Subscriber},
     failure::{Cause, Failure, Scope, Stage},
     runtime::{owned_command, write_config},
 };
@@ -18,10 +20,11 @@ use std::{
     },
     path::Path,
     process::Stdio,
+    sync::Arc,
     time::Duration,
 };
 use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt},
+    io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
     process::Command,
     sync::watch,
     time::{sleep, timeout},
@@ -50,7 +53,12 @@ pub struct Tun {
 }
 
 impl Tun {
-    pub async fn start(proxy: SocketAddr, interface: String) -> Result<Self, Failure> {
+    pub async fn start(
+        proxy: SocketAddr,
+        interface: String,
+        logs: LogHub,
+        context: core_log::Context,
+    ) -> Result<Self, Failure> {
         if proxy.ip() != Ipv4Addr::LOCALHOST {
             return Err(tun_failure("TUN requires an IPv4 loopback SOCKS endpoint"));
         }
@@ -67,7 +75,7 @@ impl Tun {
             .spawn()
             .map_err(|_| tun_failure("could not launch the TUN authorization helper"))?;
         let mut input = child.stdin.take().expect("piped helper input");
-        let mut output = child.stdout.take().expect("piped helper output");
+        let output = child.stdout.take().expect("piped helper output");
         let setup = Setup {
             port: proxy.port(),
             interface,
@@ -78,14 +86,13 @@ impl Tun {
         let stop = CancellationToken::new();
         let process_stop = stop.clone();
         let (ready, status) = tokio::sync::oneshot::channel();
+        let (capture_ready, capture_status) = tokio::sync::oneshot::channel();
+        let origin = Origin::new(Core::SingBox, context);
+        let mut reader = tokio::spawn(read_capture_logs(output, capture_ready, logs, origin));
         tokio::spawn(async move {
             let setup = async {
                 input.write_all(&bytes).await?;
-                let mut reply = [0; 6];
-                output.read_exact(&mut reply).await?;
-                if &reply != b"ready\n" {
-                    return Err(std::io::Error::other("TUN helper rejected setup"));
-                }
+                capture_status.await.map_err(std::io::Error::other)?;
                 Ok::<_, std::io::Error>(())
             };
             let started = tokio::select! {
@@ -127,6 +134,12 @@ impl Tun {
                 tun_failure("TUN authorization or interface setup failed")
             };
             sender.send_replace(Some(failure));
+            if timeout(Duration::from_millis(250), &mut reader)
+                .await
+                .is_err()
+            {
+                reader.abort();
+            }
         });
         let owner = Self { stop, done };
         if status.await != Ok(true) {
@@ -153,6 +166,49 @@ impl Tun {
 impl Drop for Tun {
     fn drop(&mut self) {
         self.stop.cancel();
+    }
+}
+
+async fn read_capture_logs(
+    input: impl tokio::io::AsyncRead + Unpin,
+    ready: tokio::sync::oneshot::Sender<()>,
+    logs: LogHub,
+    origin: Origin,
+) -> std::io::Result<()> {
+    // The helper pipe carries only frames written by the helper, never raw core text.
+    const MAX_FRAME: u64 = 512 * 1024;
+    let mut input = BufReader::new(input);
+    let mut line = Vec::new();
+    let mut ready = Some(ready);
+    let mut dropped = 0;
+    loop {
+        line.clear();
+        let size = (&mut input)
+            .take(MAX_FRAME)
+            .read_until(b'\n', &mut line)
+            .await?;
+        if size == 0 {
+            return Ok(());
+        }
+        if !line.ends_with(b"\n") {
+            return Err(std::io::Error::other("invalid TUN helper frame"));
+        }
+        if line == b"ready\n" {
+            if let Some(ready) = ready.take() {
+                let _ = ready.send(());
+            }
+            continue;
+        }
+        let batch: Batch = serde_json::from_slice(&line).map_err(std::io::Error::other)?;
+        logs.drop_lines(
+            batch
+                .missed
+                .saturating_add(batch.dropped_total.saturating_sub(dropped)),
+        );
+        dropped = batch.dropped_total;
+        for entry in batch.entries {
+            logs.record(&origin, entry.stream, entry.severity, entry.message);
+        }
     }
 }
 
@@ -237,14 +293,60 @@ pub async fn helper() -> Result<()> {
     let _lock = Flock::lock(run_lock, FlockArg::LockExclusiveNonblock)
         .map_err(|_| anyhow::anyhow!("another TUN helper owns capture"))?;
     let _owner = RouteOwner::claim(uid, &setup.interface)?;
-    let run = capture(setup, uid, executable, true, &user.name);
+    let logs = LogHub::default();
+    let (ready, status) = tokio::sync::oneshot::channel();
+    let run = capture(
+        setup,
+        uid,
+        executable,
+        true,
+        &user.name,
+        CaptureOutput {
+            logs: logs.clone(),
+            ready,
+        },
+    );
     tokio::pin!(run);
-    // Keep ownership bound to the pipe before setup completes, including cancellation during PKEXEC.
     let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+    // The capture engine and routing never wait for the backend to consume helper stdout.
+    let output = write_capture_logs(logs, status);
+    tokio::pin!(output);
     tokio::select! {
-        result = &mut run => result,
+        result = &mut run => {
+            // Collect the last startup or exit diagnostic without delaying routing cleanup.
+            let _ = timeout(Duration::from_millis(100),&mut output).await;
+            result
+        }
         _ = input.read_u8() => Ok(()),
         _ = term.recv() => Ok(()),
+        result = &mut output => result,
+    }
+}
+
+async fn write_capture_logs(
+    logs: LogHub,
+    mut ready: tokio::sync::oneshot::Receiver<()>,
+) -> Result<()> {
+    let (_setting, rx) = watch::channel(Some(0));
+    let mut subscriber = Subscriber::new(logs, rx);
+    let mut stdout = tokio::io::stdout();
+    let mut announced = false;
+    loop {
+        let line = tokio::select! {
+            biased;
+            result = &mut ready, if !announced => {
+                announced = true;
+                if result.is_err() { continue; }
+                b"ready\n".to_vec()
+            }
+            Some(batch) = subscriber.next() => {
+                let mut line = serde_json::to_vec(&batch)?;
+                line.push(b'\n');
+                line
+            }
+        };
+        stdout.write_all(&line).await?;
+        stdout.flush().await?;
     }
 }
 
@@ -309,48 +411,72 @@ impl Drop for RouteOwner {
     }
 }
 
+struct CaptureOutput {
+    logs: LogHub,
+    ready: tokio::sync::oneshot::Sender<()>,
+}
+
 async fn capture(
     setup: Setup,
     uid: u32,
     executable: &Path,
     install_rule: bool,
     user: &str,
+    output: CaptureOutput,
 ) -> Result<()> {
     ensure!(!device_exists(), "TUN interface name is already in use");
     let dir = tempfile::tempdir()?;
-    write_config(dir.path(), &capture_config(setup.port))?;
+    let mut config = capture_config(setup.port);
+    core_log::enable(Core::SingBox, &mut config);
+    write_config(dir.path(), &config)?;
     let mut core = owned_command(executable)
         .env_clear()
         .current_dir(dir.path())
         .args(["run", "-c", "config.json"])
         .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
         .spawn()?;
-    let mut rules = IpRules::new(uid, &setup.interface);
-    timeout(Duration::from_secs(6), async {
-        while !device_ready() {
-            ensure!(
-                core.try_wait()?.is_none(),
-                "TUN process exited during setup"
-            );
-            sleep(Duration::from_millis(50)).await;
+    let origin = Origin::new(
+        Core::SingBox,
+        core_log::Context {
+            source: Source::Tun,
+            session: None,
+            operation: None,
+            profile: None,
+        },
+    );
+    let core_output = core_log::Output::capture(
+        &mut core,
+        &output.logs,
+        origin,
+        Arc::new(Redactor::config(&config)),
+    );
+    let result = async {
+        let mut rules = IpRules::new(uid, &setup.interface);
+        timeout(Duration::from_secs(6), async {
+            while !device_ready() {
+                ensure!(
+                    core.try_wait()?.is_none(),
+                    "TUN process exited during setup"
+                );
+                sleep(Duration::from_millis(50)).await;
+            }
+            Ok::<(), anyhow::Error>(())
+        })
+        .await??;
+        rules.install()?;
+        if install_rule {
+            authorize_again(uid, user)?;
         }
-        Ok::<(), anyhow::Error>(())
-    })
-    .await??;
-    rules.install()?;
-    if install_rule {
-        authorize_again(uid, user)?;
+        let _ = output.ready.send(());
+        ensure!(core.wait().await?.success(), "TUN capture process stopped");
+        Ok(())
     }
-    let mut stdout = tokio::io::stdout();
-    stdout.write_all(b"ready\n").await?;
-    stdout.flush().await?;
-    let status = core.wait().await?;
-    if !status.success() {
-        anyhow::bail!("TUN capture process stopped");
-    }
-    Ok(())
+    .await;
+    drop(core);
+    core_output.finish().await;
+    result
 }
 
 fn device_exists() -> bool {
@@ -483,6 +609,46 @@ mod tests {
     use super::*;
     use tokio::net::TcpListener;
 
+    #[tokio::test]
+    async fn helper_frames_keep_streams_and_parent_lifecycle() {
+        use crate::core_log::{Severity, Stream};
+        let hub = LogHub::default();
+        let origin = Origin::new(
+            Core::SingBox,
+            core_log::Context {
+                source: Source::Tun,
+                session: Some(27),
+                operation: Some(14),
+                profile: Some("example".into()),
+            },
+        );
+        let helper = LogHub::default();
+        helper.record(
+            &origin,
+            Stream::Stderr,
+            Severity::Error,
+            "listener failed".into(),
+        );
+        helper.drop_lines(2);
+        let (mut output, input) = tokio::io::duplex(4096);
+        let (ready, status) = tokio::sync::oneshot::channel();
+        let reader = tokio::spawn(read_capture_logs(input, ready, hub.clone(), origin));
+        let mut line = serde_json::to_vec(&helper.batch(0)).unwrap();
+        line.extend_from_slice(b"\nready\n");
+        output.write_all(&line).await.unwrap();
+        output.shutdown().await.unwrap();
+        status.await.unwrap();
+        reader.await.unwrap().unwrap();
+        let batch = hub.batch(0);
+        assert_eq!(batch.dropped_total, 2);
+        let entry = &batch.entries[0];
+        assert_eq!(entry.source, Source::Tun);
+        assert_eq!(entry.session, Some(27));
+        assert_eq!(entry.operation, Some(14));
+        assert_eq!(entry.stream, Stream::Stderr);
+        assert_eq!(entry.severity, Severity::Error);
+    }
+
     #[test]
     fn capture_configuration_passes_core_check() {
         let Some(dir) = std::env::var_os("MINIP_TEST_CORE_DIR") else {
@@ -569,6 +735,10 @@ mod tests {
                 &binary,
                 false,
                 "",
+                CaptureOutput {
+                    logs: LogHub::default(),
+                    ready: tokio::sync::oneshot::channel().0,
+                },
             )
             .await
             .unwrap();

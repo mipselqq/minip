@@ -58,6 +58,37 @@ async fn frontend_protocol_with_real_core_and_local_https() {
         "192.0.2.17"
     );
 
+    assert!(
+        !wire
+            .pending
+            .iter()
+            .any(|event| event["event"] == "core_logs")
+    );
+    wire.command(json!({"command":"subscribe_core_logs","enabled":true}))
+        .await;
+    let replay = wire
+        .wait(|event| {
+            event["event"] == "core_logs"
+                && event["data"]["entries"].as_array().is_some_and(|entries| {
+                    entries
+                        .iter()
+                        .any(|entry| entry["severity"] == "info" && entry["source"] == "active")
+                })
+        })
+        .await;
+    let entry = replay["data"]["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|entry| entry["source"] == "active")
+        .unwrap();
+    assert_eq!(entry["core"], "xray");
+    assert_eq!(entry["profile"], profile);
+    assert_eq!(
+        entry["session"],
+        connected["connection"]["active"]["session"]
+    );
+
     let added = wire
         .command(json!({"command":"add_subscription","url":fixture.url("/list")}))
         .await["operation"]
@@ -77,6 +108,19 @@ async fn frontend_protocol_with_real_core_and_local_https() {
     let finished = wire.operation(scan).await;
     assert_eq!(finished["phase"], "completed", "{finished}");
     assert_eq!(finished["data"]["coverage"]["confirmed"], 1);
+    wire.wait(|event| {
+        event["event"] == "core_logs"
+            && event["data"]["entries"].as_array().is_some_and(|entries| {
+                entries.iter().any(|entry| {
+                    entry["source"] == "test"
+                        && entry["operation"] == scan
+                        && entry["session"].is_null()
+                })
+            })
+    })
+    .await;
+    wire.command(json!({"command":"subscribe_core_logs","enabled":false}))
+        .await;
     let after = wire.command(json!({"command":"snapshot"})).await;
     assert_eq!(after["ranks"][0]["place"], 1.0);
     assert_eq!(

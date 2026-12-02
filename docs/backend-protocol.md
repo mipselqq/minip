@@ -5,7 +5,7 @@ Protocol **1** uses newline-delimited UTF-8 JSON over a single child process's s
 The first line reports the protocol and actual listener address.
 
 ```json
-{"event":"hello","protocol":1,"proxy":"127.0.0.1:10808"}
+{"event":"hello","protocol":1,"proxy":"127.0.0.1:10808","capabilities":["core_logs"]}
 ```
 
 Request a snapshot after hello. Clear all live verification and active-session UI when stdout closes. For explicit exit, send `quit`. For restart, wait for the child to exit and start a fresh process. Selected profile, mode and connection intent persist on exit. An explicit `disconnect` clears the request.
@@ -15,6 +15,7 @@ Request a snapshot after hello. Clear all live verification and active-session U
 | `command` | Other request fields | Successful `data` |
 |---|---|---|
 | `snapshot` | | Current frontend snapshot |
+| `subscribe_core_logs` | `enabled`: boolean, optional `after`: last seen sequence, default 0 | null |
 | `defaults` | | Default settings object with the installation's current HWID |
 | `select` | `profile`: ID or null | null |
 | `connect` | `profile`: ID, `mode`: `proxy` or `tun` | `operation` |
@@ -83,6 +84,25 @@ Both commands use `speedtest` and read the persisted `deep_scan` toggle at start
 `scan_progress` events report `operation`, `network_generation` and `result`. The latter contains a profile ID and `outcome` tagged as `screening`, `confirmed`, `failed`, or `deferred`. Screening includes phase timings and bytes, confirmation includes the full `measurement`, and failures include a scoped `failure`. The terminal operation includes `coverage` with `total`, `attempted`, `confirmed` and `stop`. An infrastructure failure ends the run with one diagnostic and commits measurements already confirmed. Unstarted profiles receive no failure. Cancellation or withdrawal after a network change preserves the previous committed results.
 
 A snapshot exposes `scan` (current operation or null), `scan_coverage`, `scan_outcomes` and `ranks`. Rank rows carry `profile`, shared `place`, `estimated_ms`, `headers_us` and `mbps`. Rank is global across groups and uses comparable measurements on the current network. Measurements incorporate profile configuration revision, core, endpoint, and network key. Keep ranks independent of visual filtering and sorting.
+
+## Core logs
+
+The `core_logs` capability advertises opt-in replay and live updates through the same stdout protocol. Log events are off until subscribed. The backend still collects a rolling, process-local buffer of 512 sanitized entries. Send the following when opening the tab. Use the last processed sequence as `after` to resume without duplicates. Reset the cursor when starting a new backend process.
+
+```json
+{"id":20,"command":"subscribe_core_logs","enabled":true,"after":17}
+{"reply":20,"ok":true,"data":null}
+{"event":"core_logs","data":{"entries":[{"sequence":18,"timestamp":"2026-12-03T08:13:27.410Z","core":"sing_box","source":"active","instance":"b2cccbec-fb5c-4915-a7c8-386ff6c04652","session":7,"operation":7,"profile":"ee8077bd-30a8-4008-a8bc-925cef400c42","stream":"stderr","severity":"warn","message":"connection refused"}],"cursor":18,"missed":0,"dropped_total":0}}
+{"id":21,"command":"subscribe_core_logs","enabled":false}
+```
+
+- Color by `severity`: `trace`, `debug`, `info`, `warn`, `error`, `fatal`, or `unknown`. Render `message` as plain text. The backend recognizes Xray bracketed levels, sing-box level prefixes, Mihomo Logrus fields, and a few explicit startup or panic prefixes. A line with no recognized level is `unknown`, regardless of stream. Core diagnostics default to info and higher. Xray access logs are disabled.
+- `core` is `xray`, `sing_box`, or `mihomo`. `stream` is the core's `stdout` or `stderr`. `timestamp` is the UTC time observed by the backend, in RFC 3339 with milliseconds. `sequence` orders backend observations across cores and pipes.
+- `source` is `active` for the main profile core, `test` for isolated speedtest cores, or `tun` for the auxiliary sing-box TUN capture. `instance` identifies one process launch, including per-candidate probe and confirmation launches. `session`, `operation`, and `profile` are nullable. Active startup lines already carry the pending session number. Test lines carry the enclosing scan operation and candidate profile. A TUN process keeps its launch identifiers when reused across active profile switches. Old-process logs can arrive after a connection transition. Use connection, operation and diagnostic events for the separate Application tab and to determine connection health.
+- Each batch contains up to 32 entries. `cursor` is the sequence to send on resume. `missed` counts buffered entries overwritten ahead of this cursor since the preceding batch or requested starting point. `dropped_total` is the cumulative number of discarded lines from rate, size, encoding, safety or ingestion limits, including counts forwarded by the TUN helper. Compare it with the previous batch to display loss. A batch can have zero entries and still carry a new drop count. Events can cross the subscribe or unsubscribe reply, so use the client tab's current subscription state to decide whether to accept them.
+- Capture drains the two child pipes independently of frontend consumption. Lines above 4 KiB, invalid UTF-8, and complete PEM blocks are discarded. The ingestion ceiling is 128 lines per second per pipe. Before buffering, the backend strips terminal and Unicode display controls, suppresses secret-bearing fields and recognizable configuration fragments, and masks URLs, opaque IDs and recognized configured values. Redaction deliberately removes some benign text. Logs may still include operational details such as IP addresses and interface names. Log history is memory-only and ends with the backend process.
+
+Logging tests use synthetic credentials and fixtures based on output from the three supported releases. Coverage includes stdout/stderr and instance metadata, replay and loss, TUN forwarding before readiness, and real-core active and test events over stdio. The installed PolicyKit authorization path is separate from the helper relay tests.
 
 ## Linux installation paths
 
