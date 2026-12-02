@@ -7,6 +7,7 @@ Dialog {
     title: qsTr("Advanced Settings")
 
     property var currentSettings: ({})
+    property var defaultSettings: ({})
     property var draft: ({})
     property int requestId: 0
     property string error: ""
@@ -47,7 +48,7 @@ Dialog {
     }
 
     function restore(keys, defaults) {
-        const advertised = backend.state.settings_defaults || {}
+        const advertised = defaultSettings
         const patch = {}
         for (const key of keys)
             patch[key] = advertised[key] === undefined ? defaults[key] : advertised[key]

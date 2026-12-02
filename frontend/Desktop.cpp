@@ -4,6 +4,7 @@
 
 #include <QActionGroup>
 #include <QApplication>
+#include <QEvent>
 #include <QMenu>
 
 Desktop::Desktop(Backend &backend, QObject *parent)
@@ -27,15 +28,18 @@ Desktop::Desktop(Backend &backend, QObject *parent)
     });
     connect(&m_backend, &Backend::connectionChanged, this, [this] {
         emit statusChanged();
-        emit policiesChanged();
         updateTray();
     });
     connect(&m_backend, &Backend::stateChanged, this, [this] {
-        emit policiesChanged();
+        const auto rules = m_backend.state().value("rules").toList();
+        if (m_rules != rules) {
+            m_rules = rules;
+            emit policiesChanged();
+        }
         updateTray();
     });
     connect(&m_backend, &Backend::readyChanged, this, &Desktop::updateTray);
-    connect(qApp, &QGuiApplication::paletteChanged, this, &Desktop::updateTray);
+    qApp->installEventFilter(this);
     connect(m_policyMenu, &QMenu::aboutToShow, this, [this] {
         m_policyMenu->clear();
         // This group lasts as long as its actions, including while the menu is open.
@@ -45,7 +49,8 @@ Desktop::Desktop(Backend &backend, QObject *parent)
         for (const auto &entry : entries) {
             const auto policy = entry.toMap();
             const QString id = policy.value("id").toString();
-            auto *action = m_policyMenu->addAction(policy.value("name").toString());
+            const QString label = policy.value("name").toString().replace("&", "&&");
+            auto *action = m_policyMenu->addAction(label);
             action->setActionGroup(choice);
             action->setCheckable(true);
             action->setChecked(id == appliedPolicy());
@@ -104,7 +109,7 @@ QVariantList Desktop::policies() const
         QVariantMap{{"id", "direct_all"}, {"name", tr("Direct All")}},
         QVariantMap{{"id", "proxy_all"}, {"name", tr("Proxy All")}}
     };
-    list.append(m_backend.state().value("rules").toList());
+    list.append(m_rules);
     return list;
 }
 
@@ -127,8 +132,22 @@ void Desktop::notify(const QString &title, const QString &message)
         m_tray.showMessage(title, message);
 }
 
+bool Desktop::eventFilter(QObject *watched, QEvent *event)
+{
+    if (watched == qApp && (event->type() == QEvent::ApplicationPaletteChange || event->type() == QEvent::ThemeChange)) {
+        m_iconValid = false;
+        updateTray();
+    }
+    return QObject::eventFilter(watched, event);
+}
+
 void Desktop::updateTray()
 {
+    const QString applied = appliedPolicy();
+    if (applied != m_applied) {
+        m_applied = applied;
+        emit appliedPolicyChanged();
+    }
     const auto connection = m_backend.connection();
     const auto active = connection.value("active").toMap();
     QString name;
@@ -145,7 +164,12 @@ void Desktop::updateTray()
     const QString text = active.isEmpty() ? status() : healthTip();
     const QString title = name.isEmpty() ? tr("minip") : name;
     m_tray.setToolTip(title + '\n' + text);
-    m_tray.setIcon(StatusIcon::tray(marker()));
+    const QString current = marker();
+    if (!m_iconValid || current != m_marker) {
+        m_iconValid = true;
+        m_marker = current;
+        m_tray.setIcon(StatusIcon::tray(current));
+    }
     m_statusAction->setText(text.section('\n', 0, 0));
     m_disconnectAction->setEnabled(connection.value("intent").toMap().value("requested").toBool()
                                    || !active.isEmpty());

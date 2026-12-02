@@ -126,6 +126,16 @@ Item {
 
     function focusTable() { table.forceActiveFocus() }
 
+    function restoreSelection(id) {
+        const profile = id ? profileTable.profile(id) : null
+        currentId = profile && profile.id ? id : ""
+        focusedGroup = profile && profile.group ? profile.group : ""
+        sidebarGroup = focusedGroup
+        rangeAnchor = currentId
+        groupSelectedAll = false
+        choose(currentId ? [currentId] : [])
+    }
+
     FontMetrics { id: tableMetrics; font: prototype.font }
     Label { id: prototype; visible: false }
 
@@ -151,6 +161,7 @@ Item {
 
         ListView {
             id: sidebar
+            objectName: "sidebar"
             SplitView.preferredWidth: 178
             SplitView.minimumWidth: 105
             clip: true
@@ -182,6 +193,7 @@ Item {
                 contentItem: Label {
                     id: groupLabel
                     text: groupItem.text
+                    textFormat: Text.PlainText
                     elide: Text.ElideRight
                     verticalAlignment: Text.AlignVCenter
                     color: groupItem.highlighted ? palette.highlightedText : palette.text
@@ -257,6 +269,7 @@ Item {
 
             ListView {
                 id: table
+                objectName: "table"
                 Layout.fillWidth: true
                 Layout.fillHeight: true
                 clip: true
@@ -310,8 +323,9 @@ Item {
                     required property var cells
                     required property string coreReason
                     required property string rankEstimate
+                    required property string measurementTip
                     required property bool missing
-                    readonly property bool activeProfile: !groupHeader && backend.connection.active
+                    readonly property bool activeProfile: !groupHeader && !!backend.connection.active
                                                           && backend.connection.active.profile === profileId
                     readonly property color foreground: highlighted ? palette.highlightedText : palette.text
                     width: table.contentWidth
@@ -361,6 +375,7 @@ Item {
                             font.bold: true
                             color: row.foreground
                             text: row.groupName
+                            textFormat: Text.PlainText
                             elide: Text.ElideRight
                         }
                         Row {
@@ -374,6 +389,7 @@ Item {
                                     width: view.cellWidth(index)
                                     height: row.height
                                     readonly property string tip: index === 2 ? row.coreReason
+                                        : index === 4 || index === 5 ? row.measurementTip
                                         : index === 6 ? row.rankEstimate
                                         : index === 3 ? (row.activeProfile ? desktop.healthTip : "")
                                                        + (row.missing ? "\n" + qsTr("Missing from subscription") : "")
@@ -392,6 +408,7 @@ Item {
                                         Label {
                                             Layout.fillWidth: true
                                             text: row.cells[cell.index] || ""
+                                            textFormat: Text.PlainText
                                             color: row.foreground
                                             elide: Text.ElideRight
                                             horizontalAlignment: cell.index === 0 || cell.index >= 4 ? Text.AlignRight : Text.AlignLeft

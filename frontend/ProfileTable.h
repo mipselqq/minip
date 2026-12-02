@@ -1,6 +1,7 @@
 #pragma once
 
 #include <QAbstractListModel>
+#include <QTimer>
 #include <array>
 
 class Backend;
@@ -41,6 +42,7 @@ signals:
     void sortChanged();
     void orderAboutToChange();
     void orderChanged();
+    void scanProgress(qint64 operation, int reported, int total);
 
 private:
     enum Column { Number, Type, Core, Name, Rate, Headers, Rank, Rx, Tx, ColumnCount };
@@ -51,6 +53,7 @@ private:
         QString title;
         QString reason;
         QString estimate;
+        QString measurementTip;
         bool missing = false;
         std::array<QVariant, ColumnCount> values;
         QVariantList cells;
@@ -59,6 +62,19 @@ private:
         bool operator==(const Row &other) const;
     };
     void rebuild();
+    void scheduleRefresh();
+    void processEvent(const QString &name, const QVariantMap &event);
+    void clearScan();
+
+    QTimer m_refreshTimer;
+    QVariantList m_liveValues;
+    qint64 m_scan = 0;
+    int m_scanTotal = 0;
+    QVariant m_generation;
+    bool m_scanPublishing = false;
+    bool m_ranksCurrent = false;
+    bool m_outcomesCurrent = false;
+    QHash<QString, QVariantMap> m_provisional;
 
     Backend &m_backend;
     QList<Row> m_rows;

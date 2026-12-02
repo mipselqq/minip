@@ -4,9 +4,10 @@
 #include <QLocale>
 #include <QtMath>
 #include <algorithm>
+#include <limits>
 
 namespace {
-enum Role { Header = Qt::UserRole + 1, ProfileId, GroupId, GroupName, Cells, Reason, Estimate, Missing };
+enum Role { Header = Qt::UserRole + 1, ProfileId, GroupId, GroupName, Cells, Reason, Estimate, Missing, MeasurementTip };
 
 QString coreName(const QVariant &core)
 {
@@ -42,6 +43,15 @@ QString displayBytes(const QVariant &value)
     return QLocale().formattedDataSize(value.toLongLong());
 }
 
+QVariant addTraffic(const QVariant &persisted, const QVariant &session)
+{
+    if (session.isNull())
+        return persisted;
+    const auto committed = persisted.toULongLong();
+    const auto live = session.toULongLong();
+    return committed + qMin(live, std::numeric_limits<qulonglong>::max() - committed);
+}
+
 bool isNumeric(int column)
 {
     return column == 0 || column >= 4;
@@ -51,26 +61,103 @@ bool isNumeric(int column)
 ProfileTable::ProfileTable(Backend &backend, QObject *parent)
     : QAbstractListModel(parent), m_backend(backend)
 {
-    connect(&backend, &Backend::stateChanged, this, &ProfileTable::rebuild);
-    connect(&backend, &Backend::connectionChanged, this, [this] {
-        const auto active = m_backend.connection().value("active").toMap();
-        const auto id = active.value("profile").toString();
-        const auto core = active.value("core").toString();
-        const auto reason = active.value("adapter_reason").toString();
-        const auto network = m_backend.connection().value("network");
-        // Health changes are painted by the visible delegates directly.
-        const QVariantList adapter = {id, core, reason, network};
-        if (property("_activeAdapter").toList() != adapter) {
-            setProperty("_activeAdapter", adapter);
-            rebuild();
-        }
+    m_refreshTimer.setSingleShot(true);
+    m_refreshTimer.setInterval(80);
+    connect(&m_refreshTimer, &QTimer::timeout, this, [this] {
+        rebuild();
+        if (m_scan && !m_scanPublishing)
+            emit scanProgress(m_scan, m_provisional.size(), m_scanTotal);
     });
+    connect(&backend, &Backend::stateChanged, this, [this] {
+        m_refreshTimer.stop();
+        m_ranksCurrent = true;
+        if (m_scanPublishing) {
+            clearScan();
+            m_outcomesCurrent = true;
+        }
+        rebuild();
+        if (m_scan)
+            emit scanProgress(m_scan, m_provisional.size(), m_scanTotal);
+    });
+    connect(&backend, &Backend::eventReceived, this, &ProfileTable::processEvent);
+    connect(&backend, &Backend::connectionChanged, this, [this] {
+        const auto connection = m_backend.connection();
+        const auto active = connection.value("active").toMap();
+        const QVariant network = connection.value("network");
+        const QVariantList values = {network, active.value("profile"), active.value("core"),
+                                     active.value("adapter_reason"), active.value("rx"), active.value("tx"),
+                                     active.value("health").toMap().value("result").toMap().value("headers_us")};
+        if (m_liveValues == values)
+            return;
+        const bool changedNetwork = m_liveValues.value(0) != network;
+        if (changedNetwork || connection.isEmpty()) {
+            m_ranksCurrent = false;
+            m_outcomesCurrent = false;
+            clearScan();
+        }
+        m_liveValues = values;
+        scheduleRefresh();
+    });
+}
+
+void ProfileTable::scheduleRefresh()
+{
+    if (!m_refreshTimer.isActive())
+        m_refreshTimer.start();
+}
+
+void ProfileTable::clearScan()
+{
+    m_scan = 0;
+    m_scanTotal = 0;
+    m_generation.clear();
+    m_scanPublishing = false;
+    m_provisional.clear();
+}
+
+void ProfileTable::processEvent(const QString &name, const QVariantMap &event)
+{
+    const qint64 operation = event.value("operation").toLongLong();
+    if (name == "operation") {
+        const auto phase = event.value("phase").toString();
+        if (phase == "scanning") {
+            clearScan();
+            m_scan = operation;
+            m_scanTotal = event.value("total").toInt();
+            m_generation = event.value("network_generation");
+        } else if (m_scan && operation == m_scan) {
+            const bool publishes = phase == "completed" ||
+                (phase == "failed" && event.value("data").toMap().contains("coverage"));
+            if (publishes) {
+                m_scanPublishing = true;
+            } else if (phase == "cancelled" || phase == "failed") {
+                clearScan();
+            }
+        }
+        if (phase == "scanning" || (m_scan && operation == m_scan) || phase == "cancelled" || phase == "failed")
+            scheduleRefresh();
+        return;
+    }
+    if (name != "scan_progress" || !m_scan || operation != m_scan || m_scanPublishing
+            || event.value("network_generation") != m_generation)
+        return;
+
+    const auto result = event.value("result").toMap();
+    const QString profile = result.value("profile").toString();
+    if (profile.isEmpty())
+        return;
+    const auto outcome = result.value("outcome").toString();
+    const auto failure = result.value("failure").toMap();
+    if (outcome == "failed" && failure.value("scope").toString() != "profile")
+        return;
+    m_provisional.insert(profile, result);
+    scheduleRefresh();
 }
 
 bool ProfileTable::Row::operator==(const Row &other) const
 {
     return group == other.group && title == other.title && reason == other.reason
-        && estimate == other.estimate && missing == other.missing && cells == other.cells;
+        && estimate == other.estimate && measurementTip == other.measurementTip && missing == other.missing && cells == other.cells;
 }
 
 int ProfileTable::rowCount(const QModelIndex &parent) const
@@ -92,6 +179,7 @@ QVariant ProfileTable::data(const QModelIndex &index, int role) const
     case Reason: return row.reason;
     case Estimate: return row.estimate;
     case Missing: return row.missing;
+    case MeasurementTip: return row.measurementTip;
     default: return {};
     }
 }
@@ -100,7 +188,7 @@ QHash<int, QByteArray> ProfileTable::roleNames() const
 {
     return {{Header, "groupHeader"}, {ProfileId, "profileId"}, {GroupId, "groupId"},
             {GroupName, "groupName"}, {Cells, "cells"}, {Reason, "coreReason"},
-            {Estimate, "rankEstimate"}, {Missing, "missing"}};
+            {Estimate, "rankEstimate"}, {Missing, "missing"}, {MeasurementTip, "measurementTip"}};
 }
 
 void ProfileTable::setGrouped(bool grouped)
@@ -211,6 +299,16 @@ void ProfileTable::rebuild()
     QList<Row> rows;
     QHash<QString, QList<Row>> byGroup;
     const auto profiles = state.value("profiles").toList();
+    QHash<QString, QVariantMap> ranks;
+    if (m_ranksCurrent) {
+        const auto confirmed = state.value("ranks").toList();
+        ranks.reserve(confirmed.size());
+        for (const auto &item : confirmed) {
+            const auto rank = item.toMap();
+            ranks.insert(rank.value("profile").toString(), rank);
+        }
+    }
+    const auto outcomes = m_outcomesCurrent ? state.value("scan_outcomes").toMap() : QVariantMap();
     rows.reserve(profiles.size());
     m_profiles.clear();
     m_profiles.reserve(profiles.size());
@@ -233,21 +331,63 @@ void ProfileTable::rebuild()
             else
                 row.reason = adapter.value("reason").toString();
         }
-        row.values = {++number, item.value("protocol"), coreName(core), item.value("name"),
-                      item.value("rx_mbps"), item.value("connection_ms"), item.value("site_rank"),
-                      item.value("rx"), item.value("tx")};
-        if (running) {
-            if (!active.value("rx").isNull())
-                row.values[Rx] = active.value("rx");
-            if (!active.value("tx").isNull())
-                row.values[Tx] = active.value("tx");
+        const auto rank = ranks.value(row.id);
+        const auto committed = outcomes.value(row.id).toMap();
+        const auto progress = m_provisional.value(row.id);
+        const auto result = progress.isEmpty() ? committed : progress;
+        const QString outcome = result.value("outcome").toString();
+        QVariant rate = rank.value("mbps");
+        QVariant headers;
+        if (!rank.value("headers_us").isNull())
+            headers = rank.value("headers_us").toDouble() / 1000.0;
+        QVariant place = rank.value("place");
+        QVariant estimate = rank.value("estimated_ms");
+        if (outcome == "confirmed" && !progress.isEmpty()) {
+            const auto sample = result.value("measurement").toMap();
+            const auto body = sample.value("body_us").toDouble();
+            if (body > 0) {
+                rate = 8.0 * sample.value("bytes").toDouble() / body;
+                headers = sample.value("headers_us").toDouble() / 1000.0;
+                place.clear();
+                estimate.clear();
+                row.measurementTip = tr("Confirmed in the current scan. Site Rank updates when the scan is published.");
+            }
+        } else if (outcome == "screening" && !progress.isEmpty()) {
+            const auto body = result.value("body_us").toDouble();
+            if (body > 0 && rate.isNull()) {
+                rate = 8.0 * result.value("bytes").toDouble() / body;
+                headers = result.value("headers_us").toDouble() / 1000.0;
+            }
+            row.measurementTip = tr("Screening sample. A confirmed measurement requires a separate download.");
+        } else if (outcome == "failed") {
+            const auto failure = result.value("failure").toMap();
+            if (failure.value("scope").toString() == "profile")
+                row.measurementTip = Backend::failureText(failure);
+        } else if (outcome == "deferred") {
+            row.measurementTip = tr("Deferred by the scan");
         }
+        if (headers.isNull() && running) {
+            const auto health = active.value("health").toMap();
+            const auto verified = health.value("result").toMap().value("headers_us");
+            if (health.value("state").toString() == "connected" && !verified.isNull())
+                headers = verified.toDouble() / 1000.0;
+        }
+        if (row.measurementTip.isEmpty() && rate.isNull() && headers.isNull())
+            row.measurementTip = tr("No measurement on this network");
+        row.values = {++number, item.value("protocol"), coreName(core), item.value("name"),
+                      rate, headers, place, item.value("rx"), item.value("tx")};
+        if (running) {
+            row.values[Rx] = addTraffic(row.values[Rx], active.value("rx"));
+            row.values[Tx] = addTraffic(row.values[Tx], active.value("tx"));
+        }
+        const bool provisional = outcome == "screening" && !progress.isEmpty() && rank.isEmpty();
+        const QString prefix = provisional && !rate.isNull() ? "~" : "";
         row.cells = {QString::number(number), row.values[Type], row.values[Core], row.values[Name],
-                     displayNumber(row.values[Rate], 2, tr(" Mbps")),
-                     displayNumber(row.values[Headers], 1, tr(" ms")),
-                     displayRank(row.values[Rank]), displayBytes(row.values[Rx]), displayBytes(row.values[Tx])};
-        if (!item.value("estimated_ms").isNull())
-            row.estimate = tr("Estimated page load: %1 ms").arg(displayNumber(item.value("estimated_ms"), 0));
+                     prefix + displayNumber(rate, 2, tr(" Mbps")),
+                     prefix + displayNumber(headers, 1, tr(" ms")),
+                     displayRank(place), displayBytes(row.values[Rx]), displayBytes(row.values[Tx])};
+        if (!estimate.isNull())
+            row.estimate = tr("Estimated page load: %1 ms").arg(displayNumber(estimate, 0));
 
         bool matches = true;
         for (int i = 0; i < ColumnCount; ++i) {

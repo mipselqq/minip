@@ -15,8 +15,12 @@ ApplicationWindow {
 
     readonly property var intent: backend.connection.intent || ({})
     readonly property var active: backend.connection.active || ({})
-    readonly property var settings: backend.state.settings || ({})
-    readonly property var features: backend.capabilities
+    readonly property var settings: acceptedSettings || backend.state.settings || ({})
+    readonly property bool canScan: backend.ready && (!!backend.capabilities.speedtest || backend.state.ranks !== undefined)
+    property var acceptedSettings: null
+    property var pendingSettings: null
+    property var settingsDefaults: null
+    property int defaultsRequest: 0
     readonly property string selectedProfile: profiles.currentId || intent.selected || ""
     property string mode: "proxy"
     property bool loadedUi: false
@@ -37,8 +41,8 @@ ApplicationWindow {
 
     function applySettings(patch) {
         if (!backend.ready || settingsRequest) return 0
-        const value = Object.assign({}, settings, patch)
-        settingsRequest = backend.request("apply_settings", { settings: value })
+        pendingSettings = Object.assign({}, settings, patch)
+        settingsRequest = backend.request("apply_settings", { settings: pendingSettings })
         return settingsRequest
     }
 
@@ -80,8 +84,15 @@ ApplicationWindow {
         window.shareRequest = backend.request("share", {group: group})
     }
 
-    function requestScan(order) {
-        backend.request("speedtest", {profiles: menuProfiles, order: order})
+    function requestScan(byConnectionTime) {
+        problem = ""
+        backend.request("speedtest", {profiles: menuProfiles, by_connection_time: byConnectionTime})
+    }
+
+    function editSettings() {
+        if (backend.capabilities.defaults || backend.state.ranks !== undefined)
+            defaultsRequest = backend.request("defaults")
+        advanced.edit()
     }
 
     onClosing: function(event) {
@@ -105,6 +116,9 @@ ApplicationWindow {
     Connections {
         target: profileTable
         function onGroupedChanged() { if (window.loadedUi) rememberLayout.restart() }
+        function onScanProgress(operation, reported, total) {
+            operations.observe({operation: operation, reported: reported, total: total})
+        }
     }
 
     Connections {
@@ -120,6 +134,7 @@ ApplicationWindow {
     Connections {
         target: backend
         function onStateChanged() {
+            window.acceptedSettings = null
             if (window.loadedUi) return
             const ui = backend.state.ui || {}
             if (ui.width >= window.minimumWidth && ui.width <= Screen.width)
@@ -128,15 +143,27 @@ ApplicationWindow {
                 window.height = ui.height
             profileTable.grouped = !!ui.grouped
             window.mode = window.intent.mode || "proxy"
+            profiles.restoreSelection(window.intent.selected)
             window.loadedUi = true
         }
         function onUnavailable(message) {
             window.problem = message
             window.settingsRequest = 0
+            window.pendingSettings = null
             operations.lost()
         }
         function onReply(id, command, ok, data, failure) {
-            if (id === window.settingsRequest) window.settingsRequest = 0
+            if (id === window.settingsRequest) {
+                if (ok) window.acceptedSettings = window.pendingSettings
+                window.pendingSettings = null
+                window.settingsRequest = 0
+            }
+            if (id === window.defaultsRequest) {
+                window.defaultsRequest = 0
+                if (ok) window.settingsDefaults = data
+                return
+            }
+            operations.cancelReply(id, ok)
             if (id === window.shareRequest) {
                 window.shareRequest = 0
                 if (ok) {
@@ -240,7 +267,6 @@ ApplicationWindow {
                 Menu {
                     id: routingMenu
                     y: parent.height
-                    ButtonGroup { id: policyChoices }
                     Instantiator {
                         model: desktop.policies
                         delegate: MenuItem {
@@ -248,7 +274,6 @@ ApplicationWindow {
                             text: modelData.name
                             checkable: true
                             checked: modelData.id === desktop.appliedPolicy
-                            ButtonGroup.group: policyChoices
                             onTriggered: {
                                 // Keep the mark on the applied policy while this request runs.
                                 checked = Qt.binding(() => modelData.id === desktop.appliedPolicy)
@@ -291,7 +316,7 @@ ApplicationWindow {
                         }
                     }
                     MenuSeparator {}
-                    MenuItem { text: qsTr("Advanced Settings…"); onTriggered: advanced.edit() }
+                    MenuItem { text: qsTr("Advanced Settings…"); onTriggered: window.editSettings() }
                 }
             }
             ToolButton {
@@ -319,6 +344,7 @@ ApplicationWindow {
 
     ProfileView {
         id: profiles
+        objectName: "profiles"
         anchors.fill: parent
         onActivation: profile => window.activate(profile)
         onFocusedProfileChanged: function(profile) {
@@ -372,6 +398,12 @@ ApplicationWindow {
                     onClicked: operations.cancel(backend.connection.pending)
                 }
                 ToolButton {
+                    text: qsTr("Authorize TUN…")
+                    visible: !!backend.connection.failure
+                             && backend.connection.failure.cause === "authorization_required"
+                    onClicked: backend.request("connect", {profile: window.intent.selected, mode: "tun"})
+                }
+                ToolButton {
                     text: qsTr("Verify now")
                     enabled: backend.ready && !!window.active.profile && !window.active.checking
                     onClicked: backend.request("verify")
@@ -393,6 +425,7 @@ ApplicationWindow {
             }
             Operations {
                 id: operations
+                objectName: "operations"
                 Layout.fillWidth: true
                 onProblem: text => window.problem = text
                 onPreviewReady: function(data) {
@@ -405,6 +438,7 @@ ApplicationWindow {
 
     Menu {
         id: rowMenu
+        objectName: "rowMenu"
         MenuItem {
             text: qsTr("Connect")
             enabled: backend.ready
@@ -412,13 +446,13 @@ ApplicationWindow {
         }
         MenuItem {
             text: qsTr("Speedtest")
-            enabled: backend.ready && !!window.features.speedtest
-            onTriggered: window.requestScan("speed")
+            enabled: window.canScan
+            onTriggered: window.requestScan(false)
         }
         MenuItem {
             text: qsTr("Speedtest by Connection Time")
-            enabled: backend.ready && !!window.features.speedtest
-            onTriggered: window.requestScan("connection")
+            enabled: window.canScan
+            onTriggered: window.requestScan(true)
         }
     }
 
@@ -441,7 +475,7 @@ ApplicationWindow {
         MenuItem {
             text: groupMenu.sources.length === 1 ? qsTr("Copy Subscription URL") : qsTr("Copy Subscription URLs")
             visible: groupMenu.sources.length > 0
-            enabled: backend.ready && visible
+            enabled: backend.ready && visible && !window.shareRequest
             onTriggered: window.share(window.menuGroup, "subscriptions")
         }
         MenuItem {
@@ -566,6 +600,7 @@ ApplicationWindow {
 
     Dialog {
         id: confirmation
+        objectName: "confirmation"
         width: Math.min(510, window.width - 30)
         anchors.centerIn: parent
         title: qsTr("Replace Application State?")
@@ -586,6 +621,7 @@ ApplicationWindow {
 
     RoutingEditor {
         id: routingEditor
+        objectName: "routingEditor"
         modal: true
         anchors.centerIn: parent
         width: Math.min(700, window.width - 32)
@@ -594,11 +630,13 @@ ApplicationWindow {
 
     AdvancedSettings {
         id: advanced
+        objectName: "advanced"
         modal: true
         anchors.centerIn: parent
         width: Math.min(780, window.width - 32)
         height: Math.min(660, window.height - 32)
         currentSettings: window.settings
+        defaultSettings: window.settingsDefaults || backend.state.settings_defaults || ({})
         onApply: update => { advanced.requestId = window.applySettings(update) }
         onOpenArchive: function(save) {
             advanced.close()

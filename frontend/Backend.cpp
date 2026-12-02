@@ -4,6 +4,9 @@
 #include <QClipboard>
 #include <QJsonDocument>
 #include <QUrl>
+#include <cerrno>
+#include <fcntl.h>
+#include <unistd.h>
 
 Backend::Backend(QObject *parent) : QObject(parent)
 {
@@ -16,16 +19,16 @@ Backend::Backend(QObject *parent) : QObject(parent)
             loseBackend(tr("The VPN backend did not start."));
         m_process.kill();
     });
-    connect(&m_process, &QProcess::readyReadStandardOutput, this, &Backend::readOutput);
+    connect(&m_output, &QSocketNotifier::activated, this, &Backend::readOutput);
+    connect(&m_process, &QProcess::started, this, &Backend::closeWriter);
     connect(&m_process, &QProcess::readyReadStandardError, this, [this] {
         m_process.readAllStandardError();
     });
-    connect(&m_process, &QProcess::readChannelFinished, this, [this] {
-        readOutput();
-        loseBackend(tr("The VPN backend closed its output."));
-    });
     connect(&m_process, &QProcess::finished, this, [this] {
         m_deadline.stop();
+        closeWriter();
+        readOutput();
+        closeOutput();
         loseBackend(tr("The VPN backend exited."));
         if (m_stopping)
             emit stopped(m_restart);
@@ -33,6 +36,8 @@ Backend::Backend(QObject *parent) : QObject(parent)
     connect(&m_process, &QProcess::errorOccurred, this, [this](QProcess::ProcessError error) {
         if (error == QProcess::FailedToStart) {
             m_deadline.stop();
+            closeWriter();
+            closeOutput();
             loseBackend(tr("Could not start minip-backend. Check the installation and restart the application."));
             if (m_stopping)
                 emit stopped(m_restart);
@@ -40,12 +45,27 @@ Backend::Backend(QObject *parent) : QObject(parent)
     });
 }
 
+Backend::~Backend()
+{
+    m_process.disconnect(this);
+    closeOutput();
+    closeWriter();
+    if (m_process.state() != QProcess::NotRunning) {
+        m_process.kill();
+        m_process.waitForFinished(1000);
+    }
+}
+
 void Backend::start()
 {
+    if (!openOutput()) {
+        loseBackend(tr("Could not open the VPN backend communication channel."));
+        return;
+    }
     const QString sibling = QCoreApplication::applicationDirPath() + "/minip-backend";
     const QString program = qEnvironmentVariable("MINIP_BACKEND", sibling);
-    m_process.start(program, {});
     m_deadline.start(5000);
+    m_process.start(program, {});
 }
 
 int Backend::request(const QString &command, const QVariantMap &fields)
@@ -92,12 +112,84 @@ QString Backend::localPath(const QUrl &url) const
     return url.toLocalFile();
 }
 
+bool Backend::openOutput()
+{
+    // QProcess reports finished when the child exits. Watch the pipe directly
+    // so EOF invalidates the client's verification even if the child lingers.
+    int descriptors[2];
+    if (::pipe2(descriptors, O_CLOEXEC) != 0)
+        return false;
+    m_readFd = descriptors[0];
+    m_writeFd = descriptors[1];
+    if (m_writeFd <= STDERR_FILENO) {
+        const int duplicate = ::fcntl(m_writeFd, F_DUPFD_CLOEXEC, STDERR_FILENO + 1);
+        closeWriter();
+        m_writeFd = duplicate;
+    }
+    if (m_writeFd < 0 || ::fcntl(m_readFd, F_SETFL, O_NONBLOCK) < 0) {
+        closeOutput();
+        closeWriter();
+        return false;
+    }
+
+    m_output.setSocket(m_readFd);
+    m_output.setEnabled(true);
+    m_process.setStandardOutputFile(QProcess::nullDevice());
+    m_process.setChildProcessModifier([writer = m_writeFd] {
+        if (::dup2(writer, STDOUT_FILENO) < 0)
+            ::_exit(126);
+    });
+    return true;
+}
+
+void Backend::closeOutput()
+{
+    if (m_readFd < 0)
+        return;
+    m_output.setEnabled(false);
+    ::close(m_readFd);
+    m_readFd = -1;
+}
+
+void Backend::closeWriter()
+{
+    if (m_writeFd < 0)
+        return;
+    ::close(m_writeFd);
+    m_writeFd = -1;
+}
+
 void Backend::readOutput()
 {
-    m_buffer += m_process.readAllStandardOutput();
+    if (m_readFd < 0)
+        return;
+    char chunk[65536];
+    bool closed = false;
+    for (int i = 0; i < 16; ++i) {
+        const auto count = ::read(m_readFd, chunk, sizeof chunk);
+        if (count > 0) {
+            m_buffer.append(chunk, count);
+        } else if (count == 0) {
+            closed = true;
+            break;
+        } else if (errno != EINTR) {
+            closed = errno != EAGAIN && errno != EWOULDBLOCK;
+            break;
+        }
+    }
+    parseOutput();
+    if (closed) {
+        closeOutput();
+        m_process.closeWriteChannel();
+        loseBackend(tr("The VPN backend closed its output."));
+    }
+}
+
+void Backend::parseOutput()
+{
     qsizetype start = 0;
     while (!m_lost) {
-        const qsizetype end = m_buffer.indexOf('\n', start);
+        const qsizetype end = m_buffer.indexOf('\n', m_searchFrom);
         if (end < 0)
             break;
         const auto json = QJsonDocument::fromJson(m_buffer.mid(start, end - start));
@@ -107,9 +199,10 @@ void Backend::readOutput()
             break;
         }
         handle(json.object());
-        start = end + 1;
+        start = m_searchFrom = end + 1;
     }
     m_buffer.remove(0, start);
+    m_searchFrom = m_buffer.size();
 }
 
 void Backend::handle(const QJsonObject &message)
@@ -151,14 +244,20 @@ void Backend::handle(const QJsonObject &message)
         return;
     }
 
+    bool refresh = name == "state_changed";
     if (name == "connection") {
-        setConnection(message.value("connection").toObject().toVariantMap());
-    } else if (name == "state_changed") {
+        const auto next = message.value("connection").toObject().toVariantMap();
+        const auto oldSession = m_connection.value("active").toMap().value("session");
+        const auto newSession = next.value("active").toMap().value("session");
+        refresh = next.value("network") != m_connection.value("network") || oldSession != newSession;
+        setConnection(next);
+    } else if (!name.isEmpty() && !refresh) {
+        emit eventReceived(name, message.toVariantMap());
+    }
+    if (refresh) {
         m_snapshotDirty = true;
         if (!m_snapshot && !m_snapshotTimer.isActive())
             m_snapshotTimer.start();
-    } else if (!name.isEmpty()) {
-        emit eventReceived(name, message.toVariantMap());
     }
 }
 
@@ -201,6 +300,8 @@ QString Backend::failureText(const QVariantMap &failure)
     QString summary;
     if (cause == "missing_core")
         summary = tr("VPN core is missing");
+    else if (cause == "authorization_required")
+        summary = tr("TUN authorization required");
     else if (stage == "core_startup")
         summary = tr("VPN core failed to start");
     else if (stage == "tun_setup")
@@ -237,6 +338,8 @@ QString Backend::statusText(const QVariantMap &connection)
     const QString phase = connection.value("phase").toString();
     if (!failure.isEmpty() && phase != "active") {
         const QString detail = failureText(failure);
+        if (failure.value("cause").toString() == "authorization_required")
+            return detail;
         return phase == "recovering" ? tr("Recovering: %1").arg(detail) : detail;
     }
     if (phase == "starting")

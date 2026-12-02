@@ -6,6 +6,7 @@ ColumnLayout {
     id: pane
     property var running: ({})
     property var finished: ({})
+    property var cancelRequests: ({})
     property string recent: ""
     property var rejections: []
     signal previewReady(var data)
@@ -15,6 +16,9 @@ ColumnLayout {
     function phaseText(phase) {
         switch (phase) {
         case "starting_core": return qsTr("Starting VPN core")
+        case "authorizing_tun": return qsTr("Requesting system authorization for TUN")
+        case "verifying": return qsTr("Verifying connection over HTTPS")
+        case "scanning": return qsTr("Scanning profiles")
         case "fetching": return qsTr("Fetching subscription")
         case "reading_archive": return qsTr("Reading application archive")
         case "writing_archive": return qsTr("Writing application archive")
@@ -32,6 +36,7 @@ ColumnLayout {
     function operationLabel(command) {
         switch (command) {
         case "connect": return qsTr("Connect")
+        case "verify": return qsTr("Verify connection")
         case "apply_routing": return qsTr("Change routing policy")
         case "refresh": return qsTr("Refresh subscription")
         case "add_subscription": return qsTr("Add subscription")
@@ -56,18 +61,21 @@ ColumnLayout {
             finished = done
             delete next[update.operation]
             running = next
+            const coverage = update.data && update.data.coverage
+            if (coverage) {
+                recent = qsTr("%1 of %2 profiles attempted · %3 confirmed%4")
+                     .arg(coverage.attempted).arg(coverage.total).arg(coverage.confirmed)
+                     .arg(coverage.stop ? " · " + phaseText(coverage.stop) : "")
+            }
             if (update.phase === "failed") {
+                if (!coverage) recent = ""
                 problem(qsTr("%1 · %2").arg(update.label || phaseText(previous.phase))
                       .arg(desktop.explain(update.failure || {}) || qsTr("Operation failed")))
             } else if (update.phase === "completed") {
                 if (update.data && update.data.token) previewReady(update.data)
                 reportRejections(update.data)
-                const coverage = update.data && update.data.coverage
-                recent = coverage
-                    ? qsTr("%1 of %2 profiles attempted · %3 confirmed%4")
-                        .arg(coverage.attempted).arg(coverage.total).arg(coverage.confirmed)
-                        .arg(coverage.stop ? " · " + phaseText(coverage.stop) : "")
-                    : qsTr("%1 · Completed").arg(update.label || phaseText(previous.phase))
+                if (!coverage)
+                    recent = qsTr("%1 · Completed").arg(update.label || phaseText(previous.phase))
             } else {
                 recent = qsTr("%1 · Cancelled").arg(update.label || phaseText(previous.phase))
             }
@@ -97,13 +105,24 @@ ColumnLayout {
     function cancel(id) {
         const operation = running[id]
         if (operation && operation.cancelling) return
-        if (operation) observe({operation: id, cancelling: true})
-        return backend.request("cancel", {operation: id})
+        const request = backend.request("cancel", {operation: id})
+        if (request) {
+            cancelRequests[request] = id
+            observe({operation: id, cancelling: true})
+        }
+    }
+
+    function cancelReply(request, ok) {
+        const id = cancelRequests[request]
+        if (!id) return
+        delete cancelRequests[request]
+        if (!ok && running[id]) observe({operation: id, cancelling: false})
     }
 
     function lost() {
         running = ({})
         recent = ""
+        cancelRequests = ({})
     }
 
     spacing: 0
@@ -140,14 +159,16 @@ ColumnLayout {
                 }
             }
             Label {
-                visible: modelData.total > 0 && modelData.completed !== undefined
-                text: qsTr("%1 / %2").arg(modelData.completed).arg(modelData.total)
+                visible: modelData.total > 0 && (modelData.completed !== undefined || modelData.reported !== undefined)
+                text: modelData.completed !== undefined
+                      ? qsTr("%1 / %2").arg(modelData.completed).arg(modelData.total)
+                      : qsTr("%1 / %2 with results").arg(modelData.reported).arg(modelData.total)
             }
             ProgressBar {
                 Layout.preferredWidth: 105
-                indeterminate: !(modelData.total > 0 && modelData.completed !== undefined)
+                indeterminate: !(modelData.total > 0 && (modelData.completed !== undefined || modelData.reported !== undefined))
                 to: indeterminate ? 1 : modelData.total
-                value: indeterminate ? 0 : modelData.completed
+                value: indeterminate ? 0 : (modelData.completed !== undefined ? modelData.completed : modelData.reported)
             }
             ToolButton {
                 text: qsTr("Cancel")

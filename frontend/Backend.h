@@ -3,6 +3,7 @@
 #include <QHash>
 #include <QJsonObject>
 #include <QProcess>
+#include <QSocketNotifier>
 #include <QTimer>
 #include <QVariantMap>
 
@@ -18,6 +19,7 @@ class Backend final : public QObject
 
 public:
     explicit Backend(QObject *parent = nullptr);
+    ~Backend() override;
 
     bool ready() const { return m_ready; }
     bool stopping() const { return m_stopping; }
@@ -49,16 +51,24 @@ signals:
     void stopped(bool restart);
 
 private:
+    bool openOutput();
+    void closeOutput();
+    void closeWriter();
     void readOutput();
+    void parseOutput();
     void handle(const QJsonObject &message);
     void setConnection(const QVariantMap &connection);
     void loseBackend(const QString &message);
     void requestSnapshot();
 
     QProcess m_process;
+    QSocketNotifier m_output{QSocketNotifier::Read};
+    int m_readFd = -1;
+    int m_writeFd = -1;
     QTimer m_snapshotTimer;
     QTimer m_deadline;
     QByteArray m_buffer;
+    qsizetype m_searchFrom = 0;
     QHash<int, QString> m_requests;
     QVariantMap m_state;
     QVariantMap m_connection;

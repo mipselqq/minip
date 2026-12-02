@@ -13,7 +13,7 @@ class Desktop final : public QObject
     Q_PROPERTY(QString status READ status NOTIFY statusChanged)
     Q_PROPERTY(QString healthTip READ healthTip NOTIFY statusChanged)
     Q_PROPERTY(QVariantList policies READ policies NOTIFY policiesChanged)
-    Q_PROPERTY(QString appliedPolicy READ appliedPolicy NOTIFY policiesChanged)
+    Q_PROPERTY(QString appliedPolicy READ appliedPolicy NOTIFY appliedPolicyChanged)
 
 public:
     explicit Desktop(Backend &backend, QObject *parent = nullptr);
@@ -32,10 +32,12 @@ public:
 signals:
     void statusChanged();
     void policiesChanged();
+    void appliedPolicyChanged();
     void showWindow();
     void closeApplication(bool restart);
 
 private:
+    bool eventFilter(QObject *watched, QEvent *event) override;
     void updateTray();
 
     Backend &m_backend;
@@ -45,4 +47,8 @@ private:
     class QAction *m_disconnectAction;
     class QMenu *m_policyMenu;
     bool m_trayAvailable;
+    QVariantList m_rules;
+    QString m_applied;
+    QString m_marker;
+    bool m_iconValid = false;
 };
