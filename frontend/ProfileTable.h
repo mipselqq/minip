@@ -1,0 +1,71 @@
+#pragma once
+
+#include <QAbstractListModel>
+#include <array>
+
+class Backend;
+
+class ProfileTable final : public QAbstractListModel
+{
+    Q_OBJECT
+    Q_PROPERTY(bool grouped READ grouped WRITE setGrouped NOTIFY groupedChanged)
+    Q_PROPERTY(int sortColumn READ sortColumn NOTIFY sortChanged)
+    Q_PROPERTY(int sortDirection READ sortDirection NOTIFY sortChanged)
+
+public:
+    explicit ProfileTable(Backend &backend, QObject *parent = nullptr);
+
+    bool grouped() const { return m_grouped; }
+    void setGrouped(bool grouped);
+    int sortColumn() const { return m_sortColumn; }
+    int sortDirection() const { return m_sortDirection; }
+
+    int rowCount(const QModelIndex &parent = {}) const override;
+    QVariant data(const QModelIndex &index, int role) const override;
+    QHash<int, QByteArray> roleNames() const override;
+
+    Q_INVOKABLE void cycleSort(int column);
+    Q_INVOKABLE void filter(int column, const QString &text);
+    Q_INVOKABLE QString keyAt(int row) const;
+    Q_INVOKABLE int indexOf(const QString &key) const;
+    Q_INVOKABLE QString groupAt(int row) const;
+    Q_INVOKABLE QString profileAt(int row) const;
+    Q_INVOKABLE int groupIndex(const QString &group) const;
+    Q_INVOKABLE QVariantList matching(const QString &group = {}) const;
+    Q_INVOKABLE QVariantList range(const QString &first, const QString &last) const;
+    Q_INVOKABLE QVariantMap profile(const QString &id) const;
+    Q_INVOKABLE int nextProfile(int from, int direction) const;
+
+signals:
+    void groupedChanged();
+    void sortChanged();
+    void orderAboutToChange();
+    void orderChanged();
+
+private:
+    enum Column { Number, Type, Core, Name, Rate, Headers, Rank, Rx, Tx, ColumnCount };
+    struct Row {
+        bool header = false;
+        QString id;
+        QString group;
+        QString title;
+        QString reason;
+        QString estimate;
+        bool missing = false;
+        std::array<QVariant, ColumnCount> values;
+        QVariantList cells;
+
+        QString key() const { return (header ? "group:" : "") + id; }
+        bool operator==(const Row &other) const;
+    };
+    void rebuild();
+
+    Backend &m_backend;
+    QList<Row> m_rows;
+    QHash<QString, int> m_indices;
+    QHash<QString, QVariantMap> m_profiles;
+    std::array<QString, ColumnCount> m_filters;
+    bool m_grouped = false;
+    int m_sortColumn = -1;
+    int m_sortDirection = 0;
+};

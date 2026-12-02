@@ -1,5 +1,6 @@
 #include "Backend.h"
 #include "Desktop.h"
+#include "ProfileTable.h"
 #include "StatusIcon.h"
 
 #include <QApplication>
@@ -16,6 +17,9 @@ int main(int argc, char **argv)
     app.setWindowIcon(StatusIcon::tray({}));
     app.setQuitOnLastWindowClosed(false);
 
+    Backend backend;
+    Desktop desktop(backend);
+    ProfileTable profiles(backend);
     QQmlApplicationEngine engine;
     if (qEnvironmentVariableIsEmpty("QT_QUICK_CONTROLS_STYLE")) {
         const bool kde = qEnvironmentVariable("XDG_CURRENT_DESKTOP").split(':').contains("KDE");
@@ -32,11 +36,10 @@ int main(int argc, char **argv)
             QQuickStyle::setStyle("Fusion");
     }
 
-    Backend backend;
-    Desktop desktop(backend);
     engine.addImageProvider("status", new StatusIcon);
     engine.rootContext()->setContextProperty("backend", &backend);
     engine.rootContext()->setContextProperty("desktop", &desktop);
+    engine.rootContext()->setContextProperty("profileTable", &profiles);
     engine.rootContext()->setContextProperty("startInTray", app.arguments().contains("--tray"));
     QObject::connect(&backend, &Backend::stopped, &app, [&app](bool restart) {
         if (restart) {

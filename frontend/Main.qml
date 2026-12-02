@@ -1,5 +1,6 @@
 import QtQuick
 import QtQuick.Controls
+import QtQuick.Layouts
 
 ApplicationWindow {
     id: window
@@ -16,9 +17,20 @@ ApplicationWindow {
             backend.shutdown(false)
     }
 
-    Label {
-        anchors.centerIn: parent
-        text: desktop.status
+    header: ToolBar {
+        RowLayout {
+            anchors.fill: parent
+            ToolButton {
+                text: profileTable.grouped ? qsTr("Group View") : qsTr("List View")
+                onClicked: profileTable.grouped = !profileTable.grouped
+            }
+            Label { text: desktop.status; Layout.fillWidth: true }
+        }
+    }
+
+    ProfileView {
+        anchors.fill: parent
+        onActivation: profile => backend.request("connect", {profile: profile, mode: "proxy"})
     }
 
     Connections {
