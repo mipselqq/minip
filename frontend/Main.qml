@@ -14,7 +14,13 @@ ApplicationWindow {
     minimumHeight: 420
 
     readonly property var intent: backend.connection.intent || ({})
+    readonly property var pendingIntent: backend.connection.pending_intent || ({})
+    readonly property var modes: pendingIntent.modes || intent.modes || ({})
     readonly property var active: backend.connection.active || ({})
+    readonly property bool canConnect: backend.ready && (!!modes.proxy || !!modes.tun)
+    readonly property bool canDisconnect: !!intent.requested || !!pendingIntent.requested || !!active.profile
+    readonly property string enableModeHint: qsTr("Enable Proxy or TUN before connecting.")
+    property var modeRequests: ({})
     readonly property var settings: acceptedSettings || backend.state.settings || ({})
     readonly property bool canScan: backend.ready && (!!backend.capabilities.speedtest || backend.state.ranks !== undefined)
     property var acceptedSettings: null
@@ -22,7 +28,6 @@ ApplicationWindow {
     property var settingsDefaults: null
     property int defaultsRequest: 0
     readonly property string selectedProfile: profiles.currentId || intent.selected || ""
-    property string mode: "proxy"
     property bool loadedUi: false
     property int settingsRequest: 0
     property int shareRequest: 0
@@ -39,8 +44,43 @@ ApplicationWindow {
 
     function activate(profile) {
         if (!backend.ready || !profile) return
+        if (!canConnect) {
+            problem = enableModeHint
+            return
+        }
         problem = ""
-        backend.request("connect", {profile: profile, mode: mode})
+        backend.request("connect", {profile: profile})
+    }
+
+    function modeChecked(key) {
+        return modeRequests[key] ? modeRequests[key].value : !!modes[key]
+    }
+
+    function setMode(key, enabled) {
+        if (enabled && problem === enableModeHint) problem = ""
+        const request = backend.request("set_modes", {[key]: enabled})
+        if (request)
+            modeRequests = Object.assign({}, modeRequests, {[key]: {id: request, value: enabled}})
+    }
+
+    function modeTip(key) {
+        if (active.profile && modeChecked(key) !== !!(active.modes || {})[key])
+            return modeChecked(key) ? qsTr("Enabling…") : qsTr("Disabling…")
+        return canConnect ? "" : enableModeHint
+    }
+
+    component ModeCheckBox: CheckBox {
+        required property string modeKey
+        enabled: backend.ready && !!window.intent.modes
+        checked: window.modeChecked(modeKey)
+        onToggled: {
+            window.setMode(modeKey, checked)
+            checked = Qt.binding(() => window.modeChecked(modeKey))
+        }
+        Accessible.description: window.modeTip(modeKey)
+        ToolTip.visible: hovered && ToolTip.text !== ""
+        ToolTip.delay: 450
+        ToolTip.text: Accessible.description
     }
 
     function applySettings(patch) {
@@ -176,7 +216,6 @@ ApplicationWindow {
             if (ui.height >= window.minimumHeight && ui.height <= Screen.height)
                 window.height = ui.height
             profileTable.grouped = !!ui.grouped
-            window.mode = window.intent.mode || "proxy"
             profiles.restoreSelection(window.intent.selected)
             window.loadedUi = true
         }
@@ -184,10 +223,20 @@ ApplicationWindow {
             window.problem = message
             window.settingsRequest = 0
             window.pendingSettings = null
+            window.modeRequests = ({})
             clipboardDialog.unavailable(message)
             operations.lost()
         }
         function onReply(id, command, ok, data, failure) {
+            if (command === "set_modes") {
+                for (const key of ["proxy", "tun"]) {
+                    if (window.modeRequests[key]?.id === id) {
+                        const next = Object.assign({}, window.modeRequests)
+                        delete next[key]
+                        window.modeRequests = next
+                    }
+                }
+            }
             if (id === window.settingsRequest) {
                 if (ok) window.acceptedSettings = window.pendingSettings
                 window.pendingSettings = null
@@ -297,27 +346,27 @@ ApplicationWindow {
                 icon.name: profileTable.grouped ? "view-list-tree" : "view-list-details"
                 onClicked: profileTable.grouped = !profileTable.grouped
             }
-            ComboBox {
-                id: modePicker
-                Layout.preferredWidth: 105
-                textRole: "name"
-                valueRole: "value"
-                model: [{name: qsTr("Proxy"), value: "proxy"}, {name: qsTr("TUN"), value: "tun"}]
-                currentIndex: window.mode === "tun" ? 1 : 0
-                Accessible.name: qsTr("Connection mode")
-                onActivated: window.mode = currentValue
+            ModeCheckBox {
+                objectName: "proxyMode"
+                modeKey: "proxy"
+                text: qsTr("Proxy")
+            }
+            ModeCheckBox {
+                objectName: "tunMode"
+                modeKey: "tun"
+                text: qsTr("TUN")
             }
             ToolButton {
-                text: qsTr("Connect")
-                icon.name: "network-connect"
-                enabled: backend.ready && !!window.selectedProfile
-                onClicked: window.activate(window.selectedProfile)
-            }
-            ToolButton {
-                text: qsTr("Disconnect")
-                icon.name: "network-disconnect"
-                enabled: backend.ready && (!!window.intent.requested || !!window.active.profile)
-                onClicked: backend.request("disconnect")
+                objectName: "connectionButton"
+                text: window.canDisconnect ? qsTr("Disconnect") : qsTr("Connect")
+                icon.name: window.canDisconnect ? "network-disconnect" : "network-connect"
+                enabled: backend.ready && (window.canDisconnect || (window.canConnect && !!window.selectedProfile))
+                onClicked: {
+                    if (window.canDisconnect)
+                        backend.request("disconnect")
+                    else
+                        window.activate(window.selectedProfile)
+                }
             }
             Item { Layout.fillWidth: true }
             ToolButton {
@@ -434,7 +483,7 @@ ApplicationWindow {
         foreground: window.foreground
         diagnostic: window.problem
         onDismissDiagnostic: window.problem = ""
-        onAuthorizeTun: backend.request("connect", {profile: window.intent.selected, mode: "tun"})
+        onAuthorizeTun: backend.request("authorize_tun")
         anchors.fill: parent
         onActivation: profile => window.activate(profile)
         onFocusedProfileChanged: function(profile) {
@@ -505,8 +554,8 @@ ApplicationWindow {
         id: rowMenu
         objectName: "rowMenu"
         MenuItem {
-            text: qsTr("Connect")
-            enabled: backend.ready
+            text: backend.ready && !window.canConnect ? qsTr("Connect (enable Proxy or TUN)") : qsTr("Connect")
+            enabled: window.canConnect && !!window.menuProfile
             onTriggered: window.activate(window.menuProfile)
         }
         MenuItem {

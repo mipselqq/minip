@@ -41,8 +41,97 @@ private slots:
     void essentialPaths();
     void stdoutClosure();
     void backgroundWindow();
+    void connectionModes();
     void benchmark();
 };
+
+void GuiTest::connectionModes()
+{
+    Backend backend;
+    Desktop desktop(backend);
+    ProfileTable profiles(backend);
+    QQmlApplicationEngine engine;
+    engine.addImageProvider("status", new StatusIcon);
+    engine.rootContext()->setContextProperty("backend", &backend);
+    engine.rootContext()->setContextProperty("desktop", &desktop);
+    engine.rootContext()->setContextProperty("profileTable", &profiles);
+    engine.rootContext()->setContextProperty("startInTray", false);
+    engine.load(QUrl::fromLocalFile(QStringLiteral(APP_DIR "/Main.qml")));
+    QVERIFY(!engine.rootObjects().isEmpty());
+    auto *window = qobject_cast<QQuickWindow *>(engine.rootObjects().first());
+    auto *proxy = window->findChild<QQuickItem *>("proxyMode");
+    auto *tun = window->findChild<QQuickItem *>("tunMode");
+    auto *button = window->findChild<QQuickItem *>("connectionButton");
+    auto *view = window->findChild<QObject *>("profiles");
+    QVERIFY(proxy && tun && button && view);
+    backend.start();
+    QTRY_VERIFY(profiles.rowCount() > 0);
+    QVERIFY(QTest::qWaitForWindowActive(window));
+    auto click = [&](QQuickItem *item) {
+        const auto center = item->mapToScene(QPointF(item->width() / 2, item->height() / 2));
+        QTest::mouseClick(window, Qt::LeftButton, Qt::NoModifier, center.toPoint());
+    };
+    auto phase = [&] { return backend.connection().value("phase").toString(); };
+    auto modes = [&] { return backend.connection().value("intent").toMap().value("modes").toMap(); };
+
+    evaluate(view, "restoreSelection('p1')");
+    QCOMPARE(window->property("selectedProfile").toString(), "p1");
+    QVERIFY(!proxy->property("checked").toBool());
+    QVERIFY(!tun->property("checked").toBool());
+    QCOMPARE(button->property("text").toString(), "Connect");
+    QVERIFY(!button->isEnabled());
+    evaluate(window, "activate('p1')");
+    QCOMPARE(window->property("problem").toString(), "Enable Proxy or TUN before connecting.");
+    QCOMPARE(phase(), "disconnected");
+
+    click(proxy);
+    QTRY_VERIFY(modes().value("proxy").toBool());
+    QVERIFY(!tun->property("checked").toBool());
+    QCOMPARE(phase(), "disconnected");
+    QTRY_VERIFY(button->isEnabled());
+    click(tun);
+    QTRY_VERIFY(modes().value("tun").toBool());
+    QVERIFY(proxy->property("checked").toBool());
+    QCOMPARE(phase(), "disconnected");
+
+    backend.request("test_hold_start");
+    click(button);
+    QTRY_COMPARE(phase(), "starting");
+    QCOMPARE(button->property("text").toString(), "Disconnect");
+    QVERIFY(button->isEnabled());
+    click(button);
+    QTRY_COMPARE(phase(), "disconnected");
+    QCOMPARE(button->property("text").toString(), "Connect");
+
+    click(button);
+    QTRY_COMPARE(phase(), "starting");
+    backend.request("test_started");
+    QTRY_COMPARE(desktop.marker(), "checking");
+    QCOMPARE(button->property("text").toString(), "Disconnect");
+    QCOMPARE(backend.proxy(), "127.0.0.1:10808");
+    click(proxy);
+    QTRY_VERIFY(backend.proxy().isEmpty());
+    QVERIFY(tun->property("checked").toBool());
+    QCOMPARE(phase(), "active");
+
+    backend.request("test_recovering");
+    QTRY_COMPARE(phase(), "recovering");
+    QVERIFY(button->isEnabled());
+    QCOMPARE(button->property("text").toString(), "Disconnect");
+    click(button);
+    QTRY_COMPARE(phase(), "disconnected");
+    QCOMPARE(button->property("text").toString(), "Connect");
+    QVERIFY(button->isEnabled());
+    click(tun);
+    QTRY_VERIFY(!button->isEnabled());
+    QVERIFY(!proxy->property("checked").toBool());
+    QVERIFY(!tun->property("checked").toBool());
+
+    backend.request("test_restore_modes");
+    QTRY_VERIFY(proxy->property("checked").toBool() && tun->property("checked").toBool());
+    QCOMPARE(phase(), "disconnected");
+    QVERIFY(button->isEnabled());
+}
 
 void GuiTest::essentialPaths()
 {

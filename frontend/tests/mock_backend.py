@@ -25,7 +25,8 @@ def changed(domain):
     event("state_changed", domain=domain, revision=state["revision"])
 
 network = {"generation": 1, "key": "controlled"}
-conn = dict(phase="disconnected", network=network, intent=dict(requested=False, mode="proxy", selected=None))
+conn = dict(phase="disconnected", network=network,
+            intent=dict(requested=False, modes=dict(proxy=False, tun=False), selected=None))
 groups = [dict(id="a", name="Manual"), dict(id="b", name="Imported", managed_by="src")]
 settings = dict(preferred_core="xray", deep_scan=False, autostart=False, auto_refresh=False,
     honor_source_interval=True, refresh_interval_secs=3600, routing_interval_secs=3600,
@@ -46,6 +47,21 @@ core_subscriptions = 0
 snapshots = 0
 background_batches = 0
 expanded_connections = False
+hold_start = False
+
+
+def activate():
+    intent = conn["intent"]
+    modes = intent["modes"]
+    conn.update(phase="active", active=dict(profile=intent["selected"], core="sing_box", session=1,
+                routing=state["routing"], modes=modes, proxy="127.0.0.1:10808" if modes["proxy"] else None,
+                checking=True, health=dict(state="checking"), rx=4, tx=6))
+
+
+def disconnect():
+    conn["intent"]["requested"] = False
+    conn.pop("active", None)
+    conn.update(phase="disconnected")
 
 
 def core_entry(sequence, severity, message, source="active", instance="0a1b2c3d-test"):
@@ -57,7 +73,8 @@ def core_batch(entries, cursor, missed=0, dropped=0):
     event("core_logs", data=dict(entries=entries, cursor=cursor, missed=missed, dropped_total=dropped))
 
 
-event("hello", protocol=1, proxy="127.0.0.1:10808", capabilities=["speedtest", "defaults", "session_traffic", "core_logs"])
+event("hello", protocol=1, proxy=None,
+      capabilities=["speedtest", "defaults", "session_traffic", "core_logs", "connection_modes"])
 for line in sys.stdin:
     msg = json.loads(line)
     cmd = msg["command"]
@@ -92,10 +109,46 @@ for line in sys.stdin:
         event("connection", connection=conn)
         reply(msg)
     elif cmd == "connect":
-        conn.update(phase="active", intent=dict(selected=msg["profile"], mode=msg["mode"], requested=True),
-            active=dict(profile=msg["profile"], core="sing_box", session=1, routing=state["routing"],
-                checking=True, health=dict(state="checking"), rx=4, tx=6))
+        modes = (dict(proxy=msg["mode"] == "proxy", tun=msg["mode"] == "tun")
+                 if "mode" in msg else conn["intent"]["modes"])
+        assert any(modes.values())
+        conn["intent"] = dict(selected=msg["profile"], modes=modes, requested=True)
+        if hold_start:
+            conn.update(phase="starting")
+        else:
+            activate()
         event("connection", connection=conn)
+        reply(msg)
+    elif cmd == "set_modes":
+        modes = dict(conn["intent"]["modes"], **{key: msg[key] for key in ["proxy", "tun"] if key in msg})
+        conn["intent"]["modes"] = modes
+        if not any(modes.values()):
+            disconnect()
+        elif conn.get("active"):
+            conn["active"].update(modes=modes, proxy="127.0.0.1:10808" if modes["proxy"] else None)
+        event("connection", connection=conn)
+        reply(msg)
+    elif cmd == "disconnect":
+        disconnect()
+        event("connection", connection=conn)
+        reply(msg)
+    elif cmd == "test_hold_start":
+        hold_start = True
+        reply(msg)
+    elif cmd == "test_started":
+        assert conn["intent"]["requested"]
+        activate()
+        event("connection", connection=conn)
+        reply(msg)
+    elif cmd == "test_recovering":
+        assert conn["intent"]["requested"]
+        conn.pop("active", None)
+        conn.update(phase="recovering")
+        event("connection", connection=conn)
+        reply(msg)
+    elif cmd == "test_restore_modes":
+        conn["intent"] = dict(requested=False, selected="p1", modes=dict(proxy=True, tun=True))
+        changed("all")
         reply(msg)
     elif cmd == "subscribe_core_logs":
         warning = core_entry(3, "warn", "<b>connection refused</b>")

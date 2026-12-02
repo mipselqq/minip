@@ -2,13 +2,13 @@
 
 Protocol **1** uses newline-delimited UTF-8 JSON over a single child process's standard input and output. Start `minip-backend` with QProcess, read stdout continuously, and keep stderr separate. A state directory has one backend owner. Send requests with an unsigned integer `id`; replies carry the same number in `reply`. Backend-issued operation and session numbers belong to that process. Events can arrive before their command's reply.
 
-The first line reports the protocol and actual listener address.
+The first line reports the protocol and capabilities. With `connection_modes`, the current local SOCKS5 address is reported in `connection.active.proxy`.
 
 ```json
-{"event":"hello","protocol":1,"proxy":"127.0.0.1:10808","capabilities":["core_logs"]}
+{"event":"hello","protocol":1,"proxy":null,"capabilities":["core_logs","connection_modes"]}
 ```
 
-Request a snapshot after hello. Clear all live verification and active-session UI when stdout closes. For explicit exit, send `quit`. For restart, wait for the child to exit and start a fresh process. Selected profile, mode and connection intent persist on exit. An explicit `disconnect` clears the request.
+Request a snapshot after hello. Clear all live verification and active-session UI when stdout closes. For explicit exit, send `quit`. For restart, wait for the child to exit and start a fresh process. Selected profile, both configured modes and connection intent persist on exit. An explicit `disconnect` clears the request.
 
 ## Commands
 
@@ -18,7 +18,9 @@ Request a snapshot after hello. Clear all live verification and active-session U
 | `subscribe_core_logs` | `enabled`: boolean, optional `after`: last seen sequence, default 0 | null |
 | `defaults` | | Default settings object with the installation's current HWID |
 | `select` | `profile`: ID or null | null |
-| `connect` | `profile`: ID, `mode`: `proxy` or `tun` | `operation` |
+| `connect` | `profile`: ID. Legacy clients may pass `mode`: `proxy` or `tun` to select that single mode for the connection. | `operation` |
+| `set_modes` | `proxy` and/or `tun`: booleans. Omitted choices retain their desired values. | `operation` when staged, otherwise null |
+| `authorize_tun` | | `operation` for retrying the pending combination after a dismissed authorization |
 | `disconnect` | | null |
 | `verify` | | `operation` for the one current verification |
 | `speedtest` | `profiles`: captured profile IDs, optional `by_connection_time`, optional `metered` | `operation` |
@@ -42,7 +44,8 @@ Request a snapshot after hello. Clear all live verification and active-session U
 ```json
 {"id":1,"command":"snapshot"}
 {"id":2,"command":"create_group","name":"Travel"}
-{"id":3,"command":"connect","profile":"<profile ID>","mode":"proxy"}
+{"id":7,"command":"set_modes","proxy":true,"tun":true}
+{"id":3,"command":"connect","profile":"<profile ID>"}
 {"id":4,"command":"speedtest","profiles":["<profile ID>"],"by_connection_time":true}
 {"id":5,"command":"cancel","operation":7}
 {"id":6,"command":"disconnect"}
@@ -56,14 +59,18 @@ Each request is limited to 32 MiB. A normal reply contains `ok:true` and `data`.
 
 `select` updates persisted selection while disconnected. Qt keeps transient table selection independently and can call `connect` on any row. `connection` events and snapshots share these fields.
 
-- `intent` contains `selected` (ID or null), `requested` and `mode`. `phase` is `disconnected`, `waiting_for_network`, `starting`, `active` or `recovering`. `pending` is an operation ID during a switch. `cleanup` counts asynchronously closing active resources. `failure` and `retry_in_ms` are nullable.
+- `intent` contains `selected` (ID or null), `requested` and `modes` (the `proxy` and `tun` booleans). `phase` is `disconnected`, `waiting_for_network`, `starting`, `active` or `recovering`. `pending` is an operation ID during a switch and `pending_intent` contains its desired intent. Both fields are null when no connection change is pending. `cleanup` counts resources still closing in the background. `failure` and `retry_in_ms` are nullable.
 - `network` carries a hashed `key`, runtime `generation`, `interface`, `suspended` and `metered`. Review network-scoped results only against the current generation or persisted key as appropriate.
-- `active` is null until a core is ready. It contains `session`, `profile`, `core` (`xray`, `sing_box`, `mihomo`), `mode`, applied `routing`, `health`, `checking`, nullable `check_in_ms`, and live byte deltas `rx` and `tx`. Committed byte totals are in the profile rows. Use the same active profile and health for table and tray.
+- `active` is null until a core is ready. It contains `session`, `profile`, `core` (`xray`, `sing_box`, `mihomo`), the applied `modes` booleans, `proxy` (the bound loopback address when Proxy is applied, null otherwise), applied `routing`, `health`, `checking`, nullable `check_in_ms`, and live byte deltas `rx` and `tx`. Committed byte totals are in the profile rows. Use the same active profile and health for table and tray.
 - `health.state` is `checking`, `connected`, or `verification_failed`. Connected carries `result` with service index, nullable exit `ip` and `headers_us`. A failed check carries `failure`. Routine rechecks retain the last health until a result arrives. Traffic continues through the selected policy after a failed verification.
 
-The application owns the core process and opens a policy-routed local traffic listener plus a separate forced-profile gateway. TCP and a SOCKS5 handshake establish listener readiness. A verified result requires a validated HTTPS GET through the gateway. While staging a core switch, the old ready session stays active. Cancelling the staged connection restores its prior intent. Cancelling a manual check drops the request and resumes the normal timer. A core exit clears live health and starts recovery if connection is still requested. Linux route/address notifications and logind sleep signals invalidate old results. The profile disconnect or switch invalidates any refresh bound to its old gateway.
+New installations start with both modes off. Configuring modes while disconnected saves the choices for the next connection. `connect` requires at least one mode. Turning off the last mode clears the connection request and scheduled retries and retains the selected profile. While an entry point change is pending, the client can show the requested combination from `pending_intent`. A failed or cancelled change preserves the previous applied combination. After `authorization_required`, send `authorize_tun` to retry the same profile and mode combination.
 
-Operation events contain `operation` and `phase`. Terminal phases are `completed`, `failed` and `cancelled`; inspect `data` or `failure`. Nonterminal phases currently include `starting_core`, `authorizing_tun`, `verifying`, `fetching`, `scanning`, `reading_archive` and `writing_archive`. These phases are indeterminate except where events supply measured work or a total. A failed operation or reply has a `failure` object with `scope`, `stage`, `cause`, a redacted `message`, and a one-based `line` for routing syntax errors.
+The public Proxy listener and the unadvertised TUN relay both send policy-routed traffic through one active core. The core's separate forced-profile gateway serves verification and subscriptions in either mode. A verified result requires a validated HTTPS GET through that gateway. Mode changes reuse an active session when it has the required network configuration. Adding TUN to a core started without a physical-interface bypass stages a core configured for capture before replacing the previous session. Established connections to the old core end when it closes. An entry point removed from a reused session closes its own streams.
+
+Cancelling a staged connection restores its prior intent. Cancelling a manual check drops the request and resumes the normal timer. A core exit clears live health and starts recovery if connection is still requested. Linux route/address notifications and logind sleep signals invalidate old results. A disconnect or core replacement invalidates any refresh bound to its old gateway.
+
+Operation events contain `operation` and `phase`. Terminal phases are `completed`, `failed` and `cancelled`. Inspect `data` or `failure`. Nonterminal phases currently include `starting_core`, `applying_modes`, `authorizing_tun`, `verifying`, `fetching`, `scanning`, `reading_archive` and `writing_archive`. These phases are indeterminate except where events supply measured work or a total. A failed operation or reply has a `failure` object with `scope`, `stage`, `cause`, a redacted `message`, and a one-based `line` for routing syntax errors.
 
 `scope` can be `profile`, `client`, `network`, `service` or `operation`. Common causes include `missing_core`, `start_failed`, `authorization_required`, `process_exited`, `session_interrupted`, `host_network_unavailable`, `network_changed`, `timeout`, `request_failed`, `invalid_response`, `http_status`, `invalid_input`, `io` and `cancelled`. An observed GET failure describes the observed stage without attributing the cause to the proxy server. A trusted HTTPS service returning HTTP 503 produces a service-scoped failure. Use a distinct client/system status for known infrastructure failures.
 
@@ -76,6 +83,8 @@ A refresh commits only the affected source, preserving entries that disappeared 
 The built-in routing IDs are `direct_all` and `proxy_all`. Profiles store the original text. The backend validates the syntax before accepting an edit or apply and changes the applied ID after startup succeeds. Save an edit of the currently applied policy under a new ID, then apply that ID. Copy Help uses the frontend's current draft and the guide in the routing decision. Saved manual groups treat pasted HTTP(S) lines as subscription URLs. Use `http-proxy://` or `https-proxy://` with an explicit port for an HTTP proxy share link.
 
 An export captures one committed snapshot and publishes via a same-directory atomic rename. Import preview validates the full archive and returns the schema and source/profile/group counts, persisted connection intent, `credentials:true`, and a confirmation token. Treat the archive as a credential-bearing file. Until confirmation, the local state remains untouched. Restore autostart through the backend and reverify the selected profile on the destination. Cancelling preparation preserves the destination and current state. Application-owned credentials are stored in the private state, so the current schema has no separate keyring store to migrate.
+
+State and exports use schema 2. A schema 1 file maps its saved `mode` to the corresponding enabled checkbox and preserves its selected profile and connection request. A schema 1 intent with the old default Proxy mode, no profile and no connection request migrates to both modes off.
 
 ## Speedtest data
 
@@ -106,7 +115,7 @@ Logging tests use synthetic credentials and fixtures based on output from the th
 
 ## Linux installation paths
 
-Build with `cargo build --locked --release`. It produces `minip-backend` and `minip-tun-helper`. The backend expects core executables named `xray`, `sing-box` and `mihomo` in a `cores` directory adjacent to the executable. For development, `--core-dir /absolute/path`, `--state-dir /absolute/path` and `--proxy 127.0.0.1:0` override defaults. The default SOCKS5 listener is `127.0.0.1:10808`. Its TCP endpoints bind only to loopback. Configure the system or an application to use that SOCKS5 endpoint when in proxy mode.
+Build with `cargo build --locked --release`. It produces `minip-backend` and `minip-tun-helper`. The backend expects core executables named `xray`, `sing-box` and `mihomo` in a `cores` directory adjacent to the executable. For development, `--core-dir /absolute/path`, `--state-dir /absolute/path` and `--proxy 127.0.0.1:0` override defaults. The Proxy SOCKS5 listener defaults to `127.0.0.1:10808` and binds only while Proxy is applied. A port of zero requests a dynamically allocated port. Read the bound address from `connection.active.proxy`. TUN uses a separate ephemeral IPv4 loopback endpoint regardless of the Proxy address.
 
 State defaults to `$XDG_STATE_HOME/minip` or `$HOME/.local/state/minip`. It contains a single private `state.json` revision, an ownership lock and a runtime directory. The backend discards stale per-session configuration directories after obtaining the lock. The user autostart entry is `$XDG_CONFIG_HOME/autostart/minip.desktop` or `$HOME/.config/autostart/minip.desktop`. Installation puts the Qt launcher `minip` on the desktop session's PATH.
 

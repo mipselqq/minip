@@ -5,16 +5,17 @@ use crate::{
     http::{self, Verified},
     platform::{self, Network},
     profile::{Import, Rejection, parse},
-    runtime::{Forward, Proxy, Runner, Session, Traffic},
+    runtime::{Proxy, Runner, Session, Traffic},
     speed::{self, Candidate, Plan, Progress, ResultSet},
-    state::{self, Id, Intent, Mode, Routing, Settings, State, Store},
-    tun::Tun,
+    state::{self, Id, Intent, Mode, Modes, Routing, Settings, State, Store},
+    tun::{Launcher, Tun},
 };
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
+    net::SocketAddr,
     path::PathBuf,
     sync::{Arc, atomic::Ordering},
     time::Duration,
@@ -48,8 +49,13 @@ pub enum Command {
     },
     Connect {
         profile: Id,
-        mode: Mode,
+        mode: Option<Mode>,
     },
+    SetModes {
+        proxy: Option<bool>,
+        tun: Option<bool>,
+    },
+    AuthorizeTun,
     Disconnect,
     Verify,
     Speedtest {
@@ -123,10 +129,10 @@ enum Health {
 struct Active {
     epoch: u64,
     profile: Id,
-    mode: Mode,
     routing: Id,
     session: Session,
-    capture: Option<Tun>,
+    bypass_bound: bool,
+    capture: Option<Capture>,
     health: Health,
     failures: usize,
     traffic: Arc<Traffic>,
@@ -138,7 +144,7 @@ impl Active {
             && self
                 .capture
                 .as_ref()
-                .is_none_or(|capture| !capture.stopped())
+                .is_none_or(|capture| !capture.tun.stopped())
     }
 }
 
@@ -159,6 +165,25 @@ struct Transition {
     previous: Option<Intent>,
     routing: Id,
     announce: bool,
+    capture_start: Option<watch::Receiver<Option<Failure>>>,
+}
+
+struct Capture {
+    tun: Tun,
+    relay: Proxy,
+}
+
+enum PreparedSession {
+    New {
+        session: Session,
+        bypass_bound: bool,
+    },
+    Existing(u64),
+}
+
+struct Prepared {
+    session: PreparedSession,
+    capture: Option<Capture>,
 }
 
 enum FetchTarget {
@@ -170,7 +195,7 @@ enum Completion {
     AuthorizingTun(u64),
     ScanProgress(u64, u64, Progress),
     ScanCompleted(u64, u64, ResultSet),
-    Started(u64, Result<(Session, Option<Tun>), Failure>),
+    Started(u64, Result<Prepared, Failure>),
     Exited(u64, Failure),
     Verified {
         check: u64,
@@ -192,7 +217,9 @@ enum Completion {
 pub struct Control {
     store: Store,
     runner: Runner,
-    proxy: Proxy,
+    proxy_addr: SocketAddr,
+    proxy: Option<Proxy>,
+    tun: Launcher,
     network: Network,
     events: mpsc::Sender<Value>,
     log_subscription: watch::Sender<Option<u64>>,
@@ -209,6 +236,7 @@ pub struct Control {
     recover: Option<Instant>,
     recovery_attempts: usize,
     connection_error: Option<Failure>,
+    authorization: Option<(Intent, Id)>,
     fetches: HashMap<u64, (FetchTarget, Task)>,
     attempted_refresh: HashMap<Id, i64>,
     archive: Option<Task>,
@@ -217,7 +245,6 @@ pub struct Control {
     health_by_profile: HashMap<Id, bool>,
     closing: usize,
     closing_tun: usize,
-    capture_cleanup: Option<watch::Receiver<Option<Failure>>>,
     cleanup: mpsc::UnboundedSender<bool>,
     cleaned: mpsc::UnboundedReceiver<bool>,
 }
@@ -226,7 +253,7 @@ impl Control {
     pub fn new(
         store: Store,
         runner: Runner,
-        proxy: Proxy,
+        proxy_addr: SocketAddr,
         network: Network,
         events: mpsc::Sender<Value>,
         log_subscription: watch::Sender<Option<u64>>,
@@ -236,7 +263,9 @@ impl Control {
         Self {
             store,
             runner,
-            proxy,
+            proxy_addr,
+            proxy: None,
+            tun: Launcher::default(),
             network,
             events,
             log_subscription,
@@ -253,6 +282,7 @@ impl Control {
             recover: Some(Instant::now()),
             recovery_attempts: 0,
             connection_error: None,
+            authorization: None,
             fetches: HashMap::new(),
             attempted_refresh: HashMap::new(),
             archive: None,
@@ -261,7 +291,6 @@ impl Control {
             health_by_profile: HashMap::new(),
             closing: 0,
             closing_tun: 0,
-            capture_cleanup: None,
             cleanup,
             cleaned,
         }
@@ -272,7 +301,7 @@ impl Control {
         mut commands: mpsc::Receiver<Request>,
         mut network: watch::Receiver<Network>,
     ) -> Result<()> {
-        self.emit(json!({"event":"hello", "protocol":1, "proxy":self.proxy.endpoint, "capabilities":["core_logs"]}))
+        self.emit(json!({"event":"hello", "protocol":1, "proxy":null, "capabilities":["core_logs","connection_modes"]}))
             .await;
         if platform::autostart(self.store.state.settings.autostart).is_err() {
             self.emit(json!({"event":"diagnostic","failure":io_failure(Stage::Setup, "could not reconcile desktop autostart")})).await;
@@ -280,6 +309,11 @@ impl Control {
         self.connection().await;
         loop {
             let auto = self.automatic_refresh();
+            let relay = self
+                .active
+                .as_ref()
+                .and_then(|active| active.capture.as_ref())
+                .map(|capture| &capture.relay);
             tokio::select! {
                 biased;
                 _ = self.events.closed() => break,
@@ -310,7 +344,6 @@ impl Control {
                     self.closing -= 1;
                     if tun {
                         self.closing_tun -= 1;
-                        if self.closing_tun == 0 { self.capture_cleanup = None; }
                     }
                     self.connection().await;
                 }
@@ -325,9 +358,10 @@ impl Control {
                         let _ = self.start_fetch(FetchTarget::Refresh { source }).await;
                     }
                 }
+                _ = forward_user_traffic(self.proxy.as_ref(), relay, self.active.as_ref()) => {}
             }
         }
-        self.transition.take();
+        let _ = self.stop_transition(false).await;
         self.checking.take();
         self.fetches.clear();
         self.archive.take();
@@ -372,7 +406,9 @@ impl Control {
     fn connection_json(&self) -> Value {
         let active = self.active.as_ref().filter(|active| active.usable()).map(|active| {
             let until = self.next_check.map(|when| when.saturating_duration_since(Instant::now()).as_millis());
-            json!({"session":active.epoch,"profile":active.profile,"core":active.session.core,"mode":active.mode,
+            let proxy = self.proxy.as_ref().map(|proxy| proxy.endpoint);
+            let modes = Modes { proxy: proxy.is_some(), tun: active.capture.is_some() };
+            json!({"session":active.epoch,"profile":active.profile,"core":active.session.core,"modes":modes,"proxy":proxy,
                 "routing":active.routing,"health":active.health,"checking":self.checking.is_some(),"check_in_ms":until,
                 "rx":active.traffic.rx.load(Ordering::Relaxed),"tx":active.traffic.tx.load(Ordering::Relaxed)})
         });
@@ -388,6 +424,7 @@ impl Control {
             "disconnected"
         };
         json!({"intent":self.store.state.intent,"network":self.network,"pending":self.transition.as_ref().map(|pending| pending.task.id),
+            "pending_intent":self.transition.as_ref().map(|pending| &pending.intent),
             "phase":phase,"active":active,"failure":self.connection_error,"cleanup":self.closing,
             "retry_in_ms":self.recover.map(|when| when.saturating_duration_since(Instant::now()).as_millis())})
     }
@@ -440,7 +477,11 @@ impl Control {
                 );
                 let mut state = self.store.state.clone();
                 state.intent.selected = profile;
+                let selection_changed = state.intent.selected != self.store.state.intent.selected;
                 self.store.commit(state)?;
+                if selection_changed && self.authorization.take().is_some() {
+                    self.connection_error = None;
+                }
                 self.connection().await;
             }
             Command::Connect { profile, mode } => {
@@ -448,38 +489,70 @@ impl Control {
                     self.store.state.entry(&profile).is_some(),
                     "unknown profile"
                 );
-                let previous = self.prior_intent();
+                let modes = mode.map(Modes::from).unwrap_or(self.desired_intent().modes);
+                ensure!(modes.enabled(), "enable Proxy or TUN before connecting");
                 let intent = Intent {
                     selected: Some(profile),
                     requested: true,
-                    mode,
+                    modes,
                 };
-                let mut state = self.store.state.clone();
-                state.intent = intent.clone();
-                self.store.commit(state)?;
-                self.stop_transition(false).await?;
-                self.recovery_attempts = 0;
                 let id = self
-                    .launch(
-                        intent,
-                        Some(previous),
-                        self.store.state.routing.clone(),
-                        true,
-                    )
+                    .connect(intent, self.store.state.routing.clone())
                     .await?;
                 return Ok(json!({"operation":id}));
             }
+            Command::SetModes { proxy, tun } => {
+                ensure!(proxy.is_some() || tun.is_some(), "specify Proxy or TUN");
+                let mut intent = self.desired_intent().clone();
+                let modes = Modes {
+                    proxy: proxy.unwrap_or(intent.modes.proxy),
+                    tun: tun.unwrap_or(intent.modes.tun),
+                };
+                if modes == intent.modes {
+                    return Ok(Value::Null);
+                }
+                intent.modes = modes;
+                if !modes.enabled() || !intent.requested {
+                    intent.requested = false;
+                    self.disconnect(intent).await?;
+                } else if self.active.is_none() && self.transition.is_none() {
+                    let id = self
+                        .connect(intent, self.store.state.routing.clone())
+                        .await?;
+                    return Ok(json!({"operation":id}));
+                } else {
+                    let routing = self.transition.as_ref().map_or_else(
+                        || self.store.state.routing.clone(),
+                        |pending| pending.routing.clone(),
+                    );
+                    self.validate_launch(&intent, &routing)?;
+                    self.stop_transition(true).await?;
+                    self.recovery_attempts = 0;
+                    if self.active.as_ref().is_some_and(Active::usable)
+                        && self.store.state.intent == intent
+                        && self.store.state.routing == routing
+                    {
+                        self.connection_error = None;
+                        self.connection().await;
+                        return Ok(Value::Null);
+                    }
+                    let id = self.launch(intent, None, routing, true).await?;
+                    return Ok(json!({"operation":id}));
+                }
+            }
+            Command::AuthorizeTun => {
+                let (intent, routing) = self
+                    .authorization
+                    .clone()
+                    .context("no TUN authorization to retry")?;
+                let id = self.connect(intent, routing).await?;
+                return Ok(json!({"operation":id}));
+            }
             Command::Disconnect => {
-                let mut state = self.store.state.clone();
-                state.intent.requested = false;
-                self.collect_traffic(&mut state);
-                self.store.commit(state)?;
-                self.stop_transition(false).await?;
-                self.stop_check(Failure::cancelled()).await;
-                self.drop_active();
-                self.recover = None;
-                self.connection_error = None;
-                self.connection().await;
+                let mut intent = self.store.state.intent.clone();
+                intent.selected.clone_from(&self.desired_intent().selected);
+                intent.requested = false;
+                self.disconnect(intent).await?;
             }
             Command::Verify => {
                 ensure!(
@@ -625,16 +698,17 @@ impl Control {
             }
             Command::ApplyRouting { route } => {
                 self.store.state.policy(&route)?;
-                self.stop_transition(false).await?;
-                if self.active.is_some() || self.store.state.intent.requested {
-                    let id = self
-                        .launch(self.store.state.intent.clone(), None, route, true)
-                        .await?;
+                let intent = self.desired_intent().clone();
+                if intent.requested {
+                    let id = self.connect(intent, route).await?;
                     return Ok(json!({"operation":id}));
                 }
                 let mut state = self.store.state.clone();
-                state.routing = route;
+                state.routing.clone_from(&route);
                 self.store.commit(state)?;
+                if let Some((_, retry_route)) = &mut self.authorization {
+                    *retry_route = route;
+                }
                 self.changed("routing").await;
             }
             Command::ApplySettings { settings } => {
@@ -717,25 +791,86 @@ impl Control {
         Ok(Value::Null)
     }
 
-    fn prior_intent(&self) -> Intent {
+    fn desired_intent(&self) -> &Intent {
         self.transition
             .as_ref()
-            .and_then(|pending| pending.previous.clone())
-            .unwrap_or_else(|| self.store.state.intent.clone())
+            .map_or(&self.store.state.intent, |pending| &pending.intent)
+    }
+
+    async fn connect(&mut self, intent: Intent, routing: Id) -> Result<u64> {
+        self.validate_launch(&intent, &routing)?;
+        let previous = if self.active.is_none() {
+            let previous = self
+                .transition
+                .as_ref()
+                .and_then(|pending| pending.previous.clone())
+                .unwrap_or_else(|| self.store.state.intent.clone());
+            if self.store.state.intent != intent {
+                let mut state = self.store.state.clone();
+                state.intent = intent.clone();
+                self.store.commit(state)?;
+            }
+            Some(previous)
+        } else {
+            None
+        };
+        self.stop_transition(false).await?;
+        self.recovery_attempts = 0;
+        self.launch(intent, previous, routing, true).await
+    }
+
+    async fn disconnect(&mut self, intent: Intent) -> Result<()> {
+        let mut state = self.store.state.clone();
+        state.intent = intent;
+        self.collect_traffic(&mut state);
+        self.store.commit(state)?;
+        self.stop_transition(false).await?;
+        self.stop_check(Failure::cancelled()).await;
+        self.drop_active();
+        self.recover = None;
+        self.connection_error = None;
+        self.authorization = None;
+        self.connection().await;
+        Ok(())
     }
 
     async fn stop_transition(&mut self, restore: bool) -> Result<()> {
+        if restore
+            && let Some(pending) = &self.transition
+            && let Some(previous) = &pending.previous
+            && &self.store.state.intent != previous
+        {
+            let mut state = self.store.state.clone();
+            state.intent = previous.clone();
+            self.store.commit(state)?;
+        }
         if let Some(pending) = self.transition.take() {
-            if restore && let Some(previous) = &pending.previous {
-                let mut state = self.store.state.clone();
-                state.intent = previous.clone();
-                self.store.commit(state)?;
+            let id = pending.task.id;
+            let announce = pending.announce;
+            drop(pending.task);
+            if let Some(capture) = pending.capture_start {
+                self.track_cleanup(capture, true);
             }
-            if pending.announce {
-                self.outcome(pending.task.id, Err(Failure::cancelled()))
-                    .await;
+            if announce {
+                self.outcome(id, Err(Failure::cancelled())).await;
             }
         }
+        Ok(())
+    }
+
+    fn validate_launch(&self, intent: &Intent, routing: &str) -> Result<()> {
+        ensure!(
+            intent.modes.enabled(),
+            "enable Proxy or TUN before connecting"
+        );
+        let profile = &self
+            .store
+            .state
+            .entry(intent.selected.as_deref().context("no selected profile")?)
+            .context("unknown profile")?
+            .profile;
+        select(profile, self.store.state.settings.preferred_core).map_err(anyhow::Error::msg)?;
+        self.store.state.policy(routing)?;
         Ok(())
     }
 
@@ -759,26 +894,47 @@ impl Control {
         let policy = self.store.state.policy(&routing)?;
         self.recover = None;
         self.connection_error = None;
+        self.authorization = None;
         let id = self.next_id();
         let tx = self.completed.clone();
         let runner = self.runner.clone();
         let online = self.network.online();
         let interface = self.network.interface.clone();
-        let tun = intent.mode == Mode::Tun;
-        let bypass = tun
+        let bind_outbounds = intent.modes.tun
             || self.closing_tun != 0
             || self
                 .active
                 .as_ref()
                 .is_some_and(|active| active.capture.is_some());
-        let need_capture = tun
+        let existing = self
+            .active
+            .as_ref()
+            .filter(|active| {
+                let current = Modes {
+                    proxy: self.proxy.is_some(),
+                    tun: active.capture.is_some(),
+                };
+                active.usable()
+                    && Some(&active.profile) == intent.selected.as_ref()
+                    && active.routing == routing
+                    && current != intent.modes
+                    && (!intent.modes.tun || active.bypass_bound)
+            })
+            .map(|active| active.epoch);
+        let need_capture = intent.modes.tun
             && !self
                 .active
                 .as_ref()
                 .and_then(|active| active.capture.as_ref())
-                .is_some_and(|capture| !capture.stopped());
-        let proxy = self.proxy.endpoint;
-        let capture_cleanup = self.capture_cleanup.clone();
+                .is_some_and(|capture| !capture.tun.stopped());
+        let (capture_end, capture_start) = if need_capture {
+            let (sender, receiver) = watch::channel(None);
+            (Some(sender), Some(receiver))
+        } else {
+            (None, None)
+        };
+        let proxy_port = self.proxy_addr.port();
+        let tun = self.tun.clone();
         if need_capture {
             self.stop_scan(Failure::new(
                 Scope::Network,
@@ -799,41 +955,47 @@ impl Control {
                 if !online {
                     return Err(network_failure(false));
                 }
-                let session = runner
-                    .start(
-                        &profile,
-                        core,
-                        &policy,
-                        if bypass { interface.as_deref() } else { None },
-                        log_context.clone(),
-                    )
-                    .await?;
-                let capture = if need_capture {
-                    if let Some(mut cleanup) = capture_cleanup {
-                        let _ = tokio::time::timeout(
-                            Duration::from_secs(4),
-                            cleanup.wait_for(Option::is_some),
-                        )
-                        .await;
+                let session = if let Some(epoch) = existing {
+                    PreparedSession::Existing(epoch)
+                } else {
+                    // Entering TUN from an unbound session needs a core with a physical bypass.
+                    PreparedSession::New {
+                        session: runner
+                            .start(
+                                &profile,
+                                core,
+                                &policy,
+                                interface.as_deref().filter(|_| bind_outbounds),
+                                log_context.clone(),
+                            )
+                            .await?,
+                        bypass_bound: bind_outbounds,
                     }
-                    let _ = tx.send(Completion::AuthorizingTun(id)).await;
-                    let interface = interface.expect("online interface");
-                    Some(
-                        Tun::start(
-                            proxy,
-                            interface,
+                };
+                let capture = if let Some(capture_end) = capture_end {
+                    let relay = Proxy::relay(proxy_port).map_err(|_| {
+                        io_failure(Stage::TunSetup, "could not open the internal TUN relay")
+                    })?;
+                    let tun = tun
+                        .start(
+                            relay.endpoint,
+                            interface.expect("online interface"),
                             runner.logs(),
                             core_log::Context {
                                 source: Source::Tun,
                                 ..log_context
                             },
+                            capture_end,
+                            async || {
+                                let _ = tx.send(Completion::AuthorizingTun(id)).await;
+                            },
                         )
-                        .await?,
-                    )
+                        .await?;
+                    Some(Capture { tun, relay })
                 } else {
                     None
                 };
-                Ok((session, capture))
+                Ok(Prepared { session, capture })
             }
             .await;
             let _ = tx.send(Completion::Started(id, result)).await;
@@ -844,12 +1006,15 @@ impl Control {
             previous,
             routing,
             announce,
+            capture_start,
         });
         if announce {
-            self.emit(
-                json!({"event":"operation","operation":id,"phase":"starting_core","core":core,"tun":need_capture}),
-            )
-            .await;
+            let phase = if existing.is_some() {
+                "applying_modes"
+            } else {
+                "starting_core"
+            };
+            self.emit(json!({"event":"operation","operation":id,"phase":phase,"core":core,"tun":need_capture})).await;
         }
         self.connection().await;
         Ok(id)
@@ -857,10 +1022,6 @@ impl Control {
 
     async fn recover(&mut self) {
         self.recover = None;
-        if self.closing_tun != 0 && self.store.state.intent.mode == Mode::Tun {
-            self.recover = Some(Instant::now() + Duration::from_secs(1));
-            return;
-        }
         if self.store.state.intent.requested
             && self.active.is_none()
             && self.transition.is_none()
@@ -929,22 +1090,25 @@ impl Control {
     }
 
     fn drop_active(&mut self) {
-        self.proxy.target.send_replace(None);
+        self.proxy.take();
         self.exit_watch.take();
         self.checking.take();
         self.next_check = None;
         self.traffic_due = None;
         if let Some(mut active) = self.active.take() {
             if let Some(capture) = active.capture.take() {
-                let ended = capture.death();
-                self.capture_cleanup = Some(ended.clone());
-                drop(capture);
-                self.track_cleanup(ended, true);
+                self.close_capture(capture);
             }
             let ended = active.session.death();
             drop(active);
             self.track_cleanup(ended, false);
         }
+    }
+
+    fn close_capture(&mut self, capture: Capture) {
+        let ended = capture.tun.death();
+        drop(capture);
+        self.track_cleanup(ended, true);
     }
 
     fn track_cleanup(&mut self, mut ended: watch::Receiver<Option<Failure>>, tun: bool) {
@@ -969,37 +1133,147 @@ impl Control {
         let _ = self.save_traffic();
         self.drop_active();
         self.recovery_attempts = 0;
+        self.authorization = None;
         self.recover = self.network.online().then(Instant::now);
         self.connection_error = (!self.network.online() && self.store.state.intent.requested)
             .then(|| network_failure(false));
         self.connection().await;
     }
 
-    async fn activate(
+    async fn apply_session(
         &mut self,
-        epoch: u64,
-        intent: Intent,
-        routing: Id,
-        session: Session,
-        capture: Option<Tun>,
-    ) {
-        let profile = intent.selected.expect("started a selected profile");
-        let capture = capture.or_else(|| {
-            if intent.mode == Mode::Tun {
+        pending: &Transition,
+        mut prepared: Prepared,
+    ) -> Result<Value, Failure> {
+        let modes = pending.intent.modes;
+        let reuse = match &prepared.session {
+            PreparedSession::Existing(epoch)
+                if self
+                    .active
+                    .as_ref()
+                    .is_some_and(|active| active.epoch == *epoch && !active.session.stopped()) =>
+            {
+                true
+            }
+            PreparedSession::New { session, .. } if !session.stopped() => false,
+            _ => {
+                if let Some(capture) = prepared.capture.take() {
+                    self.close_capture(capture);
+                }
+                return Err(Failure::interrupted());
+            }
+        };
+        let result = async {
+            if modes.tun
+                && !prepared
+                    .capture
+                    .as_ref()
+                    .or_else(|| {
+                        self.active
+                            .as_ref()
+                            .and_then(|active| active.capture.as_ref())
+                    })
+                    .is_some_and(|capture| !capture.tun.stopped())
+            {
+                return Err(Failure::interrupted());
+            }
+            let proxy = if modes.proxy && self.proxy.is_none() {
+                Some(Proxy::bind(self.proxy_addr).await.map_err(|_| {
+                    io_failure(Stage::Setup, "could not listen on the local proxy address")
+                })?)
+            } else {
+                None
+            };
+            let mut state = self.store.state.clone();
+            state.intent = pending.intent.clone();
+            state.routing.clone_from(&pending.routing);
+            if !reuse {
+                self.collect_traffic(&mut state);
+            }
+            self.store
+                .commit(state)
+                .map_err(|_| io_failure(Stage::Publication, "could not save connection state"))?;
+            Ok(proxy)
+        }
+        .await;
+        let proxy = match result {
+            Ok(proxy) => proxy,
+            Err(error) => {
+                if let Some(capture) = prepared.capture {
+                    self.close_capture(capture);
+                }
+                return Err(error);
+            }
+        };
+        let previous_proxy = self.proxy.take();
+        let proxy = if modes.proxy {
+            proxy.or(previous_proxy)
+        } else {
+            drop(previous_proxy);
+            None
+        };
+        let capture = if modes.tun {
+            prepared.capture.or_else(|| {
                 self.active
                     .as_mut()
                     .and_then(|active| active.capture.take())
-            } else {
-                None
+            })
+        } else {
+            None
+        };
+        if let PreparedSession::New {
+            session,
+            bypass_bound,
+        } = prepared.session
+        {
+            self.stop_check(Failure::cancelled()).await;
+            self.drop_active();
+            self.active = Some(Active {
+                epoch: pending.task.id,
+                profile: pending
+                    .intent
+                    .selected
+                    .clone()
+                    .expect("started a selected profile"),
+                routing: pending.routing.clone(),
+                session,
+                bypass_bound,
+                capture,
+                health: Health::Checking,
+                failures: 0,
+                traffic: Arc::new(Traffic::default()),
+            });
+            self.traffic_due = Some(Instant::now() + Duration::from_secs(30));
+        } else {
+            let active = self.active.as_mut().expect("reusing active core");
+            let old = std::mem::replace(&mut active.capture, capture);
+            if let Some(capture) = old {
+                self.close_capture(capture);
             }
-        });
-        self.stop_check(Failure::cancelled()).await;
-        self.drop_active();
+        }
+        self.proxy = proxy;
+        self.connection_error = None;
+        self.recover = None;
+        self.recovery_attempts = 0;
+        self.watch_active();
+        if reuse {
+            self.connection().await;
+        } else {
+            self.start_check().await;
+        }
+        self.changed("connection").await;
+        let epoch = self.active.as_ref().expect("applied session").epoch;
+        Ok(json!({"session":epoch}))
+    }
+
+    fn watch_active(&mut self) {
+        let id = self.next_id();
+        let active = self.active.as_ref().expect("watching active session");
         let tx = self.completed.clone();
-        let mut ended = session.death();
-        let capture_ended = capture.as_ref().map(Tun::death);
+        let mut ended = active.session.death();
+        let capture_ended = active.capture.as_ref().map(|capture| capture.tun.death());
         self.exit_watch = Some(Task {
-            id: epoch,
+            id,
             handle: tokio::spawn(async move {
                 let result = tokio::select! {
                     result = ended.wait_for(Option::is_some) => result.ok().and_then(|value| value.clone()).unwrap_or_else(Failure::interrupted),
@@ -1009,30 +1283,9 @@ impl Control {
                         } else { std::future::pending().await }
                     } => result,
                 };
-                let _ = tx.send(Completion::Exited(epoch, result)).await;
+                let _ = tx.send(Completion::Exited(id, result)).await;
             }),
         });
-        let traffic = Arc::new(Traffic::default());
-        self.proxy.target.send_replace(Some(Forward {
-            addr: session.traffic,
-            lifetime: session.lifetime(),
-            traffic: traffic.clone(),
-        }));
-        self.active = Some(Active {
-            epoch,
-            profile,
-            mode: intent.mode,
-            routing,
-            session,
-            capture,
-            health: Health::Checking,
-            failures: 0,
-            traffic,
-        });
-        self.connection_error = None;
-        self.recovery_attempts = 0;
-        self.traffic_due = Some(Instant::now() + Duration::from_secs(30));
-        self.start_check().await;
     }
 
     async fn start_check(&mut self) {
@@ -1134,7 +1387,7 @@ impl Control {
     async fn failover(&mut self, id: Id) {
         use rand::seq::IndexedRandom;
         let state = &self.store.state;
-        let mode = state.intent.mode;
+        let modes = state.intent.modes;
         let mut choices: Vec<_> = state
             .profiles
             .iter()
@@ -1187,7 +1440,7 @@ impl Control {
             let intent = Intent {
                 selected: Some(id),
                 requested: true,
-                mode,
+                modes,
             };
             let _ = self
                 .launch(intent, None, self.store.state.routing.clone(), true)
@@ -1385,11 +1638,11 @@ impl Control {
             || self
                 .active
                 .as_ref()
-                .is_some_and(|active| active.mode == Mode::Tun)
+                .is_some_and(|active| active.capture.is_some())
             || self
                 .transition
                 .as_ref()
-                .is_some_and(|pending| pending.intent.mode == Mode::Tun);
+                .is_some_and(|pending| pending.intent.modes.tun);
         let plan = Plan {
             operation: id,
             runner: self.runner.clone(),
@@ -1573,6 +1826,7 @@ impl Control {
         self.health_by_profile.clear();
         self.recovery_attempts = 0;
         self.connection_error = None;
+        self.authorization = None;
         self.recover = Some(Instant::now());
         if platform::autostart(enabled).is_err() {
             self.emit(json!({"event":"diagnostic","failure":io_failure(Stage::Setup,"could not restore desktop autostart")})).await;
@@ -1629,11 +1883,10 @@ impl Control {
     async fn complete(&mut self, completion: Completion) {
         match completion {
             Completion::AuthorizingTun(id) => {
-                if self
-                    .transition
-                    .as_ref()
-                    .is_some_and(|pending| pending.task.id == id)
+                if let Some(pending) = &mut self.transition
+                    && pending.task.id == id
                 {
+                    pending.announce = true;
                     self.emit(
                         json!({"event":"operation","operation":id,"phase":"authorizing_tun"}),
                     )
@@ -1674,51 +1927,21 @@ impl Control {
                 }
                 let pending = self.transition.take().unwrap();
                 let result = match result {
-                    Ok((session, capture))
-                        if !session.stopped()
-                            && (pending.intent.mode != Mode::Tun
-                                || capture
-                                    .as_ref()
-                                    .or_else(|| {
-                                        self.active
-                                            .as_ref()
-                                            .and_then(|active| active.capture.as_ref())
-                                    })
-                                    .is_some_and(|capture| !capture.stopped())) =>
-                    {
-                        let mut state = self.store.state.clone();
-                        state.intent = pending.intent.clone();
-                        state.routing = pending.routing.clone();
-                        self.collect_traffic(&mut state);
-                        match self.store.commit(state) {
-                            Ok(()) => {
-                                self.activate(
-                                    id,
-                                    pending.intent.clone(),
-                                    pending.routing.clone(),
-                                    session,
-                                    capture,
-                                )
-                                .await;
-                                self.changed("connection").await;
-                                Ok(json!({"session":id}))
-                            }
-                            Err(_) => Err(io_failure(
-                                Stage::Publication,
-                                "could not save connection state",
-                            )),
-                        }
-                    }
-                    Ok(_) => Err(Failure::interrupted()),
+                    Ok(prepared) => self.apply_session(&pending, prepared).await,
                     Err(error) => Err(error),
                 };
                 if let Err(error) = &result {
-                    if self.active.is_some() || error.cause == Cause::AuthorizationRequired {
-                        if let Some(previous) = pending.previous {
+                    if error.cause == Cause::AuthorizationRequired {
+                        self.authorization = Some((pending.intent, pending.routing));
+                        if let Some(previous) = pending.previous
+                            && self.store.state.intent != previous
+                        {
                             let mut state = self.store.state.clone();
                             state.intent = previous;
                             let _ = self.store.commit(state);
                         }
+                    }
+                    if self.active.is_some() {
                         self.connection_error = Some(error.clone());
                     } else {
                         self.schedule_recovery(error.clone());
@@ -1729,12 +1952,8 @@ impl Control {
                     self.outcome(id, result).await;
                 }
             }
-            Completion::Exited(epoch, failure) => {
-                if self
-                    .active
-                    .as_ref()
-                    .is_some_and(|active| active.epoch == epoch)
-                {
+            Completion::Exited(id, failure) => {
+                if self.exit_watch.as_ref().is_some_and(|watch| watch.id == id) {
                     let _ = self.save_traffic();
                     self.stop_check(failure.clone()).await;
                     self.drop_active();
@@ -1827,6 +2046,32 @@ async fn deadline(when: Option<Instant>) {
     }
 }
 
+async fn forward_user_traffic(
+    proxy: Option<&Proxy>,
+    relay: Option<&Proxy>,
+    active: Option<&Active>,
+) {
+    async fn accept(proxy: Option<&Proxy>) -> (&Proxy, tokio::net::TcpStream) {
+        let Some(proxy) = proxy else {
+            return std::future::pending().await;
+        };
+        loop {
+            if let Ok(stream) = proxy.accept().await {
+                return (proxy, stream);
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    }
+
+    let (listener, stream) = tokio::select! {
+        stream = accept(proxy) => stream,
+        stream = accept(relay) => stream,
+    };
+    if let Some(active) = active {
+        listener.forward(stream, &active.session, active.traffic.clone());
+    }
+}
+
 fn operation_failure(stage: Stage, message: impl Into<String>) -> Failure {
     Failure::new(Scope::Operation, stage, Cause::InvalidInput, message)
 }
@@ -1850,7 +2095,290 @@ pub fn network_failure(changed: bool) -> Failure {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::{fs, os::unix::fs::PermissionsExt, path::Path};
     use tokio::time::advance;
+    use tokio::{
+        io::{AsyncReadExt, AsyncWriteExt},
+        net::{TcpListener, TcpStream},
+    };
+
+    fn executable(path: &Path, script: &str) {
+        fs::write(path, script).unwrap();
+        fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+
+    async fn finish_transition(control: &mut Control) {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while control.transition.is_some() {
+                let result = control.rx.recv().await.unwrap();
+                control.complete(result).await;
+            }
+        })
+        .await
+        .unwrap();
+    }
+
+    async fn socks_client(proxy: &Proxy, active: &Active) -> TcpStream {
+        let mut client = TcpStream::connect(proxy.endpoint).await.unwrap();
+        proxy.forward(
+            proxy.accept().await.unwrap(),
+            &active.session,
+            active.traffic.clone(),
+        );
+        client.write_all(&[5, 1, 0]).await.unwrap();
+        let mut reply = [0; 2];
+        tokio::time::timeout(Duration::from_secs(2), client.read_exact(&mut reply))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(reply, [5, 0]);
+        client
+    }
+
+    #[tokio::test]
+    async fn changing_entrypoints_preserves_the_applied_session_on_failure_and_cancel() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut store = Store::open(&temp.path().join("state")).unwrap();
+        let mut state = store.state.clone();
+        state.settings.probes[0].url = "https://127.0.0.1:1/".into();
+        state.settings.probes.truncate(1);
+        let group = state.group("Manual".into());
+        let profile = parse(b"socks5://127.0.0.1:3000").profiles.remove(0);
+        let entry = state::new_entry(group, None, profile);
+        let profile = entry.id.clone();
+        state.profiles.push(entry);
+        state.intent.modes.proxy = true;
+        store.commit(state).unwrap();
+
+        executable(
+            &temp.path().join("xray"),
+            r#"#!/usr/bin/env python3
+import json, select, socket, threading
+
+def reply(stream):
+    with stream:
+        if stream.recv(3, socket.MSG_WAITALL) == b"\x05\x01\x00":
+            stream.sendall(b"\x05\x00")
+            while data := stream.recv(4096):
+                stream.sendall(data)
+
+listeners = []
+for inbound in json.load(open("config.json"))["inbounds"]:
+    listener = socket.create_server(("127.0.0.1", inbound["port"]))
+    listeners.append(listener)
+while True:
+    for listener in select.select(listeners, [], [])[0]:
+        threading.Thread(target=reply, args=(listener.accept()[0],), daemon=True).start()
+"#,
+        );
+        let helper = temp.path().join("fake-helper");
+        executable(&helper, "#!/bin/sh\nexit 126\n");
+        let occupied = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy_addr = occupied.local_addr().unwrap();
+        drop(occupied);
+        let network = Network {
+            interface: Some("lo".into()),
+            ..Network::default()
+        };
+        let (events, _output) = mpsc::channel(128);
+        let (logs, _subscription) = watch::channel(None);
+        let runner = Runner::new(temp.path().into()).with_proxy_port(proxy_addr.port());
+        let mut control = Control::new(store, runner, proxy_addr, network, events, logs);
+        control.tun.helper = Some(helper.clone());
+
+        control
+            .command(Command::Connect {
+                profile: profile.clone(),
+                mode: None,
+            })
+            .await
+            .unwrap();
+        finish_transition(&mut control).await;
+        let active = control.active.as_ref().unwrap();
+        let original = active.epoch;
+        let mut public = socks_client(control.proxy.as_ref().unwrap(), active).await;
+
+        control
+            .command(Command::SetModes {
+                proxy: None,
+                tun: Some(true),
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            control.connection_json()["pending_intent"]["modes"],
+            json!({"proxy":true,"tun":true})
+        );
+        assert_eq!(
+            control.connection_json()["active"]["modes"],
+            json!({"proxy":true,"tun":false})
+        );
+        finish_transition(&mut control).await;
+        assert_eq!(
+            control.connection_json()["failure"]["cause"],
+            "authorization_required"
+        );
+        assert_eq!(control.active.as_ref().unwrap().epoch, original);
+        assert_eq!(control.store.state.intent.modes, Mode::Proxy.into());
+
+        let started = temp.path().join("helper-started");
+        executable(
+            &helper,
+            &format!(
+                "#!/bin/sh\nread -r setup\ntouch '{}'\ncat >/dev/null\n",
+                started.display()
+            ),
+        );
+        let operation = control.command(Command::AuthorizeTun).await.unwrap()["operation"]
+            .as_u64()
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !started.is_file() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        control
+            .command(Command::Cancel { operation })
+            .await
+            .unwrap();
+        assert!(control.transition.is_none());
+        assert_eq!(control.active.as_ref().unwrap().epoch, original);
+        assert_eq!(control.store.state.intent.modes, Mode::Proxy.into());
+        public.write_all(b"still routed").await.unwrap();
+        let mut echo = [0; 12];
+        tokio::time::timeout(Duration::from_secs(2), public.read_exact(&mut echo))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(&echo, b"still routed");
+
+        let superseded = control
+            .command(Command::SetModes {
+                proxy: None,
+                tun: Some(true),
+            })
+            .await
+            .unwrap()["operation"]
+            .as_u64()
+            .unwrap();
+        assert!(
+            control
+                .command(Command::SetModes {
+                    proxy: None,
+                    tun: Some(false)
+                })
+                .await
+                .unwrap()
+                .is_null()
+        );
+        control
+            .complete(Completion::Started(superseded, Err(Failure::interrupted())))
+            .await;
+        assert_eq!(control.active.as_ref().unwrap().epoch, original);
+        assert!(control.connection_error.is_none());
+
+        executable(
+            &helper,
+            "#!/bin/sh\nread -r setup\nprintf 'ready\\n'\ncat >/dev/null\n",
+        );
+        control
+            .command(Command::SetModes {
+                proxy: None,
+                tun: Some(true),
+            })
+            .await
+            .unwrap();
+        finish_transition(&mut control).await;
+        let active = control.active.as_ref().unwrap();
+        let both = active.epoch;
+        let gateway = active.session.gateway;
+        assert_eq!(
+            control.connection_json()["active"]["modes"],
+            json!({"proxy":true,"tun":true})
+        );
+        let relay = &active.capture.as_ref().unwrap().relay;
+        assert_ne!(relay.endpoint, proxy_addr);
+        let mut captured = socks_client(relay, active).await;
+        let mut public = socks_client(control.proxy.as_ref().unwrap(), active).await;
+
+        control
+            .command(Command::SetModes {
+                proxy: Some(false),
+                tun: None,
+            })
+            .await
+            .unwrap();
+        finish_transition(&mut control).await;
+        let active = control.active.as_ref().unwrap();
+        assert_eq!(active.epoch, both);
+        assert_eq!(active.session.gateway, gateway);
+        assert!(control.connection_json()["active"]["proxy"].is_null());
+        assert_eq!(
+            control.connection_json()["active"]["modes"],
+            json!({"proxy":false,"tun":true})
+        );
+        assert!(TcpStream::connect(proxy_addr).await.is_err());
+        assert!(
+            matches!(tokio::time::timeout(Duration::from_secs(2), public.read_u8()).await.unwrap(),
+            Err(error) if error.kind() == std::io::ErrorKind::UnexpectedEof)
+        );
+        captured.write_u8(42).await.unwrap();
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(2), captured.read_u8())
+                .await
+                .unwrap()
+                .unwrap(),
+            42
+        );
+
+        let occupied = TcpListener::bind(proxy_addr).await.unwrap();
+        control
+            .command(Command::SetModes {
+                proxy: Some(true),
+                tun: None,
+            })
+            .await
+            .unwrap();
+        finish_transition(&mut control).await;
+        assert_eq!(control.active.as_ref().unwrap().epoch, both);
+        assert_eq!(control.store.state.intent.modes, Mode::Tun.into());
+        assert!(control.connection_json()["active"]["proxy"].is_null());
+        drop(occupied);
+
+        control
+            .command(Command::SetModes {
+                proxy: Some(true),
+                tun: Some(false),
+            })
+            .await
+            .unwrap();
+        finish_transition(&mut control).await;
+        assert_eq!(control.active.as_ref().unwrap().epoch, both);
+        let _ = socks_client(
+            control.proxy.as_ref().unwrap(),
+            control.active.as_ref().unwrap(),
+        )
+        .await;
+        control
+            .command(Command::SetModes {
+                proxy: Some(false),
+                tun: None,
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            control.store.state.intent,
+            Intent {
+                selected: Some(profile),
+                ..Intent::default()
+            }
+        );
+        assert!(control.active.is_none());
+        assert!(control.recover.is_none());
+        assert!(TcpStream::connect(proxy_addr).await.is_err());
+    }
 
     #[tokio::test(start_paused = true)]
     async fn verification_delay_schedule_reaches_cap_and_restarts_after_success() {

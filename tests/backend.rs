@@ -24,6 +24,80 @@ use tokio_rustls::{
 };
 
 #[tokio::test]
+async fn disconnected_modes_are_gated_persisted_and_restored_from_archive() {
+    let temp = tempfile::tempdir().unwrap();
+    let occupied = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = occupied.local_addr().unwrap();
+    let mut wire = Wire::open_at(temp.path(), temp.path().as_os_str(), address).await;
+    drop(occupied);
+    let group = wire
+        .command(json!({"command":"create_group","name":"Manual"}))
+        .await["group"]
+        .clone();
+    wire.command(json!({"command":"paste","group":group,"text":"socks5://127.0.0.1:3000"}))
+        .await;
+    let initial = wire.command(json!({"command":"snapshot"})).await;
+    let profile = initial["profiles"][0]["id"].clone();
+    assert_eq!(
+        initial["connection"]["intent"]["modes"],
+        json!({"proxy":false,"tun":false})
+    );
+    let response = wire
+        .request(json!({"command":"connect","profile":profile}))
+        .await;
+    assert_eq!(response["ok"], false);
+    assert!(
+        response["failure"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("Proxy or TUN")
+    );
+
+    wire.command(json!({"command":"select","profile":profile}))
+        .await;
+    wire.command(json!({"command":"set_modes","proxy":true}))
+        .await;
+    wire.command(json!({"command":"set_modes","tun":true}))
+        .await;
+    let connection = wire.command(json!({"command":"snapshot"})).await["connection"].clone();
+    assert_eq!(connection["phase"], "disconnected");
+    assert_eq!(connection["intent"]["selected"], profile);
+    assert_eq!(
+        connection["intent"]["modes"],
+        json!({"proxy":true,"tun":true})
+    );
+    assert!(connection["active"].is_null());
+    assert!(TcpStream::connect(address).await.is_err());
+
+    let path = temp.path().join("archive.json");
+    let save = wire.command(json!({"command":"export","path":path})).await["operation"]
+        .as_u64()
+        .unwrap();
+    assert_eq!(wire.operation(save).await["phase"], "completed");
+    wire.command(json!({"command":"quit"})).await;
+    wire.child.wait().await.unwrap();
+
+    let mut wire = Wire::open_at(temp.path(), temp.path().as_os_str(), address).await;
+    let restored = wire.command(json!({"command":"snapshot"})).await["connection"].clone();
+    assert_eq!(restored["intent"], connection["intent"]);
+    wire.command(json!({"command":"set_modes","proxy":false,"tun":false}))
+        .await;
+    let load = wire
+        .command(json!({"command":"preview_import","path":path}))
+        .await["operation"]
+        .as_u64()
+        .unwrap();
+    let preview = wire.operation(load).await;
+    assert_eq!(preview["data"]["intent"], connection["intent"]);
+    wire.command(json!({"command":"import","token":preview["data"]["token"]}))
+        .await;
+    let restored = wire.command(json!({"command":"snapshot"})).await["connection"].clone();
+    assert_eq!(restored["phase"], "disconnected");
+    assert_eq!(restored["intent"], connection["intent"]);
+    assert!(TcpStream::connect(address).await.is_err());
+}
+
+#[tokio::test]
 async fn frontend_protocol_with_real_core_and_local_https() {
     let Some(cores) = std::env::var_os("MINIP_TEST_CORE_DIR") else {
         return;
@@ -57,6 +131,16 @@ async fn frontend_protocol_with_real_core_and_local_https() {
         connected["connection"]["active"]["health"]["result"]["ip"],
         "192.0.2.17"
     );
+    let proxy: SocketAddr = connected["connection"]["active"]["proxy"]
+        .as_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    let mut public = TcpStream::connect(proxy).await.unwrap();
+    public.write_all(&[5, 1, 0]).await.unwrap();
+    let mut reply = [0; 2];
+    public.read_exact(&mut reply).await.unwrap();
+    assert_eq!(reply, [5, 0]);
 
     assert!(
         !wire
@@ -235,12 +319,16 @@ struct Wire {
 
 impl Wire {
     async fn open(temp: &Path, cores: &std::ffi::OsStr) -> Self {
+        Self::open_at(temp, cores, "127.0.0.1:0".parse().unwrap()).await
+    }
+
+    async fn open_at(temp: &Path, cores: &std::ffi::OsStr, proxy: SocketAddr) -> Self {
         let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_minip-backend"))
             .arg("--state-dir")
             .arg(temp.join("state"))
             .arg("--core-dir")
             .arg(cores)
-            .args(["--proxy", "127.0.0.1:0"])
+            .args(["--proxy", &proxy.to_string()])
             .env("XDG_CONFIG_HOME", temp.join("config"))
             .env("SSL_CERT_FILE", temp.join("cert.pem"))
             .stdin(Stdio::piped())
@@ -257,11 +345,18 @@ impl Wire {
             pending: VecDeque::new(),
             id: 0,
         };
-        wire.wait(|event| event["event"] == "hello").await;
+        let hello = wire.wait(|event| event["event"] == "hello").await;
+        assert!(hello["proxy"].is_null());
         wire
     }
 
-    async fn command(&mut self, mut value: Value) -> Value {
+    async fn command(&mut self, value: Value) -> Value {
+        let response = self.request(value).await;
+        assert_eq!(response["ok"], true, "{response}");
+        response["data"].clone()
+    }
+
+    async fn request(&mut self, mut value: Value) -> Value {
         self.id += 1;
         let id = self.id;
         value["id"] = json!(id);
@@ -269,9 +364,7 @@ impl Wire {
             .write_all(format!("{value}\n").as_bytes())
             .await
             .unwrap();
-        let response = self.wait(|event| event["reply"] == id).await;
-        assert_eq!(response["ok"], true, "{response}");
-        response["data"].clone()
+        self.wait(|event| event["reply"] == id).await
     }
 
     async fn operation(&mut self, id: u64) -> Value {

@@ -27,6 +27,7 @@ ColumnLayout {
         switch (phase) {
         case "starting": return qsTr("Starting")
         case "starting_core": return qsTr("Starting VPN core")
+        case "applying_modes": return qsTr("Applying connection modes")
         case "authorizing_tun": return qsTr("Requesting system authorization for TUN")
         case "verifying": return qsTr("Verifying connection over HTTPS")
         case "scanning": return qsTr("Scanning profiles")
@@ -47,6 +48,8 @@ ColumnLayout {
     function operationLabel(command) {
         switch (command) {
         case "connect": return qsTr("Connect")
+        case "set_modes": return qsTr("Change connection modes")
+        case "authorize_tun": return qsTr("Authorize TUN")
         case "verify": return qsTr("Verify connection")
         case "apply_routing": return qsTr("Change routing policy")
         case "refresh": return qsTr("Refresh subscription")
