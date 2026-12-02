@@ -27,6 +27,6 @@ Follow the principle of least surprise. Read the [feature requirements](decision
 
 ## Subscription parser fixture
 
-- Use the local `test_subs.txt` corpus for offline subscription parser and import regression checks. It contains snapshots of the owner's subscription GET responses obtained with the Happ Linux identity and a shared HWID. Treat the captured server configurations as private test data. Keep the fixture local.
+- Use the checked-in `test_subs.txt` corpus for offline subscription parser and import regression checks. It contains snapshots of the owner's subscription GET responses obtained with the Happ Linux identity and a shared HWID.
 - Read one JSON record per line. Each record contains `source`, `status`, `encoding` and `body`. A numeric status is the HTTP status code. A string identifies a fetch failure. Pass each successful response body independently to the production subscription parser. Decode the fixture's `base64` encoding only when the record says so. Let the production parser handle any encoding within the original response.
 - Check that each valid server entry is preserved with its configuration and that an invalid entry leaves its valid neighbors importable. Use this corpus exclusively for parsing and import tests. Never dial the listed servers or use them for connectivity checks or speedtests. Their availability is temporary.
