@@ -37,7 +37,9 @@ profiles = [dict(id=f"p{i}", group="a" if i % 2 else "b", name=f"Sample {i}", pr
 state = dict(revision=1, connection=conn, groups=groups, profiles=profiles,
     sources=[dict(id="src", group="b", automatic=True)], settings=settings,
     routing="proxy_all", rules=[dict(id="custom", name="Custom route", text="default direct\n")],
-    ranks=[dict(profile="p1", place=1.5, estimated_ms=200.0, headers_us=40000, mbps=100.0)],
+    ranks=[dict(profile="p1", place=1.5, estimated_ms=200.0, headers_us=40000, mbps=100.0),
+           dict(profile="p3", place=3, estimated_ms=850.0, headers_us=150000, mbps=20.0),
+           dict(profile="p5", place=4, estimated_ms=5200.0, headers_us=400000, mbps=2.0)],
     scan_outcomes={}, ui={}, user_agent="Happ/mock")
 
 event("hello", protocol=1, proxy="127.0.0.1:10808", capabilities={"speedtest": True, "defaults": True})
@@ -59,10 +61,12 @@ for line in sys.stdin:
         event("connection", connection=conn)
         reply(msg)
     elif cmd == "verify":
-        conn["active"].update(checking=False, health=dict(state="verification_failed",
-            failure=dict(scope="service", stage="get_headers", cause="http_status", message="Controlled service unavailable")))
+        failure = dict(scope="service", stage="get_headers", cause="http_status", message="Controlled service unavailable")
+        op(20, "verifying")
+        conn["active"].update(checking=False, health=dict(state="verification_failed", failure=failure))
         event("connection", connection=conn)
-        reply(msg)
+        op(20, "failed", failure=failure)
+        reply(msg, {"operation": 20})
     elif cmd == "test_verified":
         conn["active"].update(checking=False, health=dict(state="connected",
             result=dict(ip="192.0.2.1", headers_us=5000)))

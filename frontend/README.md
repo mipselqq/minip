@@ -10,9 +10,15 @@ cmake --install build/frontend --prefix /path/to/install
 
 The installed `bin/minip` launches `minip-backend` from the same directory. Set `MINIP_BACKEND` to an executable path for development. The client uses KDE’s desktop Qt Quick style when present and Fusion otherwise. It uses Qt Wayland in a Wayland session and Qt xcb in an X11 session. Install the corresponding Qt platform module. `QT_QPA_PLATFORM` and Qt’s `-platform` option override session detection.
 
+## Profile table
+
+Press `/` or use **Filters** to show the per-column fields and focus the Name filter. Escape closes the fields and keeps the filters applied. The toolbar shows the active filter count and provides a clear action while the fields are open.
+
+Measurement colors use fixed display thresholds. Lower connection times and higher measured download rates are greener. Missing measurements stay blank. Selected rows use the system selection palette with readable text.
+
 ## Verification
 
-The optional QtTest target uses a scripted backend and synthetic profiles. It covers numeric sorting, sidebar drag reordering, selection and filtered Ctrl+A, import rejections, typed verification, the actual active adapter, scan cancellation and stale events, a run-level infrastructure error, settings, routing validation, archive replacement, graceful exit and stdout EOF before process exit.
+The optional QtTest target uses a scripted backend and synthetic profiles. It covers numeric sorting, sidebar drag reordering, selection and filtered Ctrl+A, import rejections, typed verification and recovery without dropping unrelated errors, filter keyboard behavior and modal isolation, the flat header's sort cycle, the actual active adapter, scan cancellation and stale events, a run-level infrastructure error, settings, routing validation, archive replacement, graceful exit and stdout EOF before process exit.
 
 ```sh
 cmake -S frontend -B build/frontend -DCMAKE_BUILD_TYPE=Release -DMINIP_FRONTEND_TESTS=ON

@@ -66,6 +66,53 @@ void GuiTest::essentialPaths()
         return profiles.data(profiles.index(profiles.indexOf(id)), Qt::UserRole + 5).toList();
     };
     QCOMPARE(cells("p1").at(6).toString(), "1.5");
+    QVERIFY(!view->property("filtersVisible").toBool());
+    QVERIFY(QTest::qWaitForWindowActive(window));
+    // Let ListView finish incubating its initial buffer before resetting its model.
+    QTest::qWait(100);
+    evaluate(view, "focusTable()");
+    QTest::keyClick(window, Qt::Key_Slash);
+    QTRY_VERIFY(view->property("filtersVisible").toBool());
+    auto *filter = window->activeFocusItem();
+    QVERIFY(filter);
+    QCOMPARE(filter->objectName(), "columnFilter3");
+    QCOMPARE(filter->property("text").toString(), "");
+    QTest::keyClick(window, Qt::Key_Slash);
+    QCOMPARE(filter->property("text").toString(), "/");
+    QTRY_COMPARE(profiles.rowCount(), 0);
+    QTest::keyClick(window, Qt::Key_Escape);
+    QVERIFY(!view->property("filtersVisible").toBool());
+    QCOMPARE(window->activeFocusItem(), table);
+    QCOMPARE(profiles.rowCount(), 0);
+    QTest::keyClick(window, Qt::Key_Slash);
+    QTRY_COMPARE(window->activeFocusItem(), filter);
+    QCOMPARE(filter->property("text").toString(), "/");
+    evaluate(view, "clearFilters()");
+    QTRY_COMPARE(filter->property("text").toString(), "");
+    QTRY_COMPARE(profiles.rowCount(), 2500);
+    QTest::keyClick(window, Qt::Key_Escape);
+
+    evaluate(window, "groupDialog.edit()");
+    QTRY_VERIFY(evaluate(window, "groupDialog.opened").toBool());
+    QTest::keyClick(window, Qt::Key_Slash);
+    QCOMPARE(evaluate(window, "groupDialog.contentItem.text").toString(), "/");
+    QVERIFY(!view->property("filtersVisible").toBool());
+    QTest::keyClick(window, Qt::Key_Escape);
+    QTRY_VERIFY(!evaluate(window, "groupDialog.visible").toBool());
+
+    auto *header = window->findChild<QQuickItem *>("headerStrip");
+    QVERIFY(header);
+    const int latencyX = evaluate(view, "widths.slice(0, 5).reduce((x, _, column) => x + cellWidth(column), 0)")
+        .toInt() + 10;
+    const auto latencyHeader = header->mapToScene(QPointF(latencyX, header->height() / 2)).toPoint();
+    QTest::mouseClick(window, Qt::LeftButton, Qt::NoModifier, latencyHeader);
+    QCOMPARE(profiles.sortColumn(), 5);
+    QCOMPARE(profiles.sortDirection(), 1);
+    QTest::mouseClick(window, Qt::LeftButton, Qt::NoModifier, latencyHeader);
+    QCOMPARE(profiles.sortDirection(), -1);
+    QTest::mouseClick(window, Qt::LeftButton, Qt::NoModifier, latencyHeader);
+    QCOMPARE(profiles.sortDirection(), 0);
+
     profiles.cycleSort(7);
     QCOMPARE(profiles.keyAt(0), "p0");
     profiles.cycleSort(7);
@@ -125,11 +172,19 @@ void GuiTest::essentialPaths()
     backend.request("connect", {{"profile", "p1"}, {"mode", "proxy"}});
     QTRY_COMPARE(desktop.marker(), "checking");
     QTRY_COMPARE(cells("p1").at(2).toString(), "sing-box");
+    // An unrelated user-facing error survives a failed check and its recovery.
+    evaluate(window, "paste('b')");
+    const auto unrelated = window->property("problem").toString();
+    QVERIFY(unrelated.contains("manual group"));
     backend.request("verify");
     QTRY_COMPARE(desktop.marker(), "unavailable");
+    QTRY_VERIFY(evaluate(operations, "!!finished[20]").toBool());
     QVERIFY(desktop.healthTip().contains("Controlled service unavailable"));
+    QCOMPARE(window->property("problem").toString(), unrelated);
     backend.request("test_verified");
     QTRY_COMPARE(desktop.marker(), "connected");
+    QVERIFY(!desktop.healthTip().contains("Controlled service unavailable"));
+    QCOMPARE(window->property("problem").toString(), unrelated);
 
     profiles.setGrouped(true);
     profiles.cycleSort(4);

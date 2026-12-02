@@ -7,7 +7,7 @@
 #include <limits>
 
 namespace {
-enum Role { Header = Qt::UserRole + 1, ProfileId, GroupId, GroupName, Cells, Reason, Estimate, Missing, MeasurementTip };
+enum Role { Header = Qt::UserRole + 1, ProfileId, GroupId, GroupName, Cells, Reason, Estimate, Missing, MeasurementTip, RateValue, HeadersValue };
 
 QString coreName(const QVariant &core)
 {
@@ -186,6 +186,8 @@ QVariant ProfileTable::data(const QModelIndex &index, int role) const
     case Estimate: return row.estimate;
     case Missing: return row.missing;
     case MeasurementTip: return row.measurementTip;
+    case RateValue: return row.values[Rate];
+    case HeadersValue: return row.values[Headers];
     default: return {};
     }
 }
@@ -194,7 +196,8 @@ QHash<int, QByteArray> ProfileTable::roleNames() const
 {
     return {{Header, "groupHeader"}, {ProfileId, "profileId"}, {GroupId, "groupId"},
             {GroupName, "groupName"}, {Cells, "cells"}, {Reason, "coreReason"},
-            {Estimate, "rankEstimate"}, {Missing, "missing"}, {MeasurementTip, "measurementTip"}};
+            {Estimate, "rankEstimate"}, {Missing, "missing"}, {MeasurementTip, "measurementTip"},
+            {RateValue, "rateValue"}, {HeadersValue, "headersValue"}};
 }
 
 void ProfileTable::setGrouped(bool grouped)
@@ -228,6 +231,12 @@ void ProfileTable::filter(int column, const QString &text)
     if (column < 0 || column >= ColumnCount)
         return;
     m_filters[column] = text.trimmed();
+    rebuild();
+}
+
+void ProfileTable::clearFilters()
+{
+    m_filters = {};
     rebuild();
 }
 

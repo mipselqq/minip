@@ -1,6 +1,7 @@
 import QtQuick
 import QtQuick.Controls
 import QtQuick.Layouts
+import "MeasurementColors.js" as Colors
 
 Item {
     id: view
@@ -13,11 +14,20 @@ Item {
     property bool groupSelectedAll: false
     property string scrollKey: ""
     property real scrollOffset: 0
+    property bool filtersVisible: false
+    property var filters: ({})
+    readonly property int filterCount: Object.values(filters).filter(value => value.trim() !== "").length
+    readonly property int nameColumn: 3
+    readonly property int cellPadding: 7
+    readonly property int markerSize: 16
+    readonly property int markerGap: 5
     readonly property var columns: [qsTr("No."), qsTr("Type"), qsTr("Core"), qsTr("Name"),
                                     qsTr("Rx speed"), qsTr("Connection time"), qsTr("Site Rank"),
                                     qsTr("Rx traffic"), qsTr("Tx traffic")]
     readonly property var widths: [56, 88, 85, 235, 105, 145, 86, 100, 100]
     readonly property int baseWidth: widths.reduce((total, width) => total + width, 0)
+    readonly property int scrollbarGutter: table.contentHeight > table.height
+                                             ? Math.ceil(tableScroll.implicitWidth) : 0
     readonly property int rowHeight: Math.max(26, Math.ceil(tableMetrics.height + 8))
 
     signal rowMenu(string profile, var ids)
@@ -27,7 +37,37 @@ Item {
     signal pasteRequested(string group)
 
     function cellWidth(column) {
-        return widths[column] + (column === 3 ? Math.max(0, table.width - baseWidth) : 0)
+        return widths[column] + (column === 3 ? Math.max(0, table.width - scrollbarGutter - baseWidth) : 0)
+    }
+
+    function editFilter(column, text) {
+        const next = Object.assign({}, filters)
+        next[column] = text
+        filters = next
+        profileTable.filter(column, text)
+    }
+
+    function clearFilters() {
+        filters = ({})
+        profileTable.clearFilters()
+    }
+
+    function showFilters() {
+        filtersVisible = true
+        const editor = filterFields.itemAt(nameColumn)
+        if (!editor) return
+        const left = editor.x
+        const right = left + editor.width
+        if (left < table.contentX)
+            table.contentX = left
+        else if (right > table.contentX + table.width - scrollbarGutter)
+            table.contentX = right - table.width + scrollbarGutter
+        editor.forceActiveFocus(Qt.ShortcutFocusReason)
+    }
+
+    function hideFilters() {
+        filtersVisible = false
+        focusTable()
     }
 
     function choose(ids) {
@@ -244,36 +284,105 @@ Item {
             SplitView.minimumWidth: 280
             spacing: 0
 
-            Item {
+            Rectangle {
+                id: headerStrip
+                objectName: "headerStrip"
                 Layout.fillWidth: true
-                implicitHeight: headers.implicitHeight
+                implicitHeight: view.rowHeight + 4
+                color: prototype.palette.window
                 clip: true
 
                 Row {
                     id: headers
                     x: -table.contentX
+                    height: parent.height
                     Repeater {
                         model: view.columns
-                        Column {
+                        AbstractButton {
                             id: header
                             required property string modelData
                             required property int index
+                            readonly property bool sorted: profileTable.sortColumn === index
                             width: view.cellWidth(index)
-                            Button {
-                                width: parent.width
-                                leftPadding: 5
-                                rightPadding: 5
-                                text: header.modelData + (profileTable.sortColumn === header.index
-                                      ? (profileTable.sortDirection === 1 ? " ↑" : " ↓") : "")
-                                onClicked: profileTable.cycleSort(header.index)
+                            height: headers.height
+                            padding: 0
+                            hoverEnabled: true
+                            activeFocusOnTab: true
+                            text: modelData
+                            Accessible.description: !sorted ? qsTr("Original order")
+                                : profileTable.sortDirection === 1 ? qsTr("Ascending") : qsTr("Descending")
+                            onClicked: profileTable.cycleSort(index)
+
+                            background: Rectangle {
+                                color: header.down || header.hovered
+                                    ? Colors.blend(headerStrip.color, header.palette.highlight, header.down ? 0.22 : 0.12)
+                                    : "transparent"
+                                border.color: header.palette.highlight
+                                border.width: header.visualFocus ? 1 : 0
                             }
-                            TextField {
-                                width: parent.width
-                                leftPadding: 5
-                                placeholderText: qsTr("Filter")
-                                Accessible.name: qsTr("Filter %1").arg(header.modelData)
-                                onTextEdited: profileTable.filter(header.index, text)
+                            contentItem: Item {
+                                Label {
+                                    anchors.fill: parent
+                                    leftPadding: view.cellPadding
+                                    rightPadding: header.sorted ? 21 : view.cellPadding
+                                    text: header.text
+                                    elide: Text.ElideRight
+                                    verticalAlignment: Text.AlignVCenter
+                                    horizontalAlignment: header.index === 0 || header.index >= 4 ? Text.AlignRight : Text.AlignLeft
+                                }
+                                Label {
+                                    visible: header.sorted
+                                    anchors.right: parent.right
+                                    anchors.rightMargin: view.cellPadding
+                                    anchors.verticalCenter: parent.verticalCenter
+                                    text: profileTable.sortDirection === 1 ? "▴" : "▾"
+                                    Accessible.ignored: true
+                                }
+                                Rectangle {
+                                    width: 1
+                                    height: parent.height - 8
+                                    anchors.right: parent.right
+                                    anchors.verticalCenter: parent.verticalCenter
+                                    color: Colors.blend(headerStrip.color, header.palette.windowText, 0.15)
+                                }
                             }
+                        }
+                    }
+                }
+                Rectangle {
+                    anchors.bottom: parent.bottom
+                    width: parent.width
+                    height: 1
+                    color: Colors.blend(headerStrip.color, prototype.palette.windowText, 0.20)
+                }
+            }
+
+            Rectangle {
+                objectName: "filterStrip"
+                Layout.fillWidth: true
+                visible: view.filtersVisible
+                implicitHeight: filterRow.implicitHeight + 4
+                color: prototype.palette.window
+                clip: true
+
+                Row {
+                    id: filterRow
+                    x: -table.contentX
+                    anchors.verticalCenter: parent.verticalCenter
+                    Repeater {
+                        id: filterFields
+                        model: view.columns
+                        TextField {
+                            required property string modelData
+                            required property int index
+                            objectName: "columnFilter" + index
+                            width: view.cellWidth(index)
+                            leftPadding: view.cellPadding
+                            placeholderText: qsTr("Filter")
+                            Accessible.name: qsTr("Filter %1").arg(modelData)
+                            text: view.filters[index] || ""
+                            onTextEdited: view.editFilter(index, text)
+                            Keys.onEscapePressed: view.hideFilters()
                         }
                     }
                 }
@@ -292,9 +401,14 @@ Item {
                 cacheBuffer: 100
                 boundsBehavior: Flickable.StopAtBounds
                 flickableDirection: Flickable.AutoFlickIfNeeded
-                contentWidth: Math.max(view.baseWidth, width)
+                contentWidth: Math.max(view.baseWidth + view.scrollbarGutter, width)
+                currentIndex: -1
+                keyNavigationEnabled: false
 
-                ScrollBar.vertical: ScrollBar { policy: ScrollBar.AsNeeded }
+                ScrollBar.vertical: ScrollBar {
+                    id: tableScroll
+                    policy: ScrollBar.AsNeeded
+                }
                 ScrollBar.horizontal: ScrollBar { policy: ScrollBar.AsNeeded }
 
                 Keys.onPressed: function(event) {
@@ -305,6 +419,9 @@ Item {
                     } else if (event.matches(StandardKey.SelectAll)) {
                         event.accepted = true
                         if (!event.isAutoRepeat) view.selectAll()
+                    } else if (event.key === Qt.Key_Escape && view.filtersVisible) {
+                        event.accepted = true
+                        view.hideFilters()
                     } else if (event.key === Qt.Key_Up || event.key === Qt.Key_Down) {
                         event.accepted = true
                         const direction = event.key === Qt.Key_Up ? -1 : 1
@@ -328,6 +445,7 @@ Item {
 
                 delegate: ItemDelegate {
                     id: row
+                    required property int index
                     required property bool groupHeader
                     required property string profileId
                     required property string groupId
@@ -337,9 +455,17 @@ Item {
                     required property string rankEstimate
                     required property string measurementTip
                     required property bool missing
+                    required property var rateValue
+                    required property var headersValue
                     readonly property bool activeProfile: !groupHeader && !!backend.connection.active
                                                           && backend.connection.active.profile === profileId
-                    readonly property color foreground: highlighted ? palette.highlightedText : palette.text
+                    readonly property bool showMarker: activeProfile && desktop.marker !== ""
+                    readonly property color foreground: highlighted
+                        ? Colors.selectionText(palette.highlightedText, palette.highlight, palette.text)
+                        : groupHeader ? palette.windowText : palette.text
+                    readonly property color stripe: index % 2 ? palette.alternateBase : palette.base
+                    readonly property color surface: highlighted ? palette.highlight : groupHeader ? palette.window
+                        : hovered ? Colors.blend(stripe, palette.highlight, 0.10) : stripe
                     width: table.contentWidth
                     height: view.rowHeight
                     highlighted: !groupHeader && !!view.selected[profileId]
@@ -393,16 +519,14 @@ Item {
                         group: row.groupId
                     }
 
+                    background: Rectangle {
+                        color: row.surface
+                    }
                     contentItem: Item {
-                        Rectangle {
-                            anchors.fill: parent
-                            visible: row.groupHeader
-                            color: row.palette.alternateBase
-                        }
                         Label {
                             visible: row.groupHeader
                             anchors.fill: parent
-                            leftPadding: 7
+                            leftPadding: view.cellPadding
                             verticalAlignment: Text.AlignVCenter
                             font.bold: true
                             color: row.foreground
@@ -419,12 +543,15 @@ Item {
                                     required property int index
                                     width: view.cellWidth(index)
                                     height: row.height
-                                    leftPadding: index === 3 && row.activeProfile ? 25 : 5
-                                    rightPadding: 5
+                                    leftPadding: view.cellPadding + (index === view.nameColumn && row.showMarker
+                                                                   ? view.markerSize + view.markerGap : 0)
+                                    rightPadding: view.cellPadding
                                     text: (row.cells[index] || "") + (index === 3 && row.missing
                                          ? " · " + qsTr("Missing") : "")
                                     textFormat: Text.PlainText
-                                    color: row.foreground
+                                    color: row.highlighted || (index !== 4 && index !== 5) ? row.foreground
+                                        : Colors.measurement(index === 4 ? row.rateValue : row.headersValue,
+                                                             index === 5, row.foreground, row.surface)
                                     elide: Text.ElideRight
                                     verticalAlignment: Text.AlignVCenter
                                     horizontalAlignment: index === 0 || index >= 4 ? Text.AlignRight : Text.AlignLeft
@@ -432,17 +559,18 @@ Item {
                             }
                         }
                         Image {
-                            x: view.cellWidth(0) + view.cellWidth(1) + view.cellWidth(2) + 5
-                            anchors.verticalCenter: parent.verticalCenter
-                            width: 16
-                            height: 16
-                            visible: row.activeProfile && desktop.marker !== ""
+                            x: view.cellWidth(0) + view.cellWidth(1) + view.cellWidth(2) + view.cellPadding
+                            // The font's visible glyphs sit slightly below the row midpoint.
+                            y: Math.round((parent.height - height) / 2) + 1
+                            width: view.markerSize
+                            height: view.markerSize
+                            visible: row.showMarker
                             source: visible ? "image://status/" + desktop.marker : ""
                         }
                         Rectangle {
                             anchors.fill: parent
                             color: "transparent"
-                            border.color: row.highlighted ? row.palette.highlightedText : row.palette.highlight
+                            border.color: row.highlighted ? row.foreground : row.palette.highlight
                             visible: !row.groupHeader && table.activeFocus && view.currentId === row.profileId
                         }
                     }

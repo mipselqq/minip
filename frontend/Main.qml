@@ -216,6 +216,15 @@ ApplicationWindow {
         }
     }
 
+    Shortcut {
+        sequence: "/"
+        autoRepeat: false
+        enabled: !(Overlay.overlay && Overlay.overlay.visible) && !archive.visible
+                 && (!window.activeFocusItem || window.activeFocusItem.cursorPosition === undefined
+                     || window.activeFocusItem.readOnly === true)
+        onActivated: profiles.showFilters()
+    }
+
     header: ToolBar {
         RowLayout {
             anchors.fill: parent
@@ -262,6 +271,31 @@ ApplicationWindow {
                 onClicked: backend.request("disconnect")
             }
             Item { Layout.fillWidth: true }
+            ToolButton {
+                text: profiles.filterCount ? qsTr("Filters (%1)").arg(profiles.filterCount) : qsTr("Filters")
+                icon.name: "view-filter"
+                display: profiles.filterCount ? AbstractButton.TextBesideIcon : AbstractButton.IconOnly
+                checkable: true
+                checked: profiles.filtersVisible
+                onClicked: {
+                    if (profiles.filtersVisible) profiles.hideFilters()
+                    else profiles.showFilters()
+                    checked = Qt.binding(() => profiles.filtersVisible)
+                }
+                ToolTip.visible: hovered
+                ToolTip.text: profiles.filtersVisible
+                    ? qsTr("Hide filters (Esc). Applied filters stay active.")
+                    : qsTr("Show column filters (/)")
+            }
+            ToolButton {
+                visible: profiles.filtersVisible && profiles.filterCount > 0
+                text: qsTr("Clear Filters")
+                icon.name: "edit-clear"
+                display: AbstractButton.IconOnly
+                onClicked: profiles.clearFilters()
+                ToolTip.visible: hovered
+                ToolTip.text: text
+            }
             ToolButton {
                 text: qsTr("Routing")
                 icon.name: "network-vpn"

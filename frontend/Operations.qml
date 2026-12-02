@@ -67,6 +67,12 @@ ColumnLayout {
                      .arg(coverage.attempted).arg(coverage.total).arg(coverage.confirmed)
                      .arg(coverage.stop ? " · " + phaseText(coverage.stop) : "")
             }
+            // The connection's live health already reports verification results.
+            // A durable operation message would outlive the session's next check.
+            if (previous.phase === "verifying" || update.command === "verify") {
+                settled(update)
+                return
+            }
             if (update.phase === "failed") {
                 if (!coverage) recent = ""
                 problem(qsTr("%1 · %2").arg(update.label || phaseText(previous.phase))
@@ -92,7 +98,7 @@ ColumnLayout {
         if (data.remaining) problem(data.remaining)
         const operations = data.operations || (data.operation ? [data.operation] : [])
         for (const id of operations) {
-            if (!finished[id]) observe({operation: id, label: operationLabel(command)})
+            if (!finished[id]) observe({operation: id, label: operationLabel(command), command: command})
         }
     }
 

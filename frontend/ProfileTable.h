@@ -28,6 +28,7 @@ public:
 
     Q_INVOKABLE void cycleSort(int column);
     Q_INVOKABLE void filter(int column, const QString &text);
+    Q_INVOKABLE void clearFilters();
     Q_INVOKABLE QString keyAt(int row) const;
     Q_INVOKABLE int indexOf(const QString &key) const;
     Q_INVOKABLE QString groupAt(int row) const;
