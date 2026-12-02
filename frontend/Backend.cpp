@@ -124,6 +124,7 @@ void Backend::handle(const QJsonObject &message)
         m_deadline.stop();
         m_ready = true;
         m_proxy = message.value("proxy").toString();
+        m_capabilities = message.value("capabilities").toObject().toVariantMap();
         requestSnapshot();
         emit readyChanged();
         return;
@@ -176,6 +177,7 @@ void Backend::loseBackend(const QString &message)
     m_lost = true;
     m_ready = false;
     m_proxy.clear();
+    m_capabilities.clear();
     m_requests.clear();
     m_snapshotTimer.stop();
     setConnection({});

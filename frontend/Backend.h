@@ -14,6 +14,7 @@ class Backend final : public QObject
     Q_PROPERTY(QVariantMap state READ state NOTIFY stateChanged)
     Q_PROPERTY(QVariantMap connection READ connection NOTIFY connectionChanged)
     Q_PROPERTY(QString proxy READ proxy NOTIFY readyChanged)
+    Q_PROPERTY(QVariantMap capabilities READ capabilities NOTIFY readyChanged)
 
 public:
     explicit Backend(QObject *parent = nullptr);
@@ -23,6 +24,7 @@ public:
     QVariantMap state() const { return m_state; }
     QVariantMap connection() const { return m_connection; }
     QString proxy() const { return m_proxy; }
+    QVariantMap capabilities() const { return m_capabilities; }
 
     Q_INVOKABLE int request(const QString &command, const QVariantMap &fields = {});
     Q_INVOKABLE void shutdown(bool restart);
@@ -61,6 +63,7 @@ private:
     QVariantMap m_state;
     QVariantMap m_connection;
     QString m_proxy;
+    QVariantMap m_capabilities;
     int m_serial = 0;
     int m_snapshot = 0;
     bool m_snapshotDirty = false;
