@@ -50,6 +50,8 @@ Use one bounded queue with separate limits for lightweight requests and body tra
 
 Stream provisional results tagged with the run and network generation. On completion, atomically publish this run's measured results and coverage. On cancellation, immediately accept the next command, retain the previous committed results, and clean up only the canceled run's resources. Keep successful measurements, adaptive deferrals, timeouts, invalid responses and untested profiles distinguishable.
 
+If a shared prerequisite fails, report one run-level diagnostic identifying the failed stage and known cause. Preserve unaffected confirmed results and mark remaining candidates untested. A broken test runner, missing core, or loss of the host network must never produce a list of failed servers.
+
 The initial limits and stopping rule are tuning hypotheses. Calibrate them against repeated Deep Scans on the same candidate sets. Include stable 300 Mbps, variable tethering, cold starts, high-latency fast servers, and large sets with many unreachable entries. Measure time and bytes to the first confirmed fast profile, the gap to the best confirmed Deep Scan result, and how frequently fast mode misses all of the Deep Scan leaders. Tune for those outcomes together.
 
 Waterdisco supplies the two search orders and the idea of early elimination. Its download deadline can shrink to four times the fastest header response even when the body is progressing well. The independent phase budgets above address that failure. [Waterdisco scheduler](https://github.com/mipselqq/waterdisco/blob/5273bdb4384bccc7778818da537a9f7922638595/src/ui/mainWindow/TestRunner.cpp#L755-L865) · [Waterdisco deadlines](https://github.com/mipselqq/waterdisco/blob/5273bdb4384bccc7778818da537a9f7922638595/core/internal/probe/fallshort.go#L26-L67)
@@ -60,6 +62,7 @@ Use a controlled endpoint or scripted adapter, a controllable clock, and a fixed
 
 | Scenario | Expected observation |
 |---|---|
+| Simulate a missing core before a batch starts, then repeat with the test runner crashing after one confirmed candidate. | The UI reports the actual setup or runner error. No untested candidate becomes a failed server. The confirmed result continues to be attributable to its own measurement. |
 | Stream user traffic through active server A while measuring candidate B, then cancel the scan. Repeat in local proxy and TUN modes. | Test transport reaches B directly from the host, and the HTTPS measurement exits through B. User traffic continues through A. Canceling the scan releases only test resources. |
 | Block ICMP while the test endpoint accepts a valid HTTPS GET through the candidate. Then allow ICMP and make the endpoint reject GET. | Connection testing succeeds only in the first case. The endpoint observes GET in both cases. The second case yields no successful timing. |
 | One candidate responds promptly while other header probes remain pending | Ordinary Speedtest starts with a body sample. By Connection Time can start sampling the successful candidate before the last header probe finishes. |
