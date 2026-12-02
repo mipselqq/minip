@@ -247,25 +247,19 @@ Item {
             ScrollBar.vertical: ScrollBar { policy: ScrollBar.AsNeeded }
             delegate: ItemDelegate {
                 id: groupItem
+                required property int index
                 required property var modelData
                 width: sidebar.width
                 height: sidebar.rowHeight
                 bottomPadding: topPadding
                 text: modelData.name
                 highlighted: view.sidebarGroup === modelData.id
-                readonly property color selection: Colors.selectionSurface(palette.base, palette.highlight)
+                palette.base: sidebarMetrics.palette.window
                 icon.name: modelData.managed_by ? "folder-download" : "folder"
                 onClicked: view.groupClicked(modelData.id)
                 Keys.onMenuPressed: view.groupMenu(modelData.id)
                 ToolTip.visible: hovered && groupLabel.truncated
                 ToolTip.text: text
-                background: Rectangle {
-                    color: groupItem.highlighted ? groupItem.selection : groupItem.hovered
-                        ? Colors.blend(groupItem.palette.window, groupItem.palette.highlight, 0.10)
-                        : "transparent"
-                    border.color: groupItem.palette.highlight
-                    border.width: groupItem.visualFocus ? 1 : 0
-                }
                 contentItem: Label {
                     id: groupLabel
                     text: groupItem.text
@@ -273,9 +267,24 @@ Item {
                     textFormat: Text.PlainText
                     elide: Text.ElideRight
                     verticalAlignment: Text.AlignVCenter
-                    color: groupItem.highlighted
-                        ? Colors.selectionText(palette.text, groupItem.selection, palette.highlightedText)
-                        : palette.text
+                    color: groupItem.highlighted && groupItem.visualFocus ? palette.highlightedText : palette.text
+                }
+                Binding {
+                    // Keep the sidebar selection subdued while retaining the style's shape.
+                    target: groupItem.background
+                    property: "opacity"
+                    value: 0.24
+                    when: !!groupItem.background && groupItem.highlighted && !groupItem.visualFocus
+                }
+                ToolSeparator {
+                    orientation: Qt.Horizontal
+                    anchors.bottom: parent.bottom
+                    anchors.left: parent.left
+                    anchors.right: parent.right
+                    anchors.leftMargin: groupItem.leftPadding
+                    anchors.rightMargin: groupItem.rightPadding
+                    verticalPadding: 0
+                    visible: groupItem.index + 1 < sidebar.count
                 }
                 TapHandler {
                     acceptedButtons: Qt.RightButton
