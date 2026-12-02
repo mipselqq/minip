@@ -45,6 +45,7 @@ state = dict(revision=1, connection=conn, groups=groups, profiles=profiles,
 core_subscriptions = 0
 snapshots = 0
 background_batches = 0
+expanded_connections = False
 
 
 def core_entry(sequence, severity, message, source="active", instance="0a1b2c3d-test"):
@@ -117,13 +118,20 @@ for line in sys.stdin:
             assert "after" not in msg
             core_batch([late], 5, dropped=3)
         reply(msg)
+    elif cmd == "test_more_connections":
+        expanded_connections = True
+        reply(msg)
     elif cmd == "session_traffic":
         active = conn.get("active")
+        connections = [{"id": 1, "destination": "example.invalid:443", "route": "proxy", "transport": "tcp",
+                        "rx": 13024, "tx": 913},
+                       {"id": 2, "destination": "peer.invalid:80", "route": "direct", "transport": "tcp"}]
+        if expanded_connections:
+            connections.extend({"id": i, "destination": "example.invalid:443", "route": "proxy"}
+                               for i in range(3, 35))
         reply(msg, {
             "session": active["session"],
-            "connections": [{"id": 1, "destination": "example.invalid:443", "route": "proxy", "transport": "tcp",
-                             "rx": 13024, "tx": 913},
-                            {"id": 2, "destination": "peer.invalid:80", "route": "direct", "transport": "tcp"}],
+            "connections": connections,
             "proxy": {"ip": "192.0.2.1", "rx": 25600, "tx": 6144, "peak_rx_mbps": 7.5}
         } if active else None)
     elif cmd == "verify":
@@ -133,6 +141,15 @@ for line in sys.stdin:
         event("connection", connection=conn)
         op(20, "failed", failure=failure)
         reply(msg, {"operation": 20})
+    elif cmd == "test_rechecking":
+        conn["active"]["checking"] = True
+        event("connection", connection=conn)
+        reply(msg)
+    elif cmd == "test_profile_failure":
+        failure = dict(scope="profile", stage="get_headers", cause="timeout", message="Controlled profile GET timeout")
+        conn["active"].update(checking=False, health=dict(state="verification_failed", failure=failure))
+        event("connection", connection=conn)
+        reply(msg)
     elif cmd == "test_verified":
         conn["active"].update(checking=False, health=dict(state="connected",
             result=dict(ip="192.0.2.1", headers_us=5000)))

@@ -6,6 +6,10 @@ Pane {
     id: drawer
     objectName: "connectionDrawer"
     property bool activeWindow: false
+    property alias operations: operationsPane
+    property string diagnostic: ""
+    signal dismissDiagnostic()
+    signal authorizeTun()
     readonly property var active: backend.connection.active || ({})
     readonly property var session: active.session
     readonly property bool supported: !!backend.capabilities.session_traffic
@@ -196,115 +200,188 @@ Pane {
             Layout.fillHeight: true
             currentIndex: tabs.currentIndex
 
-            RowLayout {
-                spacing: 8
+            ColumnLayout {
+                spacing: 4
 
-                ColumnLayout {
+                RowLayout {
                     Layout.fillWidth: true
-                    Layout.fillHeight: true
-                    spacing: 0
-
-                    RowLayout {
+                    Label {
+                        objectName: "connectionStatus"
                         Layout.fillWidth: true
-                        Label { text: qsTr("Destination"); Layout.fillWidth: true }
-                        Label { text: qsTr("Route"); Layout.preferredWidth: 64 }
-                        Label { text: qsTr("Protocol"); visible: drawer.wide; Layout.preferredWidth: 65 }
-                        Label { text: qsTr("Received"); Layout.preferredWidth: 68; horizontalAlignment: Text.AlignRight }
-                        Label { text: qsTr("Sent"); Layout.preferredWidth: 68; horizontalAlignment: Text.AlignRight }
+                        text: {
+                            const cleanup = backend.connection.cleanup
+                            const failure = backend.connection.failure
+                            const detail = failure && backend.connection.phase === "active"
+                                ? desktop.explain(failure) : ""
+                            return desktop.status + (detail ? " · " + detail : "") + (cleanup
+                                ? qsTr(" · Releasing previous sessions (%1)").arg(cleanup) : "")
+                        }
+                        textFormat: Text.PlainText
+                        elide: Text.ElideRight
+                        ToolTip.visible: statusHover.hovered
+                        ToolTip.delay: 450
+                        ToolTip.text: {
+                            const actual = backend.connection.failure
+                            return actual && backend.connection.phase === "active"
+                                ? [desktop.healthTip, desktop.explain(actual)].filter(Boolean).join("\n")
+                                : desktop.healthTip
+                        }
+                        HoverHandler { id: statusHover }
                     }
-
-                    ListView {
-                        id: connections
-                        objectName: "connectionRows"
-                        Layout.fillWidth: true
-                        Layout.fillHeight: true
-                        clip: true
-                        reuseItems: true
-                        boundsBehavior: Flickable.StopAtBounds
-                        model: connectionModel
-                        ScrollBar.vertical: ScrollBar { policy: ScrollBar.AsNeeded }
-
-                        delegate: Rectangle {
-                            id: entry
-                            required property int index
-                            required property string destination
-                            required property string route
-                            required property string transport
-                            required property real rx
-                            required property real tx
-                            width: connections.width
-                            height: Math.max(24, row.implicitHeight + 4)
-                            color: index % 2 ? drawer.palette.alternateBase : drawer.palette.base
-                            RowLayout {
-                                id: row
-                                anchors.fill: parent
-                                Label {
-                                    Layout.fillWidth: true
-                                    text: entry.destination || "—"
-                                    textFormat: Text.PlainText
-                                    elide: Text.ElideRight
-                                    ToolTip.visible: destinationHover.hovered && truncated
-                                    ToolTip.text: text
-                                    HoverHandler { id: destinationHover }
-                                }
-                                Label {
-                                    Layout.preferredWidth: 64
-                                    text: entry.route === "proxy" ? qsTr("Proxy")
-                                        : entry.route === "direct" ? qsTr("Direct") : "—"
-                                }
-                                Label {
-                                    Layout.preferredWidth: 65
-                                    visible: drawer.wide
-                                    text: entry.transport ? entry.transport.toUpperCase() : "—"
-                                    textFormat: Text.PlainText
-                                }
-                                Label {
-                                    Layout.preferredWidth: 68
-                                    text: drawer.sized(entry.rx)
-                                    horizontalAlignment: Text.AlignRight
-                                }
-                                Label {
-                                    Layout.preferredWidth: 68
-                                    text: drawer.sized(entry.tx)
-                                    horizontalAlignment: Text.AlignRight
-                                }
-                            }
-                        }
-
-                        Label {
-                            visible: !connections.count
-                            anchors.centerIn: parent
-                            width: Math.max(0, parent.width - 16)
-                            wrapMode: Text.Wrap
-                            horizontalAlignment: Text.AlignHCenter
-                            textFormat: Text.PlainText
-                            text: !drawer.session ? qsTr("No active session.")
-                                : drawer.problem ? drawer.problem
-                                : !drawer.supported ? qsTr("This backend does not report individual connections.")
-                                : drawer.sample.session === undefined ? qsTr("Waiting for connection details…")
-                                : !drawer.sample.connections ? qsTr("The connection list is unavailable for this session.")
-                                : qsTr("No open connections.")
-                        }
+                    Label {
+                        objectName: "listenerAddress"
+                        visible: backend.ready && backend.proxy !== ""
+                        text: qsTr("Local proxy %1").arg(backend.proxy)
+                        textFormat: Text.PlainText
+                    }
+                    ToolButton {
+                        objectName: "authorizeTun"
+                        text: qsTr("Authorize TUN…")
+                        visible: backend.connection.failure?.cause === "authorization_required"
+                        onClicked: drawer.authorizeTun()
                     }
                 }
 
-                ScrollView {
-                    Layout.preferredWidth: Math.min(215, drawer.availableWidth * 0.38)
+                RowLayout {
+                    Layout.fillWidth: true
+                    visible: drawer.diagnostic !== ""
+                    Label {
+                        objectName: "connectionDiagnostic"
+                        Layout.fillWidth: true
+                        text: drawer.diagnostic
+                        textFormat: Text.PlainText
+                        wrapMode: Text.Wrap
+                        maximumLineCount: 2
+                        elide: Text.ElideRight
+                        ToolTip.visible: truncated && diagnosticHover.hovered
+                        ToolTip.text: text
+                        HoverHandler { id: diagnosticHover }
+                    }
+                    ToolButton {
+                        text: qsTr("Dismiss")
+                        onClicked: drawer.dismissDiagnostic()
+                    }
+                }
+
+                Operations {
+                    id: operationsPane
+                    objectName: "operations"
+                    foreground: drawer.activeWindow
+                    Layout.fillWidth: true
+                }
+
+                RowLayout {
+                    Layout.fillWidth: true
                     Layout.fillHeight: true
-                    clip: true
-                    contentWidth: availableWidth
-                    ScrollBar.horizontal.policy: ScrollBar.AlwaysOff
+                    spacing: 8
 
                     ColumnLayout {
-                        width: parent.width
-                        Stats {
-                            title: qsTr("Proxy")
-                            counters: drawer.sample.proxy || ({})
-                            address: counters.ip || drawer.active.health?.result?.ip || ""
+                        Layout.fillWidth: true
+                        Layout.fillHeight: true
+                        spacing: 0
+
+                        RowLayout {
+                            Layout.fillWidth: true
+                            Label { text: qsTr("Destination"); Layout.fillWidth: true }
+                            Label { text: qsTr("Route"); Layout.preferredWidth: 64 }
+                            Label { text: qsTr("Protocol"); visible: drawer.wide; Layout.preferredWidth: 65 }
+                            Label { text: qsTr("Received"); Layout.preferredWidth: 68; horizontalAlignment: Text.AlignRight }
+                            Label { text: qsTr("Sent"); Layout.preferredWidth: 68; horizontalAlignment: Text.AlignRight }
                         }
-                        Stats {
-                            title: qsTr("Host")
-                            counters: drawer.sample.host || ({})
+
+                        PixelListView {
+                            id: connections
+                            objectName: "connectionRows"
+                            Layout.fillWidth: true
+                            Layout.fillHeight: true
+                            clip: true
+                            reuseItems: true
+                            model: connectionModel
+                            ScrollBar.vertical: ScrollBar { policy: ScrollBar.AsNeeded }
+
+                            delegate: Rectangle {
+                                id: entry
+                                required property int index
+                                required property string destination
+                                required property string route
+                                required property string transport
+                                required property real rx
+                                required property real tx
+                                width: connections.width
+                                height: Math.max(24, row.implicitHeight + 4)
+                                color: index % 2 ? drawer.palette.alternateBase : drawer.palette.base
+                                RowLayout {
+                                    id: row
+                                    anchors.fill: parent
+                                    Label {
+                                        Layout.fillWidth: true
+                                        text: entry.destination || "—"
+                                        textFormat: Text.PlainText
+                                        elide: Text.ElideRight
+                                        ToolTip.visible: destinationHover.hovered && truncated
+                                        ToolTip.text: text
+                                        HoverHandler { id: destinationHover }
+                                    }
+                                    Label {
+                                        Layout.preferredWidth: 64
+                                        text: entry.route === "proxy" ? qsTr("Proxy")
+                                            : entry.route === "direct" ? qsTr("Direct") : "—"
+                                    }
+                                    Label {
+                                        Layout.preferredWidth: 65
+                                        visible: drawer.wide
+                                        text: entry.transport ? entry.transport.toUpperCase() : "—"
+                                        textFormat: Text.PlainText
+                                    }
+                                    Label {
+                                        Layout.preferredWidth: 68
+                                        text: drawer.sized(entry.rx)
+                                        horizontalAlignment: Text.AlignRight
+                                    }
+                                    Label {
+                                        Layout.preferredWidth: 68
+                                        text: drawer.sized(entry.tx)
+                                        horizontalAlignment: Text.AlignRight
+                                    }
+                                }
+                            }
+
+                            Label {
+                                visible: !connections.count
+                                anchors.centerIn: parent
+                                width: Math.max(0, parent.width - 16)
+                                wrapMode: Text.Wrap
+                                horizontalAlignment: Text.AlignHCenter
+                                textFormat: Text.PlainText
+                                text: !drawer.session ? qsTr("No active session.")
+                                    : drawer.problem ? drawer.problem
+                                    : !drawer.supported ? qsTr("This backend does not report individual connections.")
+                                    : drawer.sample.session === undefined ? qsTr("Waiting for connection details…")
+                                    : !drawer.sample.connections ? qsTr("The connection list is unavailable for this session.")
+                                    : qsTr("No open connections.")
+                            }
+                        }
+                    }
+
+                    ScrollView {
+                        Layout.preferredWidth: Math.min(215, drawer.availableWidth * 0.38)
+                        Layout.fillHeight: true
+                        clip: true
+                        contentWidth: availableWidth
+                        ScrollBar.horizontal.policy: ScrollBar.AlwaysOff
+
+                        ColumnLayout {
+                            width: parent.width
+                            Stats {
+                                objectName: "proxySessionStats"
+                                title: qsTr("Proxy")
+                                counters: drawer.sample.proxy || ({})
+                                address: counters.ip || drawer.active.health?.result?.ip || ""
+                            }
+                            Stats {
+                                title: qsTr("Host")
+                                counters: drawer.sample.host || ({})
+                            }
                         }
                     }
                 }
