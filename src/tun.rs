@@ -141,6 +141,10 @@ impl Tun {
         Ok(owner)
     }
 
+    pub fn stopped(&self) -> bool {
+        self.stop.is_cancelled() || self.done.borrow().is_some()
+    }
+
     pub fn death(&self) -> watch::Receiver<Option<Failure>> {
         self.done.clone()
     }
@@ -213,6 +217,15 @@ pub async fn helper() -> Result<()> {
                 .bytes()
                 .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b'.')),
         "invalid network path"
+    );
+    ensure!(
+        std::process::Command::new(IP)
+            .args(["link", "show", "dev", &setup.interface])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()?
+            .success(),
+        "physical interface disappeared"
     );
     let run_lock = OpenOptions::new()
         .read(true)
@@ -515,6 +528,8 @@ mod tests {
         command(&["link", "set", "lo", "up"]);
         command(&["link", "add", "physical", "type", "dummy"]);
         command(&["link", "set", "physical", "up"]);
+        command(&["addr", "add", "203.0.113.1/24", "dev", "physical"]);
+
         let socks = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = socks.local_addr().unwrap().port();
         let server = tokio::spawn(async move {
@@ -573,6 +588,13 @@ mod tests {
         })
         .await
         .unwrap();
+        let route = std::process::Command::new(IP)
+            .args(["-j", "route", "get", "203.0.113.42", "oif", "physical"])
+            .output()
+            .unwrap();
+        assert!(route.status.success());
+        let reply: Value = serde_json::from_slice(&route.stdout).unwrap();
+        assert_eq!(reply[0]["dev"], "physical");
         let client = crate::http::client(None, None).unwrap();
         let response = tokio::time::timeout(
             Duration::from_secs(4),

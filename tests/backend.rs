@@ -114,6 +114,62 @@ async fn frontend_protocol_with_real_core_and_local_https() {
     })
     .await;
     assert!(fixture.probes.load(Ordering::Relaxed) >= 2);
+
+    fixture.delay_list.store(false, Ordering::Relaxed);
+    let managed = resumed["profiles"][1]["id"].clone();
+    let switched = wire
+        .command(json!({"command":"connect","profile":managed,"mode":"proxy"}))
+        .await["operation"]
+        .as_u64()
+        .unwrap();
+    assert_eq!(wire.operation(switched).await["phase"], "completed");
+    wire.wait(|event| {
+        event["event"] == "connection"
+            && event["connection"]["active"]["profile"] == managed
+            && event["connection"]["active"]["health"]["state"] == "connected"
+    })
+    .await;
+    fixture.empty_list.store(true, Ordering::Relaxed);
+    let refresh = wire
+        .command(json!({"command":"refresh","source":source}))
+        .await["operation"]
+        .as_u64()
+        .unwrap();
+    assert_eq!(wire.operation(refresh).await["phase"], "completed");
+    let missing = wire.command(json!({"command":"snapshot"})).await;
+    assert_eq!(missing["profiles"][1]["missing"], true);
+    assert_eq!(missing["connection"]["active"]["profile"], managed);
+    assert_eq!(
+        missing["connection"]["active"]["health"]["state"],
+        "connected"
+    );
+
+    fixture.probe_status.store(503, Ordering::Relaxed);
+    let check = wire.command(json!({"command":"verify"})).await["operation"]
+        .as_u64()
+        .unwrap();
+    let check = wire.operation(check).await;
+    assert_eq!(check["failure"]["scope"], "service");
+    let shared = wire.command(json!({"command":"snapshot"})).await;
+    assert_eq!(shared["connection"]["active"]["profile"], managed);
+
+    fixture.probe_status.store(403, Ordering::Relaxed);
+    let check = wire.command(json!({"command":"verify"})).await["operation"]
+        .as_u64()
+        .unwrap();
+    let check = wire.operation(check).await;
+    assert_eq!(check["failure"]["scope"], "profile");
+    let note = wire.wait(|event| event["event"] == "notification").await;
+    assert_eq!(note["profile"], managed);
+    assert_eq!(note["replacement"]["id"], profile);
+    fixture.probe_status.store(200, Ordering::Relaxed);
+    wire.wait(|event| {
+        event["event"] == "connection"
+            && event["connection"]["active"]["profile"] == profile
+            && event["connection"]["active"]["health"]["state"] == "connected"
+    })
+    .await;
+
     wire.command(json!({"command":"disconnect"})).await;
     wire.command(json!({"command":"quit"})).await;
     assert!(
@@ -215,6 +271,8 @@ struct Fixture {
     probes: Arc<AtomicUsize>,
     lists: Arc<AtomicUsize>,
     delay_list: Arc<AtomicBool>,
+    empty_list: Arc<AtomicBool>,
+    probe_status: Arc<AtomicUsize>,
 }
 
 impl Fixture {
@@ -235,12 +293,16 @@ impl Fixture {
             probes: Arc::default(),
             lists: Arc::default(),
             delay_list: Arc::default(),
+            empty_list: Arc::default(),
+            probe_status: Arc::new(AtomicUsize::new(200)),
         };
         let (probes, lists, delay_list) = (
             fixture.probes.clone(),
             fixture.lists.clone(),
             fixture.delay_list.clone(),
         );
+        let empty_list = fixture.empty_list.clone();
+        let probe_status = fixture.probe_status.clone();
         tokio::spawn(async move {
             while let Ok((socket, _)) = https.accept().await {
                 let (accept, probes, lists, delay_list, profile) = (
@@ -250,6 +312,8 @@ impl Fixture {
                     delay_list.clone(),
                     profile.clone(),
                 );
+                let empty_list = empty_list.clone();
+                let probe_status = probe_status.clone();
                 tokio::spawn(async move {
                     let mut socket = accept.accept(socket).await.unwrap();
                     let mut request = Vec::new();
@@ -260,7 +324,9 @@ impl Fixture {
                     let mut parts = request.split_whitespace();
                     assert_eq!(parts.next(), Some("GET"));
                     let target = parts.next().unwrap();
+                    let mut status = 200;
                     let bytes = if target == "/probe" {
+                        status = probe_status.load(Ordering::Relaxed);
                         probes.fetch_add(1, Ordering::Relaxed);
                         b"192.0.2.17".to_vec()
                     } else if target == "/list" {
@@ -271,7 +337,11 @@ impl Fixture {
                             let _ = socket.read(&mut eof).await;
                             return;
                         }
-                        profile.into_bytes()
+                        if empty_list.load(Ordering::Relaxed) {
+                            b"[]".to_vec()
+                        } else {
+                            profile.into_bytes()
+                        }
                     } else {
                         let count = target
                             .strip_prefix("/download?bytes=")
@@ -281,7 +351,7 @@ impl Fixture {
                         assert!(count <= 8_000_000);
                         vec![b'x'; count]
                     };
-                    let _ = socket.write_all(format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",bytes.len()).as_bytes()).await;
+                    let _ = socket.write_all(format!("HTTP/1.1 {status} Status\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",bytes.len()).as_bytes()).await;
                     let _ = socket.write_all(&bytes).await;
                     let _ = socket.shutdown().await;
                 });

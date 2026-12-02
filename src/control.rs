@@ -126,6 +126,16 @@ struct Active {
     traffic: Arc<Traffic>,
 }
 
+impl Active {
+    fn usable(&self) -> bool {
+        !self.session.stopped()
+            && self
+                .capture
+                .as_ref()
+                .is_none_or(|capture| !capture.stopped())
+    }
+}
+
 struct Task {
     id: u64,
     handle: JoinHandle<()>,
@@ -161,6 +171,7 @@ enum Completion {
         session: u64,
         network: u64,
         revision: u64,
+        completed_at: Instant,
         result: Result<Verified, Failure>,
     },
     Fetched {
@@ -168,7 +179,7 @@ enum Completion {
         epoch: Option<u64>,
         result: Result<(Import, Option<u64>), Failure>,
     },
-    ArchivePreview(u64, Result<State>),
+    ArchivePreview(u64, Result<Box<State>>),
     Exported(u64, PathBuf, Result<tempfile::NamedTempFile>),
 }
 
@@ -199,6 +210,7 @@ pub struct Control {
     health_by_profile: HashMap<Id, bool>,
     closing: usize,
     closing_tun: usize,
+    capture_cleanup: Option<watch::Receiver<Option<Failure>>>,
     cleanup: mpsc::UnboundedSender<bool>,
     cleaned: mpsc::UnboundedReceiver<bool>,
 }
@@ -240,6 +252,7 @@ impl Control {
             health_by_profile: HashMap::new(),
             closing: 0,
             closing_tun: 0,
+            capture_cleanup: None,
             cleanup,
             cleaned,
         }
@@ -286,7 +299,10 @@ impl Control {
                 Some(completion) = self.rx.recv() => self.complete(completion).await,
                 Some(tun) = self.cleaned.recv() => {
                     self.closing -= 1;
-                    if tun { self.closing_tun -= 1; }
+                    if tun {
+                        self.closing_tun -= 1;
+                        if self.closing_tun == 0 { self.capture_cleanup = None; }
+                    }
                     self.connection().await;
                 }
                 _ = deadline(self.next_check) => self.start_check().await,
@@ -345,7 +361,7 @@ impl Control {
     }
 
     fn connection_json(&self) -> Value {
-        let active = self.active.as_ref().filter(|active| !active.session.stopped()).map(|active| {
+        let active = self.active.as_ref().filter(|active| active.usable()).map(|active| {
             let until = self.next_check.map(|when| when.saturating_duration_since(Instant::now()).as_millis());
             json!({"session":active.epoch,"profile":active.profile,"core":active.session.core,"mode":active.mode,
                 "routing":active.routing,"health":active.health,"checking":self.checking.is_some(),"check_in_ms":until,
@@ -353,7 +369,7 @@ impl Control {
         });
         let phase = if self.transition.is_some() {
             "starting"
-        } else if self.active.is_some() {
+        } else if active.is_some() {
             "active"
         } else if self.store.state.intent.requested && !self.network.online() {
             "waiting_for_network"
@@ -747,8 +763,10 @@ impl Control {
             && !self
                 .active
                 .as_ref()
-                .is_some_and(|active| active.capture.is_some());
+                .and_then(|active| active.capture.as_ref())
+                .is_some_and(|capture| !capture.stopped());
         let proxy = self.proxy.endpoint;
+        let capture_cleanup = self.capture_cleanup.clone();
         if need_capture {
             self.stop_scan(Failure::new(
                 Scope::Network,
@@ -772,6 +790,13 @@ impl Control {
                     )
                     .await?;
                 let capture = if need_capture {
+                    if let Some(mut cleanup) = capture_cleanup {
+                        let _ = tokio::time::timeout(
+                            Duration::from_secs(4),
+                            cleanup.wait_for(Option::is_some),
+                        )
+                        .await;
+                    }
                     let _ = tx.send(Completion::AuthorizingTun(id)).await;
                     let interface = interface.expect("online interface");
                     Some(Tun::start(proxy, interface).await?)
@@ -810,8 +835,7 @@ impl Control {
             && self.active.is_none()
             && self.transition.is_none()
             && self.network.online()
-        {
-            if let Err(error) = self
+            && let Err(error) = self
                 .launch(
                     self.store.state.intent.clone(),
                     None,
@@ -819,10 +843,9 @@ impl Control {
                     false,
                 )
                 .await
-            {
-                self.schedule_recovery(operation_failure(Stage::Setup, error.to_string()));
-                self.connection().await;
-            }
+        {
+            self.schedule_recovery(operation_failure(Stage::Setup, error.to_string()));
+            self.connection().await;
         }
     }
 
@@ -884,6 +907,7 @@ impl Control {
         if let Some(mut active) = self.active.take() {
             if let Some(capture) = active.capture.take() {
                 let ended = capture.death();
+                self.capture_cleanup = Some(ended.clone());
                 drop(capture);
                 self.track_cleanup(ended, true);
             }
@@ -983,7 +1007,9 @@ impl Control {
 
     async fn start_check(&mut self) {
         self.next_check = None;
-        let Some(active) = &self.active else { return };
+        let Some(active) = self.active.as_ref().filter(|active| active.usable()) else {
+            return;
+        };
         let session = active.epoch;
         let addr = active.session.gateway;
         let probes = self.store.state.settings.probes.clone();
@@ -1001,6 +1027,7 @@ impl Control {
                         session,
                         network,
                         revision,
+                        completed_at: Instant::now(),
                         result,
                     })
                     .await;
@@ -1015,6 +1042,7 @@ impl Control {
         session: u64,
         network: u64,
         revision: u64,
+        completed_at: Instant,
         result: Result<Verified, Failure>,
     ) {
         let Some(active) = &mut self.active else {
@@ -1023,7 +1051,7 @@ impl Control {
         if self.checking.as_ref().is_none_or(|task| task.id != check)
             || active.epoch != session
             || network != self.network.generation
-            || active.session.stopped()
+            || !active.usable()
         {
             return;
         }
@@ -1053,7 +1081,7 @@ impl Control {
         if passed || profile_failure {
             self.health_by_profile.insert(id.clone(), passed);
         }
-        self.next_check = Some(Instant::now() + retry_delay(active.failures));
+        self.next_check = Some(completed_at + retry_delay(active.failures));
         self.connection().await;
         if let Some(outcome) = outcome {
             self.outcome(check, outcome).await;
@@ -1464,8 +1492,7 @@ impl Control {
                 let destination = path.clone();
                 let result =
                     tokio::task::spawn_blocking(move || state::prepare_write(&destination, &state))
-                        .await
-                        .and_then(Ok);
+                        .await;
                 Completion::Exported(
                     id,
                     path,
@@ -1474,7 +1501,9 @@ impl Control {
                         .and_then(|value| value),
                 )
             } else {
-                let result = tokio::task::spawn_blocking(move || state::read_archive(&path)).await;
+                let result =
+                    tokio::task::spawn_blocking(move || state::read_archive(&path).map(Box::new))
+                        .await;
                 Completion::ArchivePreview(
                     id,
                     result
@@ -1606,7 +1635,18 @@ impl Control {
                 }
                 let pending = self.transition.take().unwrap();
                 let result = match result {
-                    Ok((session, capture)) if !session.stopped() => {
+                    Ok((session, capture))
+                        if !session.stopped()
+                            && (pending.intent.mode != Mode::Tun
+                                || capture
+                                    .as_ref()
+                                    .or_else(|| {
+                                        self.active
+                                            .as_ref()
+                                            .and_then(|active| active.capture.as_ref())
+                                    })
+                                    .is_some_and(|capture| !capture.stopped())) =>
+                    {
                         let mut state = self.store.state.clone();
                         state.intent = pending.intent.clone();
                         state.routing = pending.routing.clone();
@@ -1634,7 +1674,7 @@ impl Control {
                     Err(error) => Err(error),
                 };
                 if let Err(error) = &result {
-                    if self.active.is_some() {
+                    if self.active.is_some() || error.cause == Cause::AuthorizationRequired {
                         if let Some(previous) = pending.previous {
                             let mut state = self.store.state.clone();
                             state.intent = previous;
@@ -1668,9 +1708,10 @@ impl Control {
                 session,
                 network,
                 revision,
+                completed_at,
                 result,
             } => {
-                self.verification(check, session, network, revision, result)
+                self.verification(check, session, network, revision, completed_at, result)
                     .await
             }
             Completion::Fetched {
@@ -1682,9 +1723,11 @@ impl Control {
                     return;
                 };
                 let result = if epoch.is_some()
-                    && !self.active.as_ref().is_some_and(|active| {
-                        Some(active.epoch) == epoch && !active.session.stopped()
-                    }) {
+                    && !self
+                        .active
+                        .as_ref()
+                        .is_some_and(|active| Some(active.epoch) == epoch && active.usable())
+                {
                     Err(Failure::interrupted())
                 } else {
                     match result {
@@ -1709,7 +1752,7 @@ impl Control {
                     let preview = json!({"token":token,"revision":state.revision,"schema":state.schema,
                         "groups":state.groups.len(),"sources":state.sources.len(),"profiles":state.profiles.len(),
                         "credentials":true,"intent":state.intent});
-                    self.preview = Some((token,state));
+                    self.preview = Some((token,*state));
                     preview
                 }).map_err(|error| operation_failure(Stage::Validation,error.to_string()));
                 self.outcome(id, result).await;

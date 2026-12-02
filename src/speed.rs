@@ -8,7 +8,11 @@ use crate::{
     state::{Id, Measurement, ScanCoverage, https_url},
 };
 use serde::Serialize;
-use std::{cmp::Ordering, collections::VecDeque, time::Duration};
+use std::{
+    cmp::Ordering,
+    collections::{HashMap, VecDeque},
+    time::Duration,
+};
 use tokio::{sync::mpsc, task::JoinSet, time::Instant};
 
 const HEADER_BUDGET: Duration = Duration::from_secs(8);
@@ -142,6 +146,7 @@ struct Limits {
     bodies: usize,
     header_rate: Option<f64>,
     body_rate: Option<f64>,
+    next_header_trial: bool,
 }
 
 impl Limits {
@@ -151,11 +156,14 @@ impl Limits {
             bodies: if metered { 1 } else { 2 },
             header_rate: None,
             body_rate: None,
+            next_header_trial: true,
         }
     }
 
     fn observe(&mut self, totals: &Observation, metered: bool) {
-        if totals.header_attempts > 1 {
+        let header_supported = totals.header_attempts > 1;
+        let body_supported = totals.body_attempts > 1 && !metered;
+        if header_supported && (self.next_header_trial || !body_supported) {
             tune(
                 &mut self.headers,
                 &mut self.header_rate,
@@ -163,8 +171,8 @@ impl Limits {
                 totals.header_regressions,
                 10,
             );
-        }
-        if totals.body_attempts > 1 && !metered {
+            self.next_header_trial = false;
+        } else if body_supported {
             tune(
                 &mut self.bodies,
                 &mut self.body_rate,
@@ -172,6 +180,7 @@ impl Limits {
                 totals.body_regressions,
                 4,
             );
+            self.next_header_trial = true;
         }
     }
 }
@@ -235,6 +244,7 @@ pub async fn scan(
         plan,
         progress,
         samples: Vec::new(),
+        finalists: HashMap::new(),
         attempted: 0,
         budget: Budget {
             bytes: u64::MAX,
@@ -251,7 +261,7 @@ pub async fn scan(
             deadline: Some(Instant::now() + FAST_TIME),
         };
     }
-    let result = async {
+    let result: Result<&str, Failure> = async {
         https_url(&run.plan.endpoint).map_err(|_| {
             Failure::new(
                 Scope::Client,
@@ -265,7 +275,11 @@ pub async fn scan(
                 run.plan.runner.require(core)?;
             }
         }
-        run.execute(candidate_order(candidates)).await
+        let reason = run.execute(candidate_order(candidates)).await?;
+        if !run.plan.deep {
+            run.repeat_close_finalists().await?;
+        }
+        Ok(reason)
     }
     .await;
     let result = match result {
@@ -294,6 +308,7 @@ struct Run {
     plan: Plan,
     progress: mpsc::Sender<Progress>,
     samples: Vec<Measurement>,
+    finalists: HashMap<Id, Candidate>,
     attempted: usize,
     budget: Budget,
 }
@@ -320,7 +335,7 @@ impl Run {
             {
                 return Ok("time_budget");
             }
-            let old_best = self.samples.iter().map(estimate).min();
+            let old_leaders = leaders(&self.samples);
             let (mut screened, observation) = self.screen(&mut queue, &limits).await?;
             limits.observe(&observation, self.plan.metered);
             if screened.is_empty()
@@ -331,7 +346,6 @@ impl Run {
             }
             screened
                 .sort_by_key(|(_, result)| (result.is_err(), result.as_ref().ok().map(estimate)));
-            let had_samples = screened.iter().any(|(_, result)| result.is_ok());
             let mut selected = 0;
             let mut retried = false;
             for (candidate, result) in screened {
@@ -348,6 +362,10 @@ impl Run {
                     }
                     match self.measure(&candidate, bytes).await {
                         Ok(measurement) => {
+                            if !self.plan.deep {
+                                self.finalists
+                                    .insert(candidate.id.clone(), candidate.clone());
+                            }
                             self.emit(
                                 &candidate,
                                 Status::Confirmed {
@@ -391,11 +409,12 @@ impl Run {
                     self.emit(&candidate, status).await;
                 }
             }
-            if !self.plan.deep && self.samples.len() >= 3 && had_samples {
-                let improved = match (old_best, self.samples.iter().map(estimate).min()) {
-                    (Some(old), Some(new)) => new.millis() < old.millis() * 0.95,
-                    _ => true,
-                };
+            if !self.plan.deep && self.samples.len() >= 3 {
+                let improved = old_leaders.len() < 3
+                    || leaders(&self.samples)
+                        .iter()
+                        .zip(&old_leaders)
+                        .any(|((_, new), (_, old))| new.millis() < old.millis() * 0.95);
                 no_improvement = if improved { 0 } else { no_improvement + 1 };
                 if no_improvement >= 2 {
                     return Ok("leaders_stable");
@@ -403,6 +422,53 @@ impl Run {
             }
         }
         Ok("exhausted")
+    }
+
+    async fn repeat_close_finalists(&mut self) -> Result<(), Failure> {
+        let leading = leaders(&self.samples);
+        let Some(&(_, best)) = leading.first() else {
+            return Ok(());
+        };
+        let close: Vec<_> = leading
+            .into_iter()
+            .filter(|(_, estimate)| estimate.millis() <= best.millis() * 1.05)
+            .map(|(index, _)| index)
+            .collect();
+        if close.len() < 2 {
+            return Ok(());
+        }
+        let bytes = |index: usize| self.samples[index].bytes;
+        let required = close.iter().map(|&index| bytes(index)).sum::<u64>() * 2;
+        if !self.budget.reserve(required) {
+            return Ok(());
+        }
+        let mut confirmations = HashMap::<usize, Vec<Measurement>>::new();
+        // Alternate the order so a change in network capacity does not consistently favor one finalist.
+        for index in close.iter().rev().chain(&close).copied() {
+            let candidate = &self.finalists[&self.samples[index].profile];
+            match self.measure(candidate, bytes(index)).await {
+                Ok(measurement) => confirmations.entry(index).or_default().push(measurement),
+                Err(failure) if failure.scope == Scope::Profile => {}
+                Err(failure) => return Err(failure),
+            }
+        }
+        for (index, mut samples) in confirmations {
+            if samples.len() == 2 {
+                samples.push(self.samples[index].clone());
+                samples.sort_by_key(estimate);
+                let measurement = samples.swap_remove(1);
+                let candidate = &self.finalists[&measurement.profile];
+                self.emit(
+                    candidate,
+                    Status::Confirmed {
+                        measurement: measurement.clone(),
+                    },
+                )
+                .await;
+                self.samples[index] = measurement;
+            }
+        }
+        Ok(())
     }
 
     async fn screen(
@@ -414,7 +480,8 @@ impl Run {
         let mut information = Observation::default();
         let mut headers = JoinSet::new();
         let mut bodies = JoinSet::new();
-        let mut ready = VecDeque::new();
+        let mut ready = Vec::<(u64, Candidate)>::new();
+        let mut next_slow = false;
         let mut results = Vec::new();
         let width = if self.plan.by_connection_time {
             limits.headers
@@ -445,9 +512,14 @@ impl Run {
         }
         loop {
             while bodies.len() < limits.bodies {
-                let Some(candidate) = ready.pop_front() else {
-                    break;
+                let selected = if next_slow {
+                    ready.iter().enumerate().max_by_key(|(_, entry)| entry.0)
+                } else {
+                    ready.iter().enumerate().min_by_key(|(_, entry)| entry.0)
                 };
+                let Some((index, _)) = selected else { break };
+                let (_, candidate) = ready.swap_remove(index);
+                next_slow = !next_slow;
                 if !self.budget.reserve(SCREEN_BYTES) {
                     self.emit(&candidate, Status::Deferred).await;
                     continue;
@@ -459,9 +531,10 @@ impl Run {
                 Some(completion) = headers.join_next() => {
                     let (candidate, result) = completion.map_err(|_| runner_failure())?;
                     match result {
-                        Ok(_sample) => {
+                        Ok(sample) => {
                             information.headers += 1;
-                            ready.push_back(candidate);
+                            information.header_regressions += usize::from(candidate.history.as_ref().is_some_and(|history| sample.headers_us > history.headers_us.saturating_mul(2)));
+                            ready.push((sample.headers_us,candidate));
                         }
                         Err(error) if error.scope == Scope::Profile => {
                             information.header_regressions += usize::from(candidate.history.is_some());
@@ -475,6 +548,9 @@ impl Run {
                     match &result {
                         Ok(sample) => {
                             information.bytes += sample.bytes;
+                            information.body_regressions += usize::from(candidate.history.as_ref().is_some_and(|history| {
+                                u128::from(sample.body_us) * u128::from(history.bytes) > 2 * u128::from(history.body_us) * u128::from(sample.bytes)
+                            }));
                             self.emit(&candidate, Status::Screening { headers_us:sample.headers_us, body_us:sample.body_us, bytes:sample.bytes }).await;
                         }
                         Err(error) if error.scope == Scope::Profile => information.body_regressions += usize::from(candidate.history.is_some()),
@@ -506,6 +582,17 @@ impl Run {
     async fn measure(&self, candidate: &Candidate, bytes: u64) -> Result<Measurement, Failure> {
         measure(&self.plan, candidate, bytes, self.budget.deadline).await
     }
+}
+
+fn leaders(samples: &[Measurement]) -> Vec<(usize, Estimate)> {
+    let mut ranked: Vec<_> = samples
+        .iter()
+        .enumerate()
+        .map(|(index, sample)| (index, estimate(sample)))
+        .collect();
+    ranked.sort_by_key(|(_, estimate)| *estimate);
+    ranked.truncate(3);
+    ranked
 }
 
 fn confirmation_size(sample: &Measurement) -> u64 {
