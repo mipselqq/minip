@@ -1,0 +1,183 @@
+use crate::{profile::digest, runtime::owned_command};
+use serde::Serialize;
+use serde_json::Value;
+use std::{
+    io,
+    path::{Path, PathBuf},
+    process::Stdio,
+    time::Duration,
+};
+use tokio::{
+    io::{AsyncBufReadExt, BufReader},
+    sync::watch,
+};
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+pub struct Network {
+    pub key: String,
+    pub interface: Option<String>,
+    pub generation: u64,
+    pub suspended: bool,
+}
+
+impl Network {
+    pub fn online(&self) -> bool {
+        !self.suspended && self.interface.is_some()
+    }
+}
+
+pub async fn snapshot() -> Network {
+    let v4 = ip_json(&["-j", "route", "show", "table", "main", "default"]);
+    let v6 = ip_json(&["-j", "-6", "route", "show", "table", "main", "default"]);
+    let addr = ip_json(&["-j", "address", "show", "scope", "global"]);
+    let (v4, v6, addr) = tokio::join!(v4, v6, addr);
+    let route = v4.iter().chain(&v6).find(|route| {
+        route["dev"]
+            .as_str()
+            .is_some_and(|dev| dev != "lo" && !dev.starts_with("miniptun"))
+            && !route["flags"]
+                .as_array()
+                .is_some_and(|flags| flags.iter().any(|flag| flag == "linkdown"))
+    });
+    let interface = route
+        .and_then(|route| route["dev"].as_str())
+        .map(str::to_owned);
+    let path: Vec<_> = v4
+        .iter()
+        .chain(&v6)
+        .filter(|route| route["dev"].as_str() == interface.as_deref())
+        .map(|route| (&route["gateway"], &route["prefsrc"], &route["metric"]))
+        .collect();
+    let addresses: Vec<_> = addr
+        .iter()
+        .filter(|item| item["ifname"].as_str() == interface.as_deref())
+        .flat_map(|item| item["addr_info"].as_array().into_iter().flatten())
+        .filter(|item| item["temporary"] != true)
+        .map(|item| (&item["local"], &item["prefixlen"]))
+        .collect();
+    let machine = std::fs::read_to_string("/etc/machine-id").unwrap_or_default();
+    let key = digest(
+        &serde_json::to_vec(&(machine, &interface, path, addresses)).expect("network identity"),
+    );
+    Network {
+        key,
+        interface,
+        ..Network::default()
+    }
+}
+
+async fn ip_json(args: &[&str]) -> Vec<Value> {
+    let mut command = owned_command(Path::new("/usr/bin/ip"));
+    let result = tokio::time::timeout(
+        Duration::from_secs(2),
+        command.args(args).stderr(Stdio::null()).output(),
+    )
+    .await;
+    result
+        .ok()
+        .and_then(Result::ok)
+        .filter(|output| output.status.success())
+        .and_then(|output| serde_json::from_slice(&output.stdout).ok())
+        .unwrap_or_default()
+}
+
+pub fn monitor(initial: Network) -> (watch::Receiver<Network>, tokio::task::JoinHandle<()>) {
+    let (sender, receiver) = watch::channel(initial);
+    let task = tokio::spawn(async move {
+        let changes = |program: &str, args: &[&str]| {
+            owned_command(Path::new(program))
+                .args(args)
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .spawn()
+                .ok()
+        };
+        let mut ip = changes("/usr/bin/ip", &["monitor", "link", "address", "route"]);
+        let mut sleep = changes(
+            "/usr/bin/busctl",
+            &[
+                "--system",
+                "--match=type='signal',interface='org.freedesktop.login1.Manager',member='PrepareForSleep'",
+                "monitor",
+            ],
+        );
+        let mut ip_lines = ip
+            .as_mut()
+            .and_then(|child| child.stdout.take())
+            .map(|out| BufReader::new(out).lines());
+        let mut sleep_lines = sleep
+            .as_mut()
+            .and_then(|child| child.stdout.take())
+            .map(|out| BufReader::new(out).lines());
+        loop {
+            let change = tokio::select! {
+                line = async { match ip_lines.as_mut() { Some(lines) => lines.next_line().await.ok().flatten(), None => std::future::pending().await } } => {
+                    if line.is_none() { ip_lines = None; }
+                    None
+                }
+                line = async { match sleep_lines.as_mut() { Some(lines) => lines.next_line().await.ok().flatten(), None => std::future::pending().await } } => {
+                    match line.as_deref().map(str::trim) {
+                        Some("BOOLEAN true;") => Some(true),
+                        Some("BOOLEAN false;") => Some(false),
+                        None => { sleep_lines = None; None }
+                        _ => continue,
+                    }
+                }
+                _ = tokio::time::sleep(Duration::from_secs(30)) => None,
+            };
+            let current = sender.borrow().clone();
+            let suspended = change.unwrap_or(current.suspended);
+            if suspended && change.is_none() {
+                continue;
+            }
+            let mut network = if suspended {
+                current.clone()
+            } else {
+                snapshot().await
+            };
+            network.suspended = suspended;
+            if current.suspended != suspended || current.key != network.key {
+                network.generation = current.generation + 1;
+                sender.send_replace(network);
+            }
+        }
+    });
+    (receiver, task)
+}
+
+pub fn state_dir() -> io::Result<PathBuf> {
+    if let Some(path) =
+        std::env::var_os("XDG_STATE_HOME").filter(|path| Path::new(path).is_absolute())
+    {
+        return Ok(PathBuf::from(path).join("minip"));
+    }
+    let home = std::env::var_os("HOME").ok_or_else(|| io::Error::other("HOME is unset"))?;
+    Ok(PathBuf::from(home).join(".local/state/minip"))
+}
+
+pub fn autostart(enabled: bool) -> io::Result<()> {
+    let config = std::env::var_os("XDG_CONFIG_HOME")
+        .filter(|path| Path::new(path).is_absolute())
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".config")))
+        .ok_or_else(|| io::Error::other("configuration directory is unavailable"))?;
+    let dir = config.join("autostart");
+    let path = dir.join("minip.desktop");
+    if enabled {
+        use std::io::Write;
+        std::fs::create_dir_all(&dir)?;
+        let mut entry = tempfile::NamedTempFile::new_in(&dir)?;
+        entry.write_all(
+            b"[Desktop Entry]\nType=Application\nName=minip\nExec=minip --tray\nIcon=minip\n",
+        )?;
+        entry.as_file().sync_all()?;
+        entry.persist(path)?;
+    } else {
+        match std::fs::remove_file(path) {
+            Ok(()) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(())
+}

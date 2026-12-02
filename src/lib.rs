@@ -1,6 +1,10 @@
 pub mod adapter;
+pub mod control;
 pub mod failure;
 pub mod http;
+pub mod platform;
 pub mod profile;
 pub mod routing;
+pub mod runtime;
+pub mod speed;
 pub mod state;
