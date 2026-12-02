@@ -1,0 +1,515 @@
+use serde_json::{Value, json};
+use std::{
+    collections::VecDeque,
+    net::SocketAddr,
+    path::{Path, PathBuf},
+    process::{Command, Stdio},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+    },
+    time::Duration,
+};
+use tokio::{
+    io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader, Lines},
+    net::{TcpListener, TcpStream},
+    process::{Child, ChildStdin, ChildStdout},
+};
+use tokio_rustls::{
+    TlsAcceptor,
+    rustls::{
+        ServerConfig,
+        pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer},
+    },
+};
+
+#[tokio::test]
+async fn frontend_protocol_with_real_core_and_local_https() {
+    let Some(cores) = std::env::var_os("MINIP_TEST_CORE_DIR") else {
+        return;
+    };
+    let temp = tempfile::tempdir().unwrap();
+    let fixture = Fixture::new(temp.path()).await;
+    let mut wire = Wire::open(temp.path(), &cores).await;
+    let group = wire
+        .command(json!({"command":"create_group","name":"Manual"}))
+        .await["group"]
+        .clone();
+    wire.command(json!({"command":"paste","group":group,"text":fixture.profile}))
+        .await;
+    let snapshot = wire.command(json!({"command":"snapshot"})).await;
+    let profile = snapshot["profiles"][0]["id"].clone();
+    let mut settings = snapshot["settings"].clone();
+    settings["probes"] = json!([{"url":fixture.url("/probe"),"expect":{"type":"ip"}}]);
+    settings["speed_endpoint"] = json!(fixture.url("/download"));
+    settings["deep_scan"] = json!(true);
+    wire.command(json!({"command":"apply_settings","settings":settings}))
+        .await;
+    wire.command(json!({"command":"connect","profile":profile,"mode":"proxy"}))
+        .await;
+    let connected = wire
+        .wait(|event| {
+            event["event"] == "connection"
+                && event["connection"]["active"]["health"]["state"] == "connected"
+        })
+        .await;
+    assert_eq!(
+        connected["connection"]["active"]["health"]["result"]["ip"],
+        "192.0.2.17"
+    );
+
+    assert!(
+        !wire
+            .pending
+            .iter()
+            .any(|event| event["event"] == "core_logs")
+    );
+    wire.command(json!({"command":"subscribe_core_logs","enabled":true}))
+        .await;
+    let replay = wire
+        .wait(|event| {
+            event["event"] == "core_logs"
+                && event["data"]["entries"].as_array().is_some_and(|entries| {
+                    entries
+                        .iter()
+                        .any(|entry| entry["severity"] == "info" && entry["source"] == "active")
+                })
+        })
+        .await;
+    let entry = replay["data"]["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|entry| entry["source"] == "active")
+        .unwrap();
+    assert_eq!(entry["core"], "xray");
+    assert_eq!(entry["profile"], profile);
+    assert_eq!(
+        entry["session"],
+        connected["connection"]["active"]["session"]
+    );
+
+    let added = wire
+        .command(json!({"command":"add_subscription","url":fixture.url("/list")}))
+        .await["operation"]
+        .as_u64()
+        .unwrap();
+    let finished = wire.operation(added).await;
+    assert_eq!(finished["phase"], "completed", "{finished}");
+    let source = finished["data"]["source"].clone();
+    let good = wire.command(json!({"command":"snapshot"})).await;
+    assert_eq!(good["profiles"].as_array().unwrap().len(), 2);
+
+    let scan = wire
+        .command(json!({"command":"speedtest","profiles":[profile],"by_connection_time":true}))
+        .await["operation"]
+        .as_u64()
+        .unwrap();
+    let finished = wire.operation(scan).await;
+    assert_eq!(finished["phase"], "completed", "{finished}");
+    assert_eq!(finished["data"]["coverage"]["confirmed"], 1);
+    wire.wait(|event| {
+        event["event"] == "core_logs"
+            && event["data"]["entries"].as_array().is_some_and(|entries| {
+                entries.iter().any(|entry| {
+                    entry["source"] == "test"
+                        && entry["operation"] == scan
+                        && entry["session"].is_null()
+                })
+            })
+    })
+    .await;
+    wire.command(json!({"command":"subscribe_core_logs","enabled":false}))
+        .await;
+    let after = wire.command(json!({"command":"snapshot"})).await;
+    assert_eq!(after["ranks"][0]["place"], 1.0);
+    assert_eq!(
+        after["connection"]["active"]["session"],
+        connected["connection"]["active"]["session"]
+    );
+
+    fixture.delay_list.store(true, Ordering::Relaxed);
+    let fetch = wire
+        .command(json!({"command":"refresh","source":source}))
+        .await["operation"]
+        .as_u64()
+        .unwrap();
+    fixture.wait_for_lists(2).await;
+    wire.command(json!({"command":"cancel","operation":fetch}))
+        .await;
+    assert_eq!(wire.operation(fetch).await["phase"], "cancelled");
+
+    wire.command(json!({"command":"refresh","source":source}))
+        .await;
+    fixture.wait_for_lists(3).await;
+    wire.child.kill().await.unwrap();
+
+    let mut wire = Wire::open(temp.path(), &cores).await;
+    let resumed = wire.command(json!({"command":"snapshot"})).await;
+    assert!(
+        resumed["connection"]["intent"]["requested"]
+            .as_bool()
+            .unwrap()
+    );
+    assert_eq!(resumed["profiles"].as_array().unwrap().len(), 2);
+    wire.wait(|event| {
+        event["event"] == "connection"
+            && event["connection"]["active"]["health"]["state"] == "connected"
+    })
+    .await;
+    assert!(fixture.probes.load(Ordering::Relaxed) >= 2);
+
+    fixture.delay_list.store(false, Ordering::Relaxed);
+    let managed = resumed["profiles"][1]["id"].clone();
+    let switched = wire
+        .command(json!({"command":"connect","profile":managed,"mode":"proxy"}))
+        .await["operation"]
+        .as_u64()
+        .unwrap();
+    assert_eq!(wire.operation(switched).await["phase"], "completed");
+    wire.wait(|event| {
+        event["event"] == "connection"
+            && event["connection"]["active"]["profile"] == managed
+            && event["connection"]["active"]["health"]["state"] == "connected"
+    })
+    .await;
+    fixture.empty_list.store(true, Ordering::Relaxed);
+    let refresh = wire
+        .command(json!({"command":"refresh","source":source}))
+        .await["operation"]
+        .as_u64()
+        .unwrap();
+    assert_eq!(wire.operation(refresh).await["phase"], "completed");
+    let missing = wire.command(json!({"command":"snapshot"})).await;
+    assert_eq!(missing["profiles"][1]["missing"], true);
+    assert_eq!(missing["connection"]["active"]["profile"], managed);
+    assert_eq!(
+        missing["connection"]["active"]["health"]["state"],
+        "connected"
+    );
+
+    fixture.probe_status.store(503, Ordering::Relaxed);
+    let check = wire.command(json!({"command":"verify"})).await["operation"]
+        .as_u64()
+        .unwrap();
+    let check = wire.operation(check).await;
+    assert_eq!(check["failure"]["scope"], "service");
+    let shared = wire.command(json!({"command":"snapshot"})).await;
+    assert_eq!(shared["connection"]["active"]["profile"], managed);
+
+    fixture.probe_status.store(403, Ordering::Relaxed);
+    let check = wire.command(json!({"command":"verify"})).await["operation"]
+        .as_u64()
+        .unwrap();
+    let check = wire.operation(check).await;
+    assert_eq!(check["failure"]["scope"], "profile");
+    let note = wire.wait(|event| event["event"] == "notification").await;
+    assert_eq!(note["profile"], managed);
+    assert_eq!(note["replacement"]["id"], profile);
+    fixture.probe_status.store(200, Ordering::Relaxed);
+    wire.wait(|event| {
+        event["event"] == "connection"
+            && event["connection"]["active"]["profile"] == profile
+            && event["connection"]["active"]["health"]["state"] == "connected"
+    })
+    .await;
+
+    wire.command(json!({"command":"disconnect"})).await;
+    wire.command(json!({"command":"quit"})).await;
+    assert!(
+        tokio::time::timeout(Duration::from_secs(3), wire.child.wait())
+            .await
+            .unwrap()
+            .unwrap()
+            .success()
+    );
+}
+
+struct Wire {
+    child: Child,
+    input: ChildStdin,
+    output: Lines<BufReader<ChildStdout>>,
+    pending: VecDeque<Value>,
+    id: u64,
+}
+
+impl Wire {
+    async fn open(temp: &Path, cores: &std::ffi::OsStr) -> Self {
+        let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_minip-backend"))
+            .arg("--state-dir")
+            .arg(temp.join("state"))
+            .arg("--core-dir")
+            .arg(cores)
+            .args(["--proxy", "127.0.0.1:0"])
+            .env("XDG_CONFIG_HOME", temp.join("config"))
+            .env("SSL_CERT_FILE", temp.join("cert.pem"))
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let input = child.stdin.take().unwrap();
+        let output = BufReader::new(child.stdout.take().unwrap()).lines();
+        let mut wire = Self {
+            child,
+            input,
+            output,
+            pending: VecDeque::new(),
+            id: 0,
+        };
+        wire.wait(|event| event["event"] == "hello").await;
+        wire
+    }
+
+    async fn command(&mut self, mut value: Value) -> Value {
+        self.id += 1;
+        let id = self.id;
+        value["id"] = json!(id);
+        self.input
+            .write_all(format!("{value}\n").as_bytes())
+            .await
+            .unwrap();
+        let response = self.wait(|event| event["reply"] == id).await;
+        assert_eq!(response["ok"], true, "{response}");
+        response["data"].clone()
+    }
+
+    async fn operation(&mut self, id: u64) -> Value {
+        self.wait(|event| {
+            event["operation"] == id
+                && matches!(
+                    event["phase"].as_str(),
+                    Some("completed" | "failed" | "cancelled")
+                )
+        })
+        .await
+    }
+
+    async fn wait(&mut self, predicate: impl Fn(&Value) -> bool) -> Value {
+        if let Some(position) = self.pending.iter().position(&predicate) {
+            return self.pending.remove(position).unwrap();
+        }
+        tokio::time::timeout(Duration::from_secs(15), async {
+            loop {
+                let line = self
+                    .output
+                    .next_line()
+                    .await
+                    .unwrap()
+                    .expect("backend output closed");
+                let event: Value = serde_json::from_str(&line).unwrap();
+                if predicate(&event) {
+                    return event;
+                }
+                self.pending.push_back(event);
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("backend event timed out, pending: {:?}", self.pending))
+    }
+}
+
+struct Fixture {
+    address: SocketAddr,
+    profile: String,
+    probes: Arc<AtomicUsize>,
+    lists: Arc<AtomicUsize>,
+    delay_list: Arc<AtomicBool>,
+    empty_list: Arc<AtomicBool>,
+    probe_status: Arc<AtomicUsize>,
+}
+
+impl Fixture {
+    async fn new(temp: &Path) -> Self {
+        let accept = certificate(temp);
+        let https = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let socks = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = https.local_addr().unwrap();
+        let profile = format!("socks5://{}#test", socks.local_addr().unwrap());
+        tokio::spawn(async move {
+            while let Ok((socket, _)) = socks.accept().await {
+                tokio::spawn(forward(socket, address));
+            }
+        });
+        let fixture = Self {
+            address,
+            profile: profile.clone(),
+            probes: Arc::default(),
+            lists: Arc::default(),
+            delay_list: Arc::default(),
+            empty_list: Arc::default(),
+            probe_status: Arc::new(AtomicUsize::new(200)),
+        };
+        let (probes, lists, delay_list) = (
+            fixture.probes.clone(),
+            fixture.lists.clone(),
+            fixture.delay_list.clone(),
+        );
+        let empty_list = fixture.empty_list.clone();
+        let probe_status = fixture.probe_status.clone();
+        tokio::spawn(async move {
+            while let Ok((socket, _)) = https.accept().await {
+                let (accept, probes, lists, delay_list, profile) = (
+                    accept.clone(),
+                    probes.clone(),
+                    lists.clone(),
+                    delay_list.clone(),
+                    profile.clone(),
+                );
+                let empty_list = empty_list.clone();
+                let probe_status = probe_status.clone();
+                tokio::spawn(async move {
+                    let mut socket = accept.accept(socket).await.unwrap();
+                    let mut request = Vec::new();
+                    while !request.ends_with(b"\r\n\r\n") {
+                        request.push(socket.read_u8().await.unwrap());
+                    }
+                    let request = String::from_utf8(request).unwrap();
+                    let mut parts = request.split_whitespace();
+                    assert_eq!(parts.next(), Some("GET"));
+                    let target = parts.next().unwrap();
+                    let mut status = 200;
+                    let bytes = if target == "/probe" {
+                        status = probe_status.load(Ordering::Relaxed);
+                        probes.fetch_add(1, Ordering::Relaxed);
+                        b"192.0.2.17".to_vec()
+                    } else if target == "/list" {
+                        assert!(request.contains("x-hwid:"));
+                        lists.fetch_add(1, Ordering::Relaxed);
+                        if delay_list.load(Ordering::Relaxed) {
+                            let mut eof = [0];
+                            let _ = socket.read(&mut eof).await;
+                            return;
+                        }
+                        if empty_list.load(Ordering::Relaxed) {
+                            b"[]".to_vec()
+                        } else {
+                            profile.into_bytes()
+                        }
+                    } else {
+                        let count = target
+                            .strip_prefix("/download?bytes=")
+                            .unwrap()
+                            .parse::<usize>()
+                            .unwrap();
+                        assert!(count <= 8_000_000);
+                        vec![b'x'; count]
+                    };
+                    let _ = socket.write_all(format!("HTTP/1.1 {status} Status\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",bytes.len()).as_bytes()).await;
+                    let _ = socket.write_all(&bytes).await;
+                    let _ = socket.shutdown().await;
+                });
+            }
+        });
+        fixture
+    }
+
+    fn url(&self, path: &str) -> String {
+        format!("https://{}{path}", self.address)
+    }
+
+    async fn wait_for_lists(&self, count: usize) {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while self.lists.load(Ordering::Relaxed) < count {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+    }
+}
+
+async fn forward(mut socket: TcpStream, target: SocketAddr) -> std::io::Result<()> {
+    assert_eq!(socket.read_u8().await?, 5);
+    let methods = socket.read_u8().await?;
+    socket
+        .read_exact(&mut vec![0; usize::from(methods)])
+        .await?;
+    socket.write_all(&[5, 0]).await?;
+    let mut connect = [0; 10];
+    socket.read_exact(&mut connect).await?;
+    assert_eq!(connect[..8], [5, 1, 0, 1, 127, 0, 0, 1]);
+    assert_eq!(u16::from_be_bytes([connect[8], connect[9]]), target.port());
+    let mut server = TcpStream::connect(target).await?;
+    socket.write_all(&[5, 0, 0, 1, 127, 0, 0, 1, 0, 0]).await?;
+    tokio::io::copy_bidirectional(&mut socket, &mut server).await?;
+    Ok(())
+}
+
+fn certificate(temp: &Path) -> TlsAcceptor {
+    let openssl = |args: &[&str]| {
+        let output = Command::new("openssl")
+            .current_dir(temp)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    };
+    openssl(&[
+        "req",
+        "-new",
+        "-x509",
+        "-newkey",
+        "rsa:2048",
+        "-nodes",
+        "-subj",
+        "/CN=Minip test CA",
+        "-addext",
+        "basicConstraints=critical,CA:TRUE",
+        "-days",
+        "1",
+        "-keyout",
+        "ca.key",
+        "-out",
+        "cert.pem",
+    ]);
+    openssl(&[
+        "req",
+        "-new",
+        "-newkey",
+        "rsa:2048",
+        "-nodes",
+        "-subj",
+        "/CN=Minip test endpoint",
+        "-keyout",
+        "key.pem",
+        "-out",
+        "request.csr",
+    ]);
+    std::fs::write(temp.join("extensions"),"subjectAltName=IP:127.0.0.1\nbasicConstraints=critical,CA:FALSE\nextendedKeyUsage=serverAuth\n").unwrap();
+    openssl(&[
+        "x509",
+        "-req",
+        "-in",
+        "request.csr",
+        "-CA",
+        "cert.pem",
+        "-CAkey",
+        "ca.key",
+        "-CAcreateserial",
+        "-days",
+        "1",
+        "-extfile",
+        "extensions",
+        "-outform",
+        "DER",
+        "-out",
+        "server.der",
+    ]);
+    openssl(&[
+        "pkcs8", "-topk8", "-nocrypt", "-in", "key.pem", "-outform", "DER", "-out", "key.der",
+    ]);
+    let read = |file: &str| std::fs::read(PathBuf::from(temp).join(file)).unwrap();
+    let config = ServerConfig::builder()
+        .with_no_client_auth()
+        .with_single_cert(
+            vec![CertificateDer::from(read("server.der"))],
+            PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(read("key.der"))),
+        )
+        .unwrap();
+    TlsAcceptor::from(Arc::new(config))
+}

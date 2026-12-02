@@ -1,0 +1,57 @@
+use minip_backend::{
+    adapter::{Core, Listeners, render},
+    profile::parse_link,
+    routing::Policy,
+};
+use std::process::{Command, Stdio};
+
+#[test]
+fn real_core_config_checks() {
+    let Some(dir) = std::env::var_os("MINIP_TEST_CORE_DIR") else {
+        return;
+    };
+    let dir = std::fs::canonicalize(dir).unwrap();
+    let data = tempfile::tempdir().unwrap();
+    let policy =
+        Policy::parse("default direct\n[direct]\nkeyword:sub.example\n[proxy]\nkeyword:example")
+            .unwrap();
+    for core in Core::ALL {
+        let links = [
+            "socks5://127.0.0.1:1080",
+            "vless://c0b4e970-1e48-48f5-993a-4a46aa5c3258@example.test:443?security=tls&type=ws&path=%2Fa&sni=example.test",
+            "trojan://synthetic@example.test:443?security=tls",
+            "ss://aes-128-gcm:synthetic@example.test:1080",
+        ];
+        for link in links {
+            let profile = parse_link(link).unwrap();
+            let config = render(
+                &profile,
+                core,
+                &policy,
+                Listeners {
+                    traffic: 1080,
+                    gateway: 1081,
+                },
+            )
+            .unwrap();
+            std::fs::write(
+                data.path().join("config.json"),
+                serde_json::to_vec(&config).unwrap(),
+            )
+            .unwrap();
+            let output = Command::new(dir.join(core.binary()))
+                .args(core.arguments(true))
+                .current_dir(data.path())
+                .stdin(Stdio::null())
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}: {}{}",
+                core.binary(),
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+    }
+}

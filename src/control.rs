@@ -1,0 +1,1869 @@
+use crate::{
+    adapter::select,
+    core_log::{self, Source},
+    failure::{Cause, Failure, Scope, Stage},
+    http::{self, Verified},
+    platform::{self, Network},
+    profile::{Import, Rejection, parse},
+    runtime::{Forward, Proxy, Runner, Session, Traffic},
+    speed::{self, Candidate, Plan, Progress, ResultSet},
+    state::{self, Id, Intent, Mode, Routing, Settings, State, Store},
+    tun::Tun,
+};
+use anyhow::{Context, Result, ensure};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::{
+    collections::{BTreeMap, HashMap, HashSet},
+    path::PathBuf,
+    sync::{Arc, atomic::Ordering},
+    time::Duration,
+};
+use tokio::{
+    sync::{mpsc, watch},
+    task::JoinHandle,
+    time::{Instant, sleep_until},
+};
+use uuid::Uuid;
+
+#[derive(Debug, Deserialize)]
+pub struct Request {
+    pub id: u64,
+    #[serde(flatten)]
+    pub command: Command,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(tag = "command", rename_all = "snake_case")]
+pub enum Command {
+    Snapshot,
+    SubscribeCoreLogs {
+        enabled: bool,
+        #[serde(default)]
+        after: u64,
+    },
+    Defaults,
+    Select {
+        profile: Option<Id>,
+    },
+    Connect {
+        profile: Id,
+        mode: Mode,
+    },
+    Disconnect,
+    Verify,
+    Speedtest {
+        profiles: Vec<Id>,
+        #[serde(default)]
+        by_connection_time: bool,
+        #[serde(default)]
+        metered: bool,
+    },
+    CreateGroup {
+        name: String,
+    },
+    ReorderGroups {
+        groups: Vec<Id>,
+    },
+    Paste {
+        group: Id,
+        text: String,
+    },
+    AddSubscription {
+        url: String,
+        group: Option<Id>,
+    },
+    Refresh {
+        source: Id,
+    },
+    SourceAutomatic {
+        source: Id,
+        enabled: bool,
+    },
+    SaveRouting {
+        route: Option<Id>,
+        name: String,
+        text: String,
+    },
+    ApplyRouting {
+        route: Id,
+    },
+    ApplySettings {
+        settings: Settings,
+    },
+    SetUi {
+        value: Value,
+    },
+    Share {
+        group: Id,
+    },
+    Export {
+        path: PathBuf,
+    },
+    PreviewImport {
+        path: PathBuf,
+    },
+    Import {
+        token: Id,
+    },
+    Cancel {
+        operation: u64,
+    },
+    Quit,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+enum Health {
+    Checking,
+    Connected { result: Verified },
+    VerificationFailed { failure: Failure },
+}
+
+struct Active {
+    epoch: u64,
+    profile: Id,
+    mode: Mode,
+    routing: Id,
+    session: Session,
+    capture: Option<Tun>,
+    health: Health,
+    failures: usize,
+    traffic: Arc<Traffic>,
+}
+
+impl Active {
+    fn usable(&self) -> bool {
+        !self.session.stopped()
+            && self
+                .capture
+                .as_ref()
+                .is_none_or(|capture| !capture.stopped())
+    }
+}
+
+struct Task {
+    id: u64,
+    handle: JoinHandle<()>,
+}
+
+impl Drop for Task {
+    fn drop(&mut self) {
+        self.handle.abort();
+    }
+}
+
+struct Transition {
+    task: Task,
+    intent: Intent,
+    previous: Option<Intent>,
+    routing: Id,
+    announce: bool,
+}
+
+enum FetchTarget {
+    Add { url: String, group: Option<Id> },
+    Refresh { source: Id },
+}
+
+enum Completion {
+    AuthorizingTun(u64),
+    ScanProgress(u64, u64, Progress),
+    ScanCompleted(u64, u64, ResultSet),
+    Started(u64, Result<(Session, Option<Tun>), Failure>),
+    Exited(u64, Failure),
+    Verified {
+        check: u64,
+        session: u64,
+        network: u64,
+        revision: u64,
+        completed_at: Instant,
+        result: Result<Verified, Failure>,
+    },
+    Fetched {
+        operation: u64,
+        epoch: Option<u64>,
+        result: Result<(Import, Option<u64>), Failure>,
+    },
+    ArchivePreview(u64, Result<Box<State>>),
+    Exported(u64, PathBuf, Result<tempfile::NamedTempFile>),
+}
+
+pub struct Control {
+    store: Store,
+    runner: Runner,
+    proxy: Proxy,
+    network: Network,
+    events: mpsc::Sender<Value>,
+    log_subscription: watch::Sender<Option<u64>>,
+    completed: mpsc::Sender<Completion>,
+    rx: mpsc::Receiver<Completion>,
+    serial: u64,
+    active: Option<Active>,
+    transition: Option<Transition>,
+    exit_watch: Option<Task>,
+    checking: Option<Task>,
+    manual_check: bool,
+    next_check: Option<Instant>,
+    traffic_due: Option<Instant>,
+    recover: Option<Instant>,
+    recovery_attempts: usize,
+    connection_error: Option<Failure>,
+    fetches: HashMap<u64, (FetchTarget, Task)>,
+    attempted_refresh: HashMap<Id, i64>,
+    archive: Option<Task>,
+    scan: Option<(Task, BTreeMap<Id, Value>)>,
+    preview: Option<(Id, State)>,
+    health_by_profile: HashMap<Id, bool>,
+    closing: usize,
+    closing_tun: usize,
+    capture_cleanup: Option<watch::Receiver<Option<Failure>>>,
+    cleanup: mpsc::UnboundedSender<bool>,
+    cleaned: mpsc::UnboundedReceiver<bool>,
+}
+
+impl Control {
+    pub fn new(
+        store: Store,
+        runner: Runner,
+        proxy: Proxy,
+        network: Network,
+        events: mpsc::Sender<Value>,
+        log_subscription: watch::Sender<Option<u64>>,
+    ) -> Self {
+        let (completed, rx) = mpsc::channel(32);
+        let (cleanup, cleaned) = mpsc::unbounded_channel();
+        Self {
+            store,
+            runner,
+            proxy,
+            network,
+            events,
+            log_subscription,
+            completed,
+            rx,
+            serial: 0,
+            active: None,
+            transition: None,
+            exit_watch: None,
+            checking: None,
+            manual_check: false,
+            next_check: None,
+            traffic_due: None,
+            recover: Some(Instant::now()),
+            recovery_attempts: 0,
+            connection_error: None,
+            fetches: HashMap::new(),
+            attempted_refresh: HashMap::new(),
+            archive: None,
+            scan: None,
+            preview: None,
+            health_by_profile: HashMap::new(),
+            closing: 0,
+            closing_tun: 0,
+            capture_cleanup: None,
+            cleanup,
+            cleaned,
+        }
+    }
+
+    pub async fn run(
+        mut self,
+        mut commands: mpsc::Receiver<Request>,
+        mut network: watch::Receiver<Network>,
+    ) -> Result<()> {
+        self.emit(json!({"event":"hello", "protocol":1, "proxy":self.proxy.endpoint, "capabilities":["core_logs"]}))
+            .await;
+        if platform::autostart(self.store.state.settings.autostart).is_err() {
+            self.emit(json!({"event":"diagnostic","failure":io_failure(Stage::Setup, "could not reconcile desktop autostart")})).await;
+        }
+        self.connection().await;
+        loop {
+            let auto = self.automatic_refresh();
+            tokio::select! {
+                biased;
+                _ = self.events.closed() => break,
+                request = commands.recv() => {
+                    let Some(request) = request else { break };
+                    let quit = matches!(request.command, Command::Quit);
+                    let response = self.command(request.command).await;
+                    let reply = match response {
+                        Ok(data) => json!({"reply":request.id,"ok":true,"data":data}),
+                        Err(error) => {
+                            let mut failure = error.downcast_ref::<Failure>().cloned().unwrap_or_else(|| operation_failure(Stage::Validation, error.to_string()));
+                            if let Some(syntax) = error.downcast_ref::<crate::routing::SyntaxError>() {
+                                failure.line = Some(syntax.line);
+                            }
+                            json!({"reply":request.id,"ok":false,"failure":failure})
+                        }
+                    };
+                    self.emit(reply).await;
+                    if quit { break; }
+                }
+                updated = network.changed() => {
+                    if updated.is_err() { break; }
+                    let network = network.borrow_and_update().clone();
+                    self.change_network(network).await;
+                }
+                Some(completion) = self.rx.recv() => self.complete(completion).await,
+                Some(tun) = self.cleaned.recv() => {
+                    self.closing -= 1;
+                    if tun {
+                        self.closing_tun -= 1;
+                        if self.closing_tun == 0 { self.capture_cleanup = None; }
+                    }
+                    self.connection().await;
+                }
+                _ = deadline(self.next_check) => self.start_check().await,
+                _ = deadline(self.traffic_due) => {
+                    let _ = self.save_traffic();
+                    self.traffic_due = Some(Instant::now() + Duration::from_secs(30));
+                }
+                _ = deadline(self.recover) => self.recover().await,
+                _ = deadline(auto.as_ref().map(|(when, _)| *when)) => {
+                    if let Some((_, source)) = auto {
+                        let _ = self.start_fetch(FetchTarget::Refresh { source }).await;
+                    }
+                }
+            }
+        }
+        self.transition.take();
+        self.checking.take();
+        self.fetches.clear();
+        self.archive.take();
+        self.scan.take();
+        let _ = self.save_traffic();
+        self.drop_active();
+        let _ = tokio::time::timeout(Duration::from_secs(2), async {
+            for _ in 0..self.closing {
+                let _ = self.cleaned.recv().await;
+            }
+        })
+        .await;
+        Ok(())
+    }
+
+    fn next_id(&mut self) -> u64 {
+        self.serial += 1;
+        self.serial
+    }
+
+    async fn emit(&self, value: Value) {
+        let _ = self.events.send(value).await;
+    }
+
+    async fn changed(&self, domain: &str) {
+        self.emit(
+            json!({"event":"state_changed","revision":self.store.state.revision,"domain":domain}),
+        )
+        .await;
+    }
+
+    async fn outcome(&self, id: u64, result: Result<Value, Failure>) {
+        let value = match result {
+            Ok(data) => json!({"event":"operation","operation":id,"phase":"completed","data":data}),
+            Err(failure) => {
+                json!({"event":"operation","operation":id,"phase":if failure.cause == Cause::Cancelled { "cancelled" } else { "failed" },"failure":failure})
+            }
+        };
+        self.emit(value).await;
+    }
+
+    fn connection_json(&self) -> Value {
+        let active = self.active.as_ref().filter(|active| active.usable()).map(|active| {
+            let until = self.next_check.map(|when| when.saturating_duration_since(Instant::now()).as_millis());
+            json!({"session":active.epoch,"profile":active.profile,"core":active.session.core,"mode":active.mode,
+                "routing":active.routing,"health":active.health,"checking":self.checking.is_some(),"check_in_ms":until,
+                "rx":active.traffic.rx.load(Ordering::Relaxed),"tx":active.traffic.tx.load(Ordering::Relaxed)})
+        });
+        let phase = if self.transition.is_some() {
+            "starting"
+        } else if active.is_some() {
+            "active"
+        } else if self.store.state.intent.requested && !self.network.online() {
+            "waiting_for_network"
+        } else if self.store.state.intent.requested {
+            "recovering"
+        } else {
+            "disconnected"
+        };
+        json!({"intent":self.store.state.intent,"network":self.network,"pending":self.transition.as_ref().map(|pending| pending.task.id),
+            "phase":phase,"active":active,"failure":self.connection_error,"cleanup":self.closing,
+            "retry_in_ms":self.recover.map(|when| when.saturating_duration_since(Instant::now()).as_millis())})
+    }
+
+    async fn connection(&self) {
+        self.emit(json!({"event":"connection","connection":self.connection_json()}))
+            .await;
+    }
+
+    fn snapshot(&self) -> Value {
+        let state = &self.store.state;
+        let profiles: Vec<_> = state.profiles.iter().map(|entry| {
+            json!({
+                "id":entry.id,"group":entry.group,"source":entry.source,"name":entry.profile.name,"protocol":entry.profile.protocol(),
+                "missing":entry.missing_since_revision.is_some(),"rx":entry.rx,"tx":entry.tx,
+                "adapter":select(&entry.profile,state.settings.preferred_core).ok()
+            })
+        }).collect();
+        let sources: Vec<_> = state.sources.iter().map(|source| {
+            json!({"id":source.id,"group":source.group,"automatic":source.automatic,"last_refresh":source.last_refresh,
+                "advertised_interval_secs":source.advertised_interval_secs})
+        }).collect();
+        json!({"revision":state.revision,"connection":self.connection_json(),"settings":state.settings,"groups":state.groups,"sources":sources,
+            "profiles":profiles,"routing":state.routing,"rules":state.rules,"scan_coverage":state.scan_coverage,"scan_outcomes":state.scan_outcomes,"ranks":self.ranks(),
+            "scan":self.scan.as_ref().map(|(task,_)| task.id),
+            "ui":state.ui,"user_agent":state.settings.identity.user_agent(http::happ_day())})
+    }
+
+    async fn command(&mut self, command: Command) -> Result<Value> {
+        match command {
+            Command::Snapshot => return Ok(self.snapshot()),
+            Command::SubscribeCoreLogs { enabled, after } => {
+                self.log_subscription.send_replace(enabled.then_some(after));
+            }
+            Command::Defaults => {
+                let mut defaults = Settings::default();
+                defaults.identity.hwid = self.store.state.settings.identity.hwid.clone();
+                return Ok(serde_json::to_value(defaults)?);
+            }
+            Command::Select { profile } => {
+                ensure!(
+                    profile
+                        .as_ref()
+                        .is_none_or(|id| self.store.state.entry(id).is_some()),
+                    "unknown profile"
+                );
+                ensure!(
+                    !self.store.state.intent.requested,
+                    "use connect to change the requested profile"
+                );
+                let mut state = self.store.state.clone();
+                state.intent.selected = profile;
+                self.store.commit(state)?;
+                self.connection().await;
+            }
+            Command::Connect { profile, mode } => {
+                ensure!(
+                    self.store.state.entry(&profile).is_some(),
+                    "unknown profile"
+                );
+                let previous = self.prior_intent();
+                let intent = Intent {
+                    selected: Some(profile),
+                    requested: true,
+                    mode,
+                };
+                let mut state = self.store.state.clone();
+                state.intent = intent.clone();
+                self.store.commit(state)?;
+                self.stop_transition(false).await?;
+                self.recovery_attempts = 0;
+                let id = self
+                    .launch(
+                        intent,
+                        Some(previous),
+                        self.store.state.routing.clone(),
+                        true,
+                    )
+                    .await?;
+                return Ok(json!({"operation":id}));
+            }
+            Command::Disconnect => {
+                let mut state = self.store.state.clone();
+                state.intent.requested = false;
+                self.collect_traffic(&mut state);
+                self.store.commit(state)?;
+                self.stop_transition(false).await?;
+                self.stop_check(Failure::cancelled()).await;
+                self.drop_active();
+                self.recover = None;
+                self.connection_error = None;
+                self.connection().await;
+            }
+            Command::Verify => {
+                ensure!(
+                    self.active.is_some() && self.network.online(),
+                    "no active network session"
+                );
+                if self.checking.is_none() {
+                    self.start_check().await;
+                }
+                let check = self.checking.as_ref().context("verification stopped")?.id;
+                if !self.manual_check {
+                    self.manual_check = true;
+                    self.emit(json!({"event":"operation","operation":check,"phase":"verifying"}))
+                        .await;
+                }
+                return Ok(json!({"operation":check}));
+            }
+            Command::Speedtest {
+                profiles,
+                by_connection_time,
+                metered,
+            } => {
+                let operation = self
+                    .start_scan(profiles, by_connection_time, metered)
+                    .await?;
+                return Ok(json!({"operation":operation}));
+            }
+            Command::CreateGroup { name } => {
+                ensure!(!name.trim().is_empty(), "expected a group name");
+                let mut state = self.store.state.clone();
+                let group = state.group(name);
+                self.store.commit(state)?;
+                self.changed("groups").await;
+                return Ok(json!({"group":group}));
+            }
+            Command::ReorderGroups { groups } => {
+                let mut state = self.store.state.clone();
+                let mut indexed: HashMap<_, _> = state
+                    .groups
+                    .drain(..)
+                    .map(|group| (group.id.clone(), group))
+                    .collect();
+                for id in groups {
+                    state
+                        .groups
+                        .push(indexed.remove(&id).context("unknown or repeated group")?);
+                }
+                ensure!(indexed.is_empty(), "include every group");
+                self.store.commit(state)?;
+                self.changed("groups").await;
+            }
+            Command::Paste { group, text } => {
+                ensure!(
+                    self.store
+                        .state
+                        .groups
+                        .iter()
+                        .any(|entry| entry.id == group && entry.managed_by.is_none()),
+                    "expected a manual group"
+                );
+                let (urls, links): (Vec<_>, Vec<_>) = text
+                    .lines()
+                    .map(str::trim)
+                    .partition(|line| state::subscription_url(line).is_ok());
+                let Import {
+                    profiles, rejected, ..
+                } = parse(links.join("\n").as_bytes());
+                let mut state = self.store.state.clone();
+                state.profiles.extend(
+                    profiles
+                        .into_iter()
+                        .map(|profile| state::new_entry(group.clone(), None, profile)),
+                );
+                self.store.commit(state)?;
+                self.changed("profiles").await;
+                let mut operations = Vec::new();
+                for url in urls {
+                    if let Ok(id) = self
+                        .start_fetch(FetchTarget::Add {
+                            url: url.into(),
+                            group: Some(group.clone()),
+                        })
+                        .await
+                    {
+                        operations.push(id);
+                    } else {
+                        return Ok(
+                            json!({"rejected":rejected,"operations":operations,"remaining":"subscription fetch limit reached"}),
+                        );
+                    }
+                }
+                return Ok(json!({"rejected":rejected,"operations":operations}));
+            }
+            Command::AddSubscription { url, group } => {
+                let id = self.start_fetch(FetchTarget::Add { url, group }).await?;
+                return Ok(json!({"operation":id}));
+            }
+            Command::Refresh { source } => {
+                let id = self.start_fetch(FetchTarget::Refresh { source }).await?;
+                return Ok(json!({"operation":id}));
+            }
+            Command::SourceAutomatic { source, enabled } => {
+                let mut state = self.store.state.clone();
+                state
+                    .sources
+                    .iter_mut()
+                    .find(|entry| entry.id == source)
+                    .context("unknown source")?
+                    .automatic = enabled;
+                self.store.commit(state)?;
+                self.changed("sources").await;
+            }
+            Command::SaveRouting { route, name, text } => {
+                crate::routing::Policy::parse(&text)?;
+                ensure!(!name.trim().is_empty(), "expected a routing name");
+                let mut state = self.store.state.clone();
+                let key = route.unwrap_or_else(state::new_id);
+                if let Some(item) = state.rules.iter_mut().find(|item| item.id == key) {
+                    ensure!(
+                        state.routing != key
+                            && !self
+                                .transition
+                                .as_ref()
+                                .is_some_and(|pending| pending.routing == key),
+                        "save edits to an applied policy under a new ID"
+                    );
+                    item.name = name;
+                    item.text = text;
+                } else {
+                    ensure!(
+                        !matches!(key.as_str(), "proxy_all" | "direct_all"),
+                        "built-in policies are read-only"
+                    );
+                    state.rules.push(Routing {
+                        id: key.clone(),
+                        name,
+                        text,
+                    });
+                }
+                self.store.commit(state)?;
+                self.changed("routing").await;
+                return Ok(json!({"route":key}));
+            }
+            Command::ApplyRouting { route } => {
+                self.store.state.policy(&route)?;
+                self.stop_transition(false).await?;
+                if self.active.is_some() || self.store.state.intent.requested {
+                    let id = self
+                        .launch(self.store.state.intent.clone(), None, route, true)
+                        .await?;
+                    return Ok(json!({"operation":id}));
+                }
+                let mut state = self.store.state.clone();
+                state.routing = route;
+                self.store.commit(state)?;
+                self.changed("routing").await;
+            }
+            Command::ApplySettings { settings } => {
+                settings.validate()?;
+                let mut state = self.store.state.clone();
+                let verify_changed = serde_json::to_value(&settings.probes)?
+                    != serde_json::to_value(&state.settings.probes)?;
+                let autostart_changed = settings.autostart != state.settings.autostart;
+                if autostart_changed {
+                    platform::autostart(settings.autostart).map_err(|_| {
+                        io_failure(Stage::Setup, "could not update desktop autostart")
+                    })?;
+                }
+                state.settings = settings;
+                if let Err(error) = self.store.commit(state) {
+                    if autostart_changed {
+                        let _ = platform::autostart(self.store.state.settings.autostart);
+                    }
+                    return Err(error);
+                }
+                if verify_changed && self.active.is_some() {
+                    self.stop_check(Failure::cancelled()).await;
+                    self.active.as_mut().unwrap().health = Health::Checking;
+                    self.start_check().await;
+                }
+                self.changed("settings").await;
+            }
+            Command::SetUi { value } => {
+                let mut state = self.store.state.clone();
+                state.ui = value;
+                self.store.commit(state)?;
+                self.changed("ui").await;
+            }
+            Command::Share { group } => {
+                let state = &self.store.state;
+                ensure!(
+                    state.groups.iter().any(|item| item.id == group),
+                    "unknown group"
+                );
+                let urls: Vec<_> = state
+                    .sources
+                    .iter()
+                    .filter(|item| item.group == group)
+                    .map(|item| &item.url)
+                    .collect();
+                let profiles: Vec<_> = state
+                    .profiles
+                    .iter()
+                    .filter(|entry| entry.group == group && entry.source.is_none())
+                    .map(|entry| &entry.profile)
+                    .collect();
+                let links: Vec<_> = profiles
+                    .iter()
+                    .filter_map(|profile| profile.original_link.as_ref())
+                    .collect();
+                return Ok(
+                    json!({"subscription_urls":urls,"manual_profiles":profiles,"profile_links":links}),
+                );
+            }
+            Command::Export { path } => {
+                let id = self.start_archive(path, false).await?;
+                return Ok(json!({"operation":id}));
+            }
+            Command::PreviewImport { path } => {
+                self.preview = None;
+                let id = self.start_archive(path, true).await?;
+                return Ok(json!({"operation":id}));
+            }
+            Command::Import { token } => {
+                let (pending, state) = self.preview.take().context("preview an archive first")?;
+                if token != pending {
+                    self.preview = Some((pending, state));
+                    anyhow::bail!("invalid import confirmation token");
+                }
+                self.import(state).await?;
+            }
+            Command::Cancel { operation } => self.cancel(operation).await?,
+            Command::Quit => {}
+        }
+        Ok(Value::Null)
+    }
+
+    fn prior_intent(&self) -> Intent {
+        self.transition
+            .as_ref()
+            .and_then(|pending| pending.previous.clone())
+            .unwrap_or_else(|| self.store.state.intent.clone())
+    }
+
+    async fn stop_transition(&mut self, restore: bool) -> Result<()> {
+        if let Some(pending) = self.transition.take() {
+            if restore && let Some(previous) = &pending.previous {
+                let mut state = self.store.state.clone();
+                state.intent = previous.clone();
+                self.store.commit(state)?;
+            }
+            if pending.announce {
+                self.outcome(pending.task.id, Err(Failure::cancelled()))
+                    .await;
+            }
+        }
+        Ok(())
+    }
+
+    async fn launch(
+        &mut self,
+        intent: Intent,
+        previous: Option<Intent>,
+        routing: Id,
+        announce: bool,
+    ) -> Result<u64> {
+        let profile = self
+            .store
+            .state
+            .entry(intent.selected.as_deref().context("no selected profile")?)
+            .context("unknown profile")?
+            .profile
+            .clone();
+        let core = select(&profile, self.store.state.settings.preferred_core)
+            .map_err(anyhow::Error::msg)?
+            .core;
+        let policy = self.store.state.policy(&routing)?;
+        self.recover = None;
+        self.connection_error = None;
+        let id = self.next_id();
+        let tx = self.completed.clone();
+        let runner = self.runner.clone();
+        let online = self.network.online();
+        let interface = self.network.interface.clone();
+        let tun = intent.mode == Mode::Tun;
+        let bypass = tun
+            || self.closing_tun != 0
+            || self
+                .active
+                .as_ref()
+                .is_some_and(|active| active.capture.is_some());
+        let need_capture = tun
+            && !self
+                .active
+                .as_ref()
+                .and_then(|active| active.capture.as_ref())
+                .is_some_and(|capture| !capture.stopped());
+        let proxy = self.proxy.endpoint;
+        let capture_cleanup = self.capture_cleanup.clone();
+        if need_capture {
+            self.stop_scan(Failure::new(
+                Scope::Network,
+                Stage::TunSetup,
+                Cause::NetworkChanged,
+                "network capture is changing",
+            ))
+            .await;
+        }
+        let log_context = core_log::Context {
+            source: Source::Active,
+            session: Some(id),
+            operation: announce.then_some(id),
+            profile: intent.selected.clone(),
+        };
+        let handle = tokio::spawn(async move {
+            let result = async {
+                if !online {
+                    return Err(network_failure(false));
+                }
+                let session = runner
+                    .start(
+                        &profile,
+                        core,
+                        &policy,
+                        if bypass { interface.as_deref() } else { None },
+                        log_context.clone(),
+                    )
+                    .await?;
+                let capture = if need_capture {
+                    if let Some(mut cleanup) = capture_cleanup {
+                        let _ = tokio::time::timeout(
+                            Duration::from_secs(4),
+                            cleanup.wait_for(Option::is_some),
+                        )
+                        .await;
+                    }
+                    let _ = tx.send(Completion::AuthorizingTun(id)).await;
+                    let interface = interface.expect("online interface");
+                    Some(
+                        Tun::start(
+                            proxy,
+                            interface,
+                            runner.logs(),
+                            core_log::Context {
+                                source: Source::Tun,
+                                ..log_context
+                            },
+                        )
+                        .await?,
+                    )
+                } else {
+                    None
+                };
+                Ok((session, capture))
+            }
+            .await;
+            let _ = tx.send(Completion::Started(id, result)).await;
+        });
+        self.transition = Some(Transition {
+            task: Task { id, handle },
+            intent,
+            previous,
+            routing,
+            announce,
+        });
+        if announce {
+            self.emit(
+                json!({"event":"operation","operation":id,"phase":"starting_core","core":core,"tun":need_capture}),
+            )
+            .await;
+        }
+        self.connection().await;
+        Ok(id)
+    }
+
+    async fn recover(&mut self) {
+        self.recover = None;
+        if self.closing_tun != 0 && self.store.state.intent.mode == Mode::Tun {
+            self.recover = Some(Instant::now() + Duration::from_secs(1));
+            return;
+        }
+        if self.store.state.intent.requested
+            && self.active.is_none()
+            && self.transition.is_none()
+            && self.network.online()
+            && let Err(error) = self
+                .launch(
+                    self.store.state.intent.clone(),
+                    None,
+                    self.store.state.routing.clone(),
+                    false,
+                )
+                .await
+        {
+            self.schedule_recovery(operation_failure(Stage::Setup, error.to_string()));
+            self.connection().await;
+        }
+    }
+
+    fn schedule_recovery(&mut self, failure: Failure) {
+        let awaiting_authorization = failure.cause == Cause::AuthorizationRequired;
+        self.connection_error = Some(failure);
+        self.recovery_attempts = self.recovery_attempts.saturating_add(1);
+        self.recover =
+            (self.store.state.intent.requested && self.network.online() && !awaiting_authorization)
+                .then(|| Instant::now() + retry_delay(self.recovery_attempts));
+    }
+
+    fn collect_traffic(&self, state: &mut State) -> (u64, u64) {
+        if let Some(active) = &self.active
+            && let Some(entry) = state
+                .profiles
+                .iter_mut()
+                .find(|entry| entry.id == active.profile)
+        {
+            let rx = active.traffic.rx.load(Ordering::Relaxed);
+            let tx = active.traffic.tx.load(Ordering::Relaxed);
+            entry.rx = entry.rx.saturating_add(rx);
+            entry.tx = entry.tx.saturating_add(tx);
+            return (rx, tx);
+        }
+        (0, 0)
+    }
+
+    fn save_traffic(&mut self) -> Result<()> {
+        if let Some(active) = &self.active {
+            let mut state = self.store.state.clone();
+            let (rx, tx) = self.collect_traffic(&mut state);
+            if rx != 0 || tx != 0 {
+                self.store.commit(state)?;
+                active.traffic.rx.fetch_sub(rx, Ordering::Relaxed);
+                active.traffic.tx.fetch_sub(tx, Ordering::Relaxed);
+            }
+        }
+        Ok(())
+    }
+
+    async fn stop_check(&mut self, cause: Failure) {
+        if let Some(task) = self.checking.take()
+            && self.manual_check
+        {
+            let id = task.id;
+            drop(task);
+            self.outcome(id, Err(cause)).await;
+        }
+        self.manual_check = false;
+    }
+
+    fn drop_active(&mut self) {
+        self.proxy.target.send_replace(None);
+        self.exit_watch.take();
+        self.checking.take();
+        self.next_check = None;
+        self.traffic_due = None;
+        if let Some(mut active) = self.active.take() {
+            if let Some(capture) = active.capture.take() {
+                let ended = capture.death();
+                self.capture_cleanup = Some(ended.clone());
+                drop(capture);
+                self.track_cleanup(ended, true);
+            }
+            let ended = active.session.death();
+            drop(active);
+            self.track_cleanup(ended, false);
+        }
+    }
+
+    fn track_cleanup(&mut self, mut ended: watch::Receiver<Option<Failure>>, tun: bool) {
+        self.closing += 1;
+        if tun {
+            self.closing_tun += 1;
+        }
+        let tx = self.cleanup.clone();
+        tokio::spawn(async move {
+            let _ = ended.wait_for(Option::is_some).await;
+            let _ = tx.send(tun);
+        });
+    }
+
+    async fn change_network(&mut self, network: Network) {
+        self.network = network;
+        self.stop_check(network_failure(self.network.online()))
+            .await;
+        self.stop_scan(network_failure(self.network.online())).await;
+        self.health_by_profile.clear();
+        let _ = self.stop_transition(false).await;
+        let _ = self.save_traffic();
+        self.drop_active();
+        self.recovery_attempts = 0;
+        self.recover = self.network.online().then(Instant::now);
+        self.connection_error = (!self.network.online() && self.store.state.intent.requested)
+            .then(|| network_failure(false));
+        self.connection().await;
+    }
+
+    async fn activate(
+        &mut self,
+        epoch: u64,
+        intent: Intent,
+        routing: Id,
+        session: Session,
+        capture: Option<Tun>,
+    ) {
+        let profile = intent.selected.expect("started a selected profile");
+        let capture = capture.or_else(|| {
+            if intent.mode == Mode::Tun {
+                self.active
+                    .as_mut()
+                    .and_then(|active| active.capture.take())
+            } else {
+                None
+            }
+        });
+        self.stop_check(Failure::cancelled()).await;
+        self.drop_active();
+        let tx = self.completed.clone();
+        let mut ended = session.death();
+        let capture_ended = capture.as_ref().map(Tun::death);
+        self.exit_watch = Some(Task {
+            id: epoch,
+            handle: tokio::spawn(async move {
+                let result = tokio::select! {
+                    result = ended.wait_for(Option::is_some) => result.ok().and_then(|value| value.clone()).unwrap_or_else(Failure::interrupted),
+                    result = async {
+                        if let Some(mut capture) = capture_ended {
+                            capture.wait_for(Option::is_some).await.ok().and_then(|value|value.clone()).unwrap_or_else(Failure::interrupted)
+                        } else { std::future::pending().await }
+                    } => result,
+                };
+                let _ = tx.send(Completion::Exited(epoch, result)).await;
+            }),
+        });
+        let traffic = Arc::new(Traffic::default());
+        self.proxy.target.send_replace(Some(Forward {
+            addr: session.traffic,
+            lifetime: session.lifetime(),
+            traffic: traffic.clone(),
+        }));
+        self.active = Some(Active {
+            epoch,
+            profile,
+            mode: intent.mode,
+            routing,
+            session,
+            capture,
+            health: Health::Checking,
+            failures: 0,
+            traffic,
+        });
+        self.connection_error = None;
+        self.recovery_attempts = 0;
+        self.traffic_due = Some(Instant::now() + Duration::from_secs(30));
+        self.start_check().await;
+    }
+
+    async fn start_check(&mut self) {
+        self.next_check = None;
+        let Some(active) = self.active.as_ref().filter(|active| active.usable()) else {
+            return;
+        };
+        let session = active.epoch;
+        let addr = active.session.gateway;
+        let probes = self.store.state.settings.probes.clone();
+        let network = self.network.generation;
+        let revision = self.store.state.revision;
+        let check = self.next_id();
+        let tx = self.completed.clone();
+        self.checking = Some(Task {
+            id: check,
+            handle: tokio::spawn(async move {
+                let result = http::verify(addr, &probes).await;
+                let _ = tx
+                    .send(Completion::Verified {
+                        check,
+                        session,
+                        network,
+                        revision,
+                        completed_at: Instant::now(),
+                        result,
+                    })
+                    .await;
+            }),
+        });
+        self.connection().await;
+    }
+
+    async fn verification(
+        &mut self,
+        check: u64,
+        session: u64,
+        network: u64,
+        revision: u64,
+        completed_at: Instant,
+        result: Result<Verified, Failure>,
+    ) {
+        let Some(active) = &mut self.active else {
+            return;
+        };
+        if self.checking.as_ref().is_none_or(|task| task.id != check)
+            || active.epoch != session
+            || network != self.network.generation
+            || !active.usable()
+        {
+            return;
+        }
+        self.checking.take();
+        let id = active.profile.clone();
+        let profile_failure = result
+            .as_ref()
+            .is_err_and(|failure| failure.scope == Scope::Profile);
+        let passed = result.is_ok();
+        let manual = std::mem::take(&mut self.manual_check);
+        let outcome = manual.then(|| {
+            result
+                .as_ref()
+                .map(|valid| json!(valid))
+                .map_err(Clone::clone)
+        });
+        active.health = match result {
+            Ok(result) => {
+                active.failures = 0;
+                Health::Connected { result }
+            }
+            Err(failure) => {
+                active.failures = active.failures.saturating_add(1);
+                Health::VerificationFailed { failure }
+            }
+        };
+        if passed || profile_failure {
+            self.health_by_profile.insert(id.clone(), passed);
+        }
+        self.next_check = Some(completed_at + retry_delay(active.failures));
+        self.connection().await;
+        if let Some(outcome) = outcome {
+            self.outcome(check, outcome).await;
+        }
+        if profile_failure
+            && self.transition.is_none()
+            && self.store.state.intent.requested
+            && self.store.state.intent.selected.as_ref() == Some(&id)
+            && self.store.state.entry(&id).is_some_and(|entry| {
+                !entry.failover_attempted
+                    && entry
+                        .missing_since_revision
+                        .is_some_and(|missing| missing <= revision)
+            })
+        {
+            self.failover(id).await;
+        }
+    }
+
+    async fn failover(&mut self, id: Id) {
+        use rand::seq::IndexedRandom;
+        let state = &self.store.state;
+        let mode = state.intent.mode;
+        let mut choices: Vec<_> = state
+            .profiles
+            .iter()
+            .filter(|entry| {
+                entry.id != id
+                    && entry.missing_since_revision.is_none()
+                    && self.health_by_profile.get(&entry.id) != Some(&false)
+                    && select(&entry.profile, state.settings.preferred_core)
+                        .is_ok_and(|choice| self.runner.require(choice.core).is_ok())
+            })
+            .collect();
+        let estimate = |id: &str| -> Option<_> {
+            let entry = state.entry(id)?;
+            let chosen = select(&entry.profile, state.settings.preferred_core)
+                .ok()?
+                .core;
+            let revision = entry.profile.revision();
+            state
+                .measurements
+                .iter()
+                .rev()
+                .find(|sample| {
+                    sample.profile == id
+                        && sample.revision == revision
+                        && sample.core == chosen
+                        && sample.network == self.network.key
+                        && sample.endpoint == state.settings.speed_endpoint
+                })
+                .map(crate::speed::estimate)
+        };
+        let best = choices.iter().filter_map(|entry| estimate(&entry.id)).min();
+        if let Some(best) = best {
+            choices.retain(|entry| estimate(&entry.id) == Some(best));
+        }
+        let replacement = choices
+            .choose(&mut rand::rng())
+            .map(|entry| (entry.id.clone(), entry.profile.name.clone()));
+        let mut state = self.store.state.clone();
+        let Some(entry) = state.profiles.iter_mut().find(|entry| entry.id == id) else {
+            return;
+        };
+        entry.failover_attempted = true;
+        let name = entry.profile.name.clone();
+        if self.store.commit(state).is_err() {
+            return;
+        }
+        self.emit(json!({"event":"notification","kind":"missing_profile_verification_failed","profile":id,"name":name,
+            "replacement":replacement.as_ref().map(|(id,name)| json!({"id":id,"name":name}))})).await;
+        if let Some((id, _)) = replacement {
+            let intent = Intent {
+                selected: Some(id),
+                requested: true,
+                mode,
+            };
+            let _ = self
+                .launch(intent, None, self.store.state.routing.clone(), true)
+                .await;
+        }
+    }
+
+    async fn start_fetch(&mut self, target: FetchTarget) -> Result<u64> {
+        if let FetchTarget::Refresh { source } = &target
+            && let Some(previous) = self.fetches.iter().find_map(|(id, (target, _))| {
+                matches!(target,FetchTarget::Refresh { source:current } if current == source)
+                    .then_some(*id)
+            })
+        {
+            self.fetches.remove(&previous);
+            self.outcome(previous, Err(Failure::cancelled())).await;
+        }
+        ensure!(
+            self.fetches.len() < 4,
+            "four subscription operations are already running"
+        );
+        let url = match &target {
+            FetchTarget::Add { url, group } => {
+                state::subscription_url(url)?;
+                ensure!(
+                    group.as_ref().is_none_or(|id| self
+                        .store
+                        .state
+                        .groups
+                        .iter()
+                        .any(|group| group.id == *id && group.managed_by.is_none())),
+                    "expected a manual group"
+                );
+                url.clone()
+            }
+            FetchTarget::Refresh { source } => {
+                let entry = self
+                    .store
+                    .state
+                    .sources
+                    .iter()
+                    .find(|entry| entry.id == *source)
+                    .context("unknown subscription source")?;
+                self.attempted_refresh
+                    .insert(source.clone(), chrono::Utc::now().timestamp());
+                entry.url.clone()
+            }
+        };
+        let epoch = self.active.as_ref().map(|active| active.epoch);
+        let gateway = self
+            .active
+            .as_ref()
+            .map(|active| (active.session.gateway, active.session.lifetime()));
+        let operation = self.next_id();
+        let identity = self.store.state.settings.identity.clone();
+        let tx = self.completed.clone();
+        let handle = tokio::spawn(async move {
+            let route = gateway.as_ref().map(|(address, _)| *address);
+            let fetch = async {
+                let result = http::subscription(&url, route, &identity).await?;
+                let parsed = tokio::task::spawn_blocking(move || parse(&result.bytes))
+                    .await
+                    .map_err(|_| io_failure(Stage::Validation, "subscription parser failed"))?;
+                Ok((parsed, result.interval))
+            };
+            let result = if let Some((_, lifetime)) = gateway {
+                tokio::select! { biased; _ = lifetime.cancelled() => Err(Failure::interrupted()), result = fetch => result }
+            } else {
+                fetch.await
+            };
+            let _ = tx
+                .send(Completion::Fetched {
+                    operation,
+                    epoch,
+                    result,
+                })
+                .await;
+        });
+        self.fetches.insert(
+            operation,
+            (
+                target,
+                Task {
+                    id: operation,
+                    handle,
+                },
+            ),
+        );
+        self.emit(
+            json!({"event":"operation","operation":operation,"phase":"fetching","route":epoch}),
+        )
+        .await;
+        Ok(operation)
+    }
+
+    fn automatic_refresh(&self) -> Option<(Instant, Id)> {
+        let state = &self.store.state;
+        if !self.network.online() || !state.settings.auto_refresh || self.fetches.len() >= 4 {
+            return None;
+        }
+        let now = chrono::Utc::now().timestamp();
+        state
+            .sources
+            .iter()
+            .filter(|source| {
+                source.automatic && !self.fetches.values().any(|(target,_)|
+            matches!(target, FetchTarget::Refresh { source:id } if *id == source.id))
+            })
+            .map(|source| {
+                let interval = if state.settings.honor_source_interval {
+                    source
+                        .advertised_interval_secs
+                        .unwrap_or(state.settings.refresh_interval_secs)
+                } else {
+                    state.settings.refresh_interval_secs
+                };
+                let last = source
+                    .last_refresh
+                    .max(self.attempted_refresh.get(&source.id).copied());
+                let due = last.map_or(now, |last| last.saturating_add(interval as i64));
+                (
+                    Instant::now() + Duration::from_secs(due.saturating_sub(now).max(0) as u64),
+                    source.id.clone(),
+                )
+            })
+            .min()
+    }
+
+    async fn publish_fetch(
+        &mut self,
+        target: FetchTarget,
+        parsed: Import,
+        interval: Option<u64>,
+    ) -> Result<Value> {
+        let mut state = self.store.state.clone();
+        let source = match target {
+            FetchTarget::Add { url, group } => state.add_source(url, group)?,
+            FetchTarget::Refresh { source } => source,
+        };
+        let rejected: Vec<Rejection> =
+            state.publish_source(&source, parsed, chrono::Utc::now().timestamp(), interval)?;
+        self.store.commit(state)?;
+        self.changed("subscriptions").await;
+        Ok(json!({"source":source,"rejected":rejected}))
+    }
+
+    async fn start_scan(
+        &mut self,
+        profiles: Vec<Id>,
+        by_connection_time: bool,
+        metered: bool,
+    ) -> Result<u64> {
+        ensure!(!profiles.is_empty(), "select at least one profile");
+        if !self.network.online() {
+            return Err(network_failure(false).into());
+        }
+        let id = self.next_id();
+        let state = &self.store.state;
+        let entries: HashMap<_, _> = state
+            .profiles
+            .iter()
+            .map(|entry| (&entry.id, entry))
+            .collect();
+        let histories: HashMap<_, _> = state
+            .measurements
+            .iter()
+            .filter(|sample| {
+                sample.network == self.network.key
+                    && sample.endpoint == state.settings.speed_endpoint
+            })
+            .map(|sample| (&sample.profile, sample))
+            .collect();
+        let mut unique = HashSet::new();
+        let mut candidates = Vec::new();
+        for id in profiles {
+            if !unique.insert(id.clone()) {
+                continue;
+            }
+            let entry = entries.get(&id).context("unknown test profile")?;
+            let core = select(&entry.profile, state.settings.preferred_core)
+                .map_err(anyhow::Error::msg)?
+                .core;
+            let history = histories
+                .get(&id)
+                .filter(|sample| sample.core == core && sample.revision == entry.profile.revision())
+                .map(|sample| (*sample).clone());
+            candidates.push(Candidate {
+                id,
+                profile: entry.profile.clone(),
+                core,
+                history,
+            });
+        }
+        let capture_routing = self.closing_tun != 0
+            || self
+                .active
+                .as_ref()
+                .is_some_and(|active| active.mode == Mode::Tun)
+            || self
+                .transition
+                .as_ref()
+                .is_some_and(|pending| pending.intent.mode == Mode::Tun);
+        let plan = Plan {
+            operation: id,
+            runner: self.runner.clone(),
+            network: self.network.key.clone(),
+            endpoint: state.settings.speed_endpoint.clone(),
+            interface: capture_routing
+                .then(|| self.network.interface.clone())
+                .flatten(),
+            by_connection_time,
+            deep: state.settings.deep_scan,
+            metered: metered || self.network.metered,
+        };
+        let total = candidates.len();
+        self.stop_scan(Failure::cancelled()).await;
+        let generation = self.network.generation;
+        let tx = self.completed.clone();
+        let handle = tokio::spawn(async move {
+            let (progress, mut lines) = mpsc::channel(16);
+            let result = speed::scan(plan, candidates, progress);
+            tokio::pin!(result);
+            loop {
+                tokio::select! {
+                    Some(line) = lines.recv() => {
+                        if tx.send(Completion::ScanProgress(id,generation,line)).await.is_err() { return; }
+                    }
+                    result = &mut result => {
+                        while let Ok(line) = lines.try_recv() {
+                            if tx.send(Completion::ScanProgress(id,generation,line)).await.is_err() { return; }
+                        }
+                        let _ = tx.send(Completion::ScanCompleted(id,generation,result)).await;
+                        break;
+                    }
+                }
+            }
+        });
+        self.scan = Some((Task { id, handle }, BTreeMap::new()));
+        self.emit(json!({"event":"operation","operation":id,"phase":"scanning","total":total,"network_generation":generation})).await;
+        Ok(id)
+    }
+
+    async fn stop_scan(&mut self, failure: Failure) {
+        if let Some((task, _)) = self.scan.take() {
+            let id = task.id;
+            drop(task);
+            self.outcome(id, Err(failure)).await;
+        }
+    }
+
+    async fn publish_scan(&mut self, id: u64, result: ResultSet, outcomes: BTreeMap<Id, Value>) {
+        let mut state = self.store.state.clone();
+        for sample in result.samples {
+            state.measurements.retain(|old| {
+                !(old.profile == sample.profile
+                    && old.revision == sample.revision
+                    && old.core == sample.core
+                    && old.endpoint == sample.endpoint
+                    && old.network == sample.network)
+            });
+            state.measurements.push(sample);
+        }
+        let data = json!({"coverage":result.coverage});
+        state.scan_coverage = Some(result.coverage);
+        state.scan_outcomes = outcomes;
+        let status = match self.store.commit(state) {
+            Ok(()) => {
+                self.changed("measurements").await;
+                if let Some(failure) = result.failure {
+                    self.emit(json!({"event":"operation","operation":id,"phase":"failed","failure":failure,"data":data})).await;
+                    return;
+                }
+                Ok(data)
+            }
+            Err(_) => Err(io_failure(
+                Stage::Publication,
+                "could not publish scan results",
+            )),
+        };
+        self.outcome(id, status).await;
+    }
+
+    fn ranks(&self) -> Vec<Value> {
+        let state = &self.store.state;
+        let entries: HashMap<_, _> = state
+            .profiles
+            .iter()
+            .map(|entry| (&entry.id, entry))
+            .collect();
+        let mut samples: Vec<_> = state
+            .measurements
+            .iter()
+            .filter(|sample| {
+                sample.network == self.network.key
+                    && sample.endpoint == state.settings.speed_endpoint
+                    && entries.get(&sample.profile).is_some_and(|entry| {
+                        let actual = self
+                            .active
+                            .as_ref()
+                            .filter(|active| active.profile == entry.id)
+                            .map(|active| active.session.core);
+                        let core = actual.or_else(|| {
+                            select(&entry.profile, state.settings.preferred_core)
+                                .ok()
+                                .map(|choice| choice.core)
+                        });
+                        core == Some(sample.core) && entry.profile.revision() == sample.revision
+                    })
+            })
+            .map(|sample| (speed::estimate(sample), sample))
+            .collect();
+        samples.sort_by_key(|(estimate, _)| *estimate);
+        let mut ranks = Vec::new();
+        let mut previous = 0;
+        for group in samples.chunk_by(|(left, _), (right, _)| left == right) {
+            let place = (2 * previous + group.len() + 1) as f64 / 2.0;
+            for (estimate, sample) in group {
+                ranks.push(json!({"profile":sample.profile,"place":place,"estimated_ms":estimate.millis(),
+                    "headers_us":sample.headers_us,"mbps":8.0 * sample.bytes as f64 / sample.body_us as f64}));
+            }
+            previous += group.len();
+        }
+        ranks
+    }
+
+    async fn start_archive(&mut self, path: PathBuf, preview: bool) -> Result<u64> {
+        ensure!(
+            self.archive.is_none(),
+            "an archive operation is already running"
+        );
+        ensure!(path.is_absolute(), "use an absolute archive path");
+        let id = self.next_id();
+        let tx = self.completed.clone();
+        if !preview {
+            self.store.validate_archive_destination(&path)?;
+            self.save_traffic()?;
+        }
+        let state = (!preview).then(|| self.store.state.clone());
+        let handle = tokio::spawn(async move {
+            let completion = if let Some(state) = state {
+                let destination = path.clone();
+                let result =
+                    tokio::task::spawn_blocking(move || state::prepare_write(&destination, &state))
+                        .await;
+                Completion::Exported(
+                    id,
+                    path,
+                    result
+                        .context("could not prepare archive")
+                        .and_then(|value| value),
+                )
+            } else {
+                let result =
+                    tokio::task::spawn_blocking(move || state::read_archive(&path).map(Box::new))
+                        .await;
+                Completion::ArchivePreview(
+                    id,
+                    result
+                        .context("could not read archive")
+                        .and_then(|value| value),
+                )
+            };
+            let _ = tx.send(completion).await;
+        });
+        self.archive = Some(Task { id, handle });
+        self.emit(json!({"event":"operation","operation":id,"phase":if preview {"reading_archive"} else {"writing_archive"}})).await;
+        Ok(id)
+    }
+
+    async fn import(&mut self, state: State) -> Result<()> {
+        let enabled = state.settings.autostart;
+        self.store.commit(state)?;
+        self.stop_transition(false).await?;
+        self.stop_check(Failure::cancelled()).await;
+        self.drop_active();
+        let pending: Vec<_> = self.fetches.drain().map(|(id, _)| id).collect();
+        for id in pending {
+            self.outcome(id, Err(Failure::cancelled())).await;
+        }
+        self.archive.take();
+        self.stop_scan(Failure::cancelled()).await;
+        self.attempted_refresh.clear();
+        self.health_by_profile.clear();
+        self.recovery_attempts = 0;
+        self.connection_error = None;
+        self.recover = Some(Instant::now());
+        if platform::autostart(enabled).is_err() {
+            self.emit(json!({"event":"diagnostic","failure":io_failure(Stage::Setup,"could not restore desktop autostart")})).await;
+        }
+        self.changed("all").await;
+        self.connection().await;
+        Ok(())
+    }
+
+    async fn cancel(&mut self, operation: u64) -> Result<()> {
+        if self
+            .transition
+            .as_ref()
+            .is_some_and(|pending| pending.task.id == operation)
+        {
+            self.stop_transition(true).await?;
+            if self.active.is_none() && self.store.state.intent.requested {
+                self.recover = Some(Instant::now());
+            }
+            self.connection().await;
+        } else if self.manual_check
+            && self
+                .checking
+                .as_ref()
+                .is_some_and(|task| task.id == operation)
+        {
+            self.stop_check(Failure::cancelled()).await;
+            self.next_check = self
+                .active
+                .as_ref()
+                .map(|active| Instant::now() + retry_delay(active.failures));
+            self.connection().await;
+        } else if self
+            .scan
+            .as_ref()
+            .is_some_and(|(task, _)| task.id == operation)
+        {
+            self.stop_scan(Failure::cancelled()).await;
+        } else if self.fetches.remove(&operation).is_some() {
+            self.outcome(operation, Err(Failure::cancelled())).await;
+        } else if self
+            .archive
+            .as_ref()
+            .is_some_and(|task| task.id == operation)
+        {
+            self.archive.take();
+            self.outcome(operation, Err(Failure::cancelled())).await;
+        } else {
+            anyhow::bail!("operation is no longer running");
+        }
+        Ok(())
+    }
+
+    async fn complete(&mut self, completion: Completion) {
+        match completion {
+            Completion::AuthorizingTun(id) => {
+                if self
+                    .transition
+                    .as_ref()
+                    .is_some_and(|pending| pending.task.id == id)
+                {
+                    self.emit(
+                        json!({"event":"operation","operation":id,"phase":"authorizing_tun"}),
+                    )
+                    .await;
+                }
+            }
+            Completion::ScanProgress(id, generation, progress) => {
+                if generation != self.network.generation {
+                    return;
+                }
+                let Some((task, outcomes)) = &mut self.scan else {
+                    return;
+                };
+                if task.id != id {
+                    return;
+                }
+                if let Ok(value) = serde_json::to_value(&progress) {
+                    outcomes.insert(progress.profile, value.clone());
+                    self.emit(json!({"event":"scan_progress","operation":id,"network_generation":generation,"result":value})).await;
+                }
+            }
+            Completion::ScanCompleted(id, generation, result) => {
+                if generation != self.network.generation
+                    || self.scan.as_ref().is_none_or(|(task, _)| task.id != id)
+                {
+                    return;
+                }
+                let (_, outcomes) = self.scan.take().unwrap();
+                self.publish_scan(id, result, outcomes).await;
+            }
+            Completion::Started(id, result) => {
+                if !self
+                    .transition
+                    .as_ref()
+                    .is_some_and(|pending| pending.task.id == id)
+                {
+                    return;
+                }
+                let pending = self.transition.take().unwrap();
+                let result = match result {
+                    Ok((session, capture))
+                        if !session.stopped()
+                            && (pending.intent.mode != Mode::Tun
+                                || capture
+                                    .as_ref()
+                                    .or_else(|| {
+                                        self.active
+                                            .as_ref()
+                                            .and_then(|active| active.capture.as_ref())
+                                    })
+                                    .is_some_and(|capture| !capture.stopped())) =>
+                    {
+                        let mut state = self.store.state.clone();
+                        state.intent = pending.intent.clone();
+                        state.routing = pending.routing.clone();
+                        self.collect_traffic(&mut state);
+                        match self.store.commit(state) {
+                            Ok(()) => {
+                                self.activate(
+                                    id,
+                                    pending.intent.clone(),
+                                    pending.routing.clone(),
+                                    session,
+                                    capture,
+                                )
+                                .await;
+                                self.changed("connection").await;
+                                Ok(json!({"session":id}))
+                            }
+                            Err(_) => Err(io_failure(
+                                Stage::Publication,
+                                "could not save connection state",
+                            )),
+                        }
+                    }
+                    Ok(_) => Err(Failure::interrupted()),
+                    Err(error) => Err(error),
+                };
+                if let Err(error) = &result {
+                    if self.active.is_some() || error.cause == Cause::AuthorizationRequired {
+                        if let Some(previous) = pending.previous {
+                            let mut state = self.store.state.clone();
+                            state.intent = previous;
+                            let _ = self.store.commit(state);
+                        }
+                        self.connection_error = Some(error.clone());
+                    } else {
+                        self.schedule_recovery(error.clone());
+                    }
+                    self.connection().await;
+                }
+                if pending.announce {
+                    self.outcome(id, result).await;
+                }
+            }
+            Completion::Exited(epoch, failure) => {
+                if self
+                    .active
+                    .as_ref()
+                    .is_some_and(|active| active.epoch == epoch)
+                {
+                    let _ = self.save_traffic();
+                    self.stop_check(failure.clone()).await;
+                    self.drop_active();
+                    self.schedule_recovery(failure);
+                    self.connection().await;
+                }
+            }
+            Completion::Verified {
+                check,
+                session,
+                network,
+                revision,
+                completed_at,
+                result,
+            } => {
+                self.verification(check, session, network, revision, completed_at, result)
+                    .await
+            }
+            Completion::Fetched {
+                operation,
+                epoch,
+                result,
+            } => {
+                let Some((target, _)) = self.fetches.remove(&operation) else {
+                    return;
+                };
+                let result = if epoch.is_some()
+                    && !self
+                        .active
+                        .as_ref()
+                        .is_some_and(|active| Some(active.epoch) == epoch && active.usable())
+                {
+                    Err(Failure::interrupted())
+                } else {
+                    match result {
+                        Ok((parsed, interval)) => self
+                            .publish_fetch(target, parsed, interval)
+                            .await
+                            .map_err(|error| {
+                                operation_failure(Stage::Publication, error.to_string())
+                            }),
+                        Err(error) => Err(error),
+                    }
+                };
+                self.outcome(operation, result).await;
+            }
+            Completion::ArchivePreview(id, result) => {
+                if !self.archive.as_ref().is_some_and(|task| task.id == id) {
+                    return;
+                }
+                self.archive.take();
+                let result = result.map(|state| {
+                    let token = Uuid::new_v4().to_string();
+                    let preview = json!({"token":token,"revision":state.revision,"schema":state.schema,
+                        "groups":state.groups.len(),"sources":state.sources.len(),"profiles":state.profiles.len(),
+                        "credentials":true,"intent":state.intent});
+                    self.preview = Some((token,*state));
+                    preview
+                }).map_err(|error| operation_failure(Stage::Validation,error.to_string()));
+                self.outcome(id, result).await;
+            }
+            Completion::Exported(id, path, result) => {
+                if !self.archive.as_ref().is_some_and(|task| task.id == id) {
+                    return;
+                }
+                self.archive.take();
+                let result = result
+                    .and_then(|file| state::publish(file, &path))
+                    .map(|()| Value::Null)
+                    .map_err(|_| io_failure(Stage::Publication, "could not write archive"));
+                self.outcome(id, result).await;
+            }
+        }
+    }
+}
+
+pub fn retry_delay(failures: usize) -> Duration {
+    Duration::from_secs(if failures == 0 {
+        30
+    } else {
+        [1, 1, 1, 2, 4, 8, 16, 30][(failures - 1).min(7)]
+    })
+}
+
+async fn deadline(when: Option<Instant>) {
+    if let Some(when) = when {
+        sleep_until(when).await;
+    } else {
+        std::future::pending().await
+    }
+}
+
+fn operation_failure(stage: Stage, message: impl Into<String>) -> Failure {
+    Failure::new(Scope::Operation, stage, Cause::InvalidInput, message)
+}
+
+fn io_failure(stage: Stage, message: impl Into<String>) -> Failure {
+    Failure::new(Scope::Client, stage, Cause::Io, message)
+}
+
+pub fn network_failure(changed: bool) -> Failure {
+    let (cause, message) = if changed {
+        (Cause::NetworkChanged, "host network path changed")
+    } else {
+        (
+            Cause::HostNetworkUnavailable,
+            "host network path is unavailable",
+        )
+    };
+    Failure::new(Scope::Network, Stage::Setup, cause, message)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::time::advance;
+
+    #[tokio::test(start_paused = true)]
+    async fn verification_delay_schedule_reaches_cap_and_restarts_after_success() {
+        let expected = [1, 1, 1, 2, 4, 8, 16, 30, 30, 30, 30, 1];
+        let failures = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 0, 1];
+        for (failures, seconds) in failures.into_iter().zip(expected) {
+            let time = Instant::now();
+            let check = tokio::spawn(deadline(Some(time + retry_delay(failures))));
+            advance(Duration::from_secs(seconds) - Duration::from_millis(1)).await;
+            assert!(!check.is_finished());
+            advance(Duration::from_millis(1)).await;
+            check.await.unwrap();
+            assert_eq!(time.elapsed(), Duration::from_secs(seconds));
+        }
+    }
+}
