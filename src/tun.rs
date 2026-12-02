@@ -207,6 +207,7 @@ async fn read_capture_logs(
         );
         dropped = batch.dropped_total;
         for entry in batch.entries {
+            let entry = Arc::unwrap_or_clone(entry);
             logs.record(&origin, entry.stream, entry.severity, entry.message);
         }
     }

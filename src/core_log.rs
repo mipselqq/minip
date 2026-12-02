@@ -4,6 +4,7 @@ use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
+    borrow::Cow,
     collections::{BTreeSet, VecDeque},
     sync::{
         Arc, LazyLock, Mutex,
@@ -116,16 +117,38 @@ pub struct Entry {
 
 #[derive(Debug, Serialize, Deserialize)]
 pub struct Batch {
-    pub entries: Vec<Entry>,
+    pub entries: Vec<Arc<Entry>>,
     pub cursor: u64,
     pub missed: u64,
     pub dropped_total: u64,
 }
 
-#[derive(Default)]
+impl Batch {
+    pub fn event(&self) -> impl Serialize + '_ {
+        #[derive(Serialize)]
+        struct CoreLogs<'a> {
+            event: &'static str,
+            data: &'a Batch,
+        }
+        CoreLogs {
+            event: "core_logs",
+            data: self,
+        }
+    }
+}
+
 struct History {
     last: u64,
-    entries: VecDeque<Entry>,
+    entries: VecDeque<Arc<Entry>>,
+}
+
+impl Default for History {
+    fn default() -> Self {
+        Self {
+            last: 0,
+            entries: VecDeque::with_capacity(HISTORY),
+        }
+    }
 }
 
 #[derive(Default)]
@@ -146,31 +169,33 @@ impl LogHub {
         severity: Severity,
         message: String,
     ) {
-        let timestamp = Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true);
-        let Ok(mut history) = self.0.history.try_lock() else {
-            self.drop_lines(1);
+        let entry = prepared_entry(origin, stream, severity, message);
+        self.append(std::iter::once(entry), 0);
+    }
+
+    fn append(&self, entries: impl ExactSizeIterator<Item = Arc<Entry>>, dropped: u64) {
+        if entries.len() == 0 {
+            self.drop_lines(dropped);
             return;
-        };
-        history.last += 1;
-        if history.entries.len() == HISTORY {
-            history.entries.pop_front();
         }
-        let sequence = history.last;
-        let context = &origin.context;
-        history.entries.push_back(Entry {
-            sequence,
-            timestamp,
-            core: origin.core,
-            source: context.source,
-            instance: origin.instance,
-            session: context.session,
-            operation: context.operation,
-            profile: context.profile.clone(),
-            stream,
-            severity,
-            message,
-        });
-        drop(history);
+
+        // Entries and ring storage are allocated before locking. Evicted messages are
+        // released after unlocking, and readers retain only references to the entries.
+        let mut evicted = [const { None }; BATCH];
+        {
+            let mut history = self.0.history.lock().expect("core log history");
+            for (index, mut entry) in entries.enumerate() {
+                history.last += 1;
+                Arc::get_mut(&mut entry)
+                    .expect("prepared entry is unique")
+                    .sequence = history.last;
+                if history.entries.len() == HISTORY {
+                    evicted[index] = history.entries.pop_front();
+                }
+                history.entries.push_back(entry);
+            }
+            self.0.dropped.fetch_add(dropped, Ordering::Relaxed);
+        }
         self.0.changed.notify_one();
     }
 
@@ -182,19 +207,14 @@ impl LogHub {
     }
 
     pub fn batch(&self, after: u64) -> Batch {
+        let mut entries = Vec::with_capacity(BATCH);
         let history = self.0.history.lock().expect("core log history");
         let after = after.min(history.last);
         let first = history.entries.front().map_or(0, |entry| entry.sequence);
         let missed = first.saturating_sub(after.saturating_add(1));
         let offset =
             usize::try_from(after.saturating_add(1).saturating_sub(first)).unwrap_or(usize::MAX);
-        let entries: Vec<_> = history
-            .entries
-            .iter()
-            .skip(offset)
-            .take(BATCH)
-            .cloned()
-            .collect();
+        entries.extend(history.entries.iter().skip(offset).take(BATCH).cloned());
         Batch {
             cursor: entries.last().map_or(after, |entry| entry.sequence),
             entries,
@@ -217,6 +237,28 @@ impl LogHub {
         let hub = self.clone();
         tokio::spawn(async move { drain(input, hub, origin, stream, redactor).await })
     }
+}
+
+fn prepared_entry(
+    origin: &Origin,
+    stream: Stream,
+    severity: Severity,
+    message: String,
+) -> Arc<Entry> {
+    let context = &origin.context;
+    Arc::new(Entry {
+        sequence: 0,
+        timestamp: Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true),
+        core: origin.core,
+        source: context.source,
+        instance: origin.instance,
+        session: context.session,
+        operation: context.operation,
+        profile: context.profile.clone(),
+        stream,
+        severity,
+        message,
+    })
 }
 
 pub struct Subscriber {
@@ -283,6 +325,7 @@ async fn drain(
         budget: LINES_PER_SECOND,
         private_block: false,
     };
+    let mut pending = Vec::with_capacity(BATCH);
     loop {
         let size = input.read(&mut buffer).await.unwrap_or_default();
         let data = &buffer[..size];
@@ -291,6 +334,16 @@ async fn drain(
             reader.budget = LINES_PER_SECOND;
         }
         let mut dropped = 0;
+        let mut stage = |line: &[u8], oversize| match reader.line(&redactor, line, oversize) {
+            Ok(Some((severity, message))) => {
+                pending.push(prepared_entry(&origin, stream, severity, message));
+                if pending.len() == BATCH {
+                    hub.append(pending.drain(..), std::mem::take(&mut dropped));
+                }
+            }
+            Ok(None) => {}
+            Err(()) => dropped += 1,
+        };
         for chunk in data.split_inclusive(|byte| *byte == b'\n') {
             let complete = chunk.last() == Some(&b'\n');
             let chunk = if complete {
@@ -304,19 +357,19 @@ async fn drain(
                 oversize = true;
             }
             if complete {
-                dropped += reader.record(&hub, &origin, stream, &redactor, &line, oversize);
+                stage(&line, oversize);
                 oversize = false;
                 line.clear();
             }
         }
         if size == 0 {
             if !line.is_empty() || oversize {
-                dropped += reader.record(&hub, &origin, stream, &redactor, &line, oversize);
+                stage(&line, oversize);
             }
-            hub.drop_lines(dropped);
+            hub.append(pending.drain(..), dropped);
             return;
         }
-        hub.drop_lines(dropped);
+        hub.append(pending.drain(..), dropped);
         tokio::task::yield_now().await;
     }
 }
@@ -327,30 +380,27 @@ struct LineFilter {
 }
 
 impl LineFilter {
-    fn record(
+    fn line(
         &mut self,
-        hub: &LogHub,
-        origin: &Origin,
-        stream: Stream,
         redactor: &Redactor,
         line: &[u8],
         oversize: bool,
-    ) -> u64 {
+    ) -> Result<Option<(Severity, String)>, ()> {
         // Check for block markers even on an oversized line with an otherwise discarded suffix.
         if line.windows(11).any(|window| window == b"-----BEGIN ") {
             self.private_block = true;
         }
         let Ok(line) = std::str::from_utf8(line) else {
-            return 1;
+            return Err(());
         };
         if self.budget == 0 || oversize {
             if line.contains("-----END ") {
                 self.private_block = false;
             }
-            return 1;
+            return Err(());
         }
         if line.trim().is_empty() {
-            return 0;
+            return Ok(None);
         }
         self.budget -= 1;
         let clean = clean_text(line);
@@ -361,12 +411,9 @@ impl LineFilter {
             if clean.contains("-----END ") {
                 self.private_block = false;
             }
-            return 1;
+            return Err(());
         }
-        if let Some((severity, message)) = redactor.message(&clean) {
-            hub.record(origin, stream, severity, message);
-        }
-        0
+        Ok(redactor.message(&clean))
     }
 }
 
@@ -593,16 +640,16 @@ impl Redactor {
             return None;
         }
         let (severity, message) = classify(line);
-        let message = if SENSITIVE_FIELD.is_match(&message)
-            || CONFIG.is_match(&message)
+        let message = if SENSITIVE_FIELD.is_match(message)
+            || CONFIG.is_match(message)
             || message.contains("-----BEGIN ")
             || message.contains("-----END ")
         {
-            "[redacted sensitive core output]".to_owned()
+            Cow::Borrowed("[redacted sensitive core output]")
         } else {
-            redact_fragments(&message, self.values.as_ref())
+            redact_fragments(message, self.values.as_ref())
         };
-        let mut message = message;
+        let mut message = message.into_owned();
         if message.len() > MAX_LINE {
             let end = (0..=MAX_LINE - 3)
                 .rev()
@@ -615,11 +662,14 @@ impl Redactor {
     }
 }
 
-fn redact_fragments(message: &str, values: Option<&Regex>) -> String {
+fn redact_fragments<'a>(message: &'a str, values: Option<&Regex>) -> Cow<'a, str> {
     let patterns = [&*URL, &*OPAQUE].into_iter().chain(values);
     let mut spans: Vec<_> = patterns
         .flat_map(|pattern| pattern.find_iter(message).map(|piece| piece.range()))
         .collect();
+    if spans.is_empty() {
+        return Cow::Borrowed(message);
+    }
     spans.sort_unstable_by_key(|span| span.start);
     let mut result = String::new();
     let mut end = 0;
@@ -631,41 +681,49 @@ fn redact_fragments(message: &str, values: Option<&Regex>) -> String {
         end = end.max(span.end);
     }
     result.push_str(&message[end..]);
-    result
+    Cow::Owned(result)
 }
 
-fn clean_text(line: &str) -> String {
+fn safe_character(ch: char) -> bool {
+    !ch.is_control()
+        && !matches!(ch,
+        '\u{00ad}' | '\u{061c}' | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{feff}')
+}
+
+fn clean_text(line: &str) -> Cow<'_, str> {
     let stripped = ESCAPE.replace_all(line, "");
-    stripped.chars().filter(|ch| !ch.is_control() && !matches!(*ch,
-        '\u{00ad}' | '\u{061c}' | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{feff}')).collect()
+    if stripped.chars().all(safe_character) {
+        stripped
+    } else {
+        Cow::Owned(stripped.chars().filter(|&ch| safe_character(ch)).collect())
+    }
 }
 
-fn classify(line: &str) -> (Severity, String) {
+fn classify(line: &str) -> (Severity, &str) {
     if let Some(frame) = LOGRUS.captures(line) {
         let severity = Severity::parse(&frame[1]).unwrap_or(Severity::Unknown);
-        let msg = &frame[2];
+        let msg = frame.get(2).expect("message matched").as_str();
         // Keep escaped content escaped. Decoding it would introduce new control characters.
         return (
             severity,
             msg.strip_prefix('"')
                 .and_then(|msg| msg.strip_suffix('"'))
-                .unwrap_or(msg)
-                .into(),
+                .unwrap_or(msg),
         );
     }
     if line.starts_with("Failed to start:") {
-        return (Severity::Error, line.to_owned());
+        return (Severity::Error, line);
     }
     if line.starts_with("fatal error:") || line.starts_with("panic:") {
-        return (Severity::Fatal, line.to_owned());
+        return (Severity::Fatal, line);
     }
     if let Some(frame) = PREFIX.captures(line) {
         return (
             Severity::parse(&frame[1]).unwrap_or(Severity::Unknown),
-            line[frame.get(0).expect("prefix match").end()..].to_owned(),
+            &line[frame.get(0).expect("prefix match").end()..],
         );
     }
-    (Severity::Unknown, line.to_owned())
+    (Severity::Unknown, line)
 }
 
 #[cfg(test)]
@@ -835,6 +893,66 @@ mod tests {
             received + hub.batch(cursor).dropped_total as usize,
             LINES_PER_SECOND + 13
         );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn concurrent_capture_admits_every_valid_line_with_or_without_a_subscriber() {
+        const PIPES: usize = 16;
+        let total = (PIPES * LINES_PER_SECOND) as u64;
+        for subscribed in [false, true] {
+            let hub = LogHub::default();
+            let (setting, rx) = watch::channel(Some(0));
+            let display = subscribed.then(|| {
+                let mut subscriber = Subscriber::new(hub.clone(), rx);
+                tokio::spawn(async move {
+                    while let Some(batch) = subscriber.next().await {
+                        tokio::task::yield_now().await;
+                        assert!(batch.entries.len() <= BATCH);
+                        assert_eq!(batch.dropped_total, 0);
+                    }
+                })
+            });
+            let fixture = "[Info] outbound proxy handshake completed for example.invalid\n"
+                .repeat(LINES_PER_SECOND)
+                .into_bytes();
+            let tasks: Vec<_> = (0..PIPES)
+                .map(|_| {
+                    hub.capture(
+                        std::io::Cursor::new(fixture.clone()),
+                        origin(Source::Test),
+                        Stream::Stdout,
+                        Arc::default(),
+                    )
+                })
+                .collect();
+            for task in tasks {
+                task.await.unwrap();
+            }
+
+            let mut first = true;
+            let mut cursor = 0;
+            let mut count = 0;
+            loop {
+                let batch = hub.batch(cursor);
+                assert_eq!(batch.dropped_total, 0, "subscriber enabled: {subscribed}");
+                assert_eq!(batch.missed, if first { total - HISTORY as u64 } else { 0 });
+                if batch.entries.is_empty() {
+                    break;
+                }
+                first = false;
+                for entry in batch.entries {
+                    count += 1;
+                    assert_eq!(entry.sequence, total - HISTORY as u64 + count as u64);
+                }
+                cursor = batch.cursor;
+            }
+            assert_eq!(count, HISTORY);
+            assert_eq!(cursor, total);
+            drop(setting);
+            if let Some(display) = display {
+                display.await.unwrap();
+            }
+        }
     }
 
     #[tokio::test]

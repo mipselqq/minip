@@ -105,12 +105,11 @@ async fn run() -> Result<()> {
     let writer = tokio::spawn(async move {
         let mut stdout = tokio::io::stdout();
         loop {
-            let event = tokio::select! {
+            let mut line = tokio::select! {
                 biased;
-                event = output.recv() => match event { Some(event) => event, None => break },
-                Some(batch) = logs.next() => json!({"event":"core_logs","data":batch}),
+                event = output.recv() => match event { Some(event) => serde_json::to_vec(&event)?, None => break },
+                Some(batch) = logs.next() => serde_json::to_vec(&batch.event())?,
             };
-            let mut line = serde_json::to_vec(&event)?;
             line.push(b'\n');
             stdout.write_all(&line).await?;
             stdout.flush().await?;
