@@ -1,0 +1,42 @@
+# Linux Qt Quick frontend
+
+Build with Qt 6.4 or newer and the Quick, Quick Controls 2, Widgets, and Quick Dialogs runtime modules.
+
+```sh
+cmake -S frontend -B build/frontend -DCMAKE_BUILD_TYPE=Release
+cmake --build build/frontend
+cmake --install build/frontend --prefix /path/to/install
+```
+
+The installed `bin/minip` launches `minip-backend` from the same directory. Set `MINIP_BACKEND` to an executable path for development. The client uses KDE’s desktop Qt Quick style when present and Fusion otherwise. It uses Qt Wayland in a Wayland session and Qt xcb in an X11 session. Install the corresponding Qt platform module. `QT_QPA_PLATFORM` and Qt’s `-platform` option override session detection.
+
+## Verification
+
+The optional QtTest target uses a scripted backend and synthetic profiles. It covers numeric sorting, sidebar drag reordering, selection and filtered Ctrl+A, import rejections, typed verification, the actual active adapter, scan cancellation and stale events, a run-level infrastructure error, settings, routing validation, archive replacement, graceful exit and stdout EOF before process exit.
+
+```sh
+cmake -S frontend -B build/frontend -DCMAKE_BUILD_TYPE=Release -DMINIP_FRONTEND_TESTS=ON
+cmake --build build/frontend
+ctest --test-dir build/frontend --output-on-failure
+QT_QUICK_CONTROLS_STYLE=org.kde.desktop ctest --test-dir build/frontend --output-on-failure
+```
+
+A Qt 6.12 build installed successfully and launched the sibling Rust backend with an isolated state directory. On KDE with both display variables set, the frontend loaded Wayland for the Wayland session. With X11 session selection it loaded xcb against the available XWayland server. The environment and command-line overrides each loaded the offscreen plugin.
+
+On a Ryzen 7 8845HS with Radeon 780M Graphics, the 119.89 Hz panel was tested under Breeze Dark via XWayland and OpenGL. The 3.4-second scripted run scrolled, resized and sorted live measurements. The table shows swap intervals and missed periods estimated from those intervals.
+
+| Profiles | Median | 95th percentile | Maximum | Estimated missed periods | Peak profile delegates |
+|---:|---:|---:|---:|---:|---:|
+| 2,500 | 8.35 ms | 8.76 ms | 14.34 ms | 1 | 31 |
+| 25,000 | 8.34 ms | 8.76 ms | 11.27 ms | 0 | 31 |
+
+The benchmark is reproducible with the regression executable on a real desktop.
+
+```sh
+TEST_PERFORMANCE=1 TEST_PROFILE_COUNT=2500 \
+MINIP_BACKEND="$PWD/frontend/tests/mock_backend.py" \
+QT_QPA_PLATFORM=xcb QT_QUICK_CONTROLS_STYLE=org.kde.desktop \
+build/frontend/minip_frontend_test benchmark
+```
+
+Full desktop PolicyKit authorization and live theme-change inspection remain to be verified on an installed build. The protocol provides the running core ID and the next-start adapter explanation. The UI presents both when they differ.

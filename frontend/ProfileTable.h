@@ -1,6 +1,7 @@
 #pragma once
 
 #include <QAbstractListModel>
+#include <QSet>
 #include <QTimer>
 #include <array>
 
@@ -63,6 +64,12 @@ private:
     };
     void rebuild();
     void scheduleRefresh();
+    Row makeRow(const QVariantMap &item, int number) const;
+    bool matches(const Row &row) const;
+    bool orderedBefore(const Row &left, const Row &right) const;
+    bool updateMeasurements();
+    void moveRow(int from, int destination);
+    void indexRows();
     void processEvent(const QString &name, const QVariantMap &event);
     void clearScan();
 
@@ -75,6 +82,11 @@ private:
     bool m_ranksCurrent = false;
     bool m_outcomesCurrent = false;
     QHash<QString, QVariantMap> m_provisional;
+    QHash<QString, QVariantMap> m_ranks;
+    QVariantMap m_outcomes;
+    QHash<QString, int> m_groupEnds;
+    QSet<QString> m_dirtyRows;
+    bool m_fullRefresh = true;
 
     Backend &m_backend;
     QList<Row> m_rows;

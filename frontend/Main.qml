@@ -92,6 +92,7 @@ ApplicationWindow {
     function editSettings() {
         if (backend.capabilities.defaults || backend.state.ranks !== undefined)
             defaultsRequest = backend.request("defaults")
+        advanced.happAgent = backend.happAgent()
         advanced.edit()
     }
 
@@ -191,6 +192,8 @@ ApplicationWindow {
             }
             if (!ok) {
                 window.problem = desktop.explain(failure) || qsTr("The backend rejected the request.")
+                if (!window.visible && command === "apply_routing")
+                    desktop.notify(qsTr("Routing policy could not be applied"), window.problem)
                 return
             }
             if (command === "import") {
@@ -427,7 +430,10 @@ ApplicationWindow {
                 id: operations
                 objectName: "operations"
                 Layout.fillWidth: true
-                onProblem: text => window.problem = text
+                onProblem: function(text) {
+                    window.problem = text
+                    if (!window.visible) desktop.notify(qsTr("minip"), text)
+                }
                 onPreviewReady: function(data) {
                     window.importPreview = data
                     confirmation.open()
@@ -565,11 +571,21 @@ ApplicationWindow {
                 required property var modelData
                 required property int index
                 width: ListView.view.width
-                Label {
+                ColumnLayout {
                     Layout.fillWidth: true
-                    textFormat: Text.PlainText
-                    text: modelData.label || qsTr("Source %1").arg(index + 1)
-                    elide: Text.ElideRight
+                    Label {
+                        Layout.fillWidth: true
+                        textFormat: Text.PlainText
+                        text: modelData.label || qsTr("Source %1").arg(index + 1)
+                        elide: Text.ElideRight
+                    }
+                    Label {
+                        Layout.fillWidth: true
+                        text: modelData.last_refresh
+                              ? qsTr("Updated %1").arg(new Date(modelData.last_refresh * 1000).toLocaleString(Qt.locale(), Locale.ShortFormat))
+                              : qsTr("No recorded refresh")
+                        elide: Text.ElideRight
+                    }
                 }
                 CheckBox {
                     text: qsTr("Automatic updates")

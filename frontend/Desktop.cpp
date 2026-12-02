@@ -55,9 +55,12 @@ Desktop::Desktop(Backend &backend, QObject *parent)
             action->setCheckable(true);
             action->setChecked(id == appliedPolicy());
             action->setEnabled(m_backend.ready());
-            connect(action, &QAction::triggered, this, [this, id] {
+            connect(action, &QAction::triggered, this, [this, id, choice] {
+                for (auto *entry : choice->actions())
+                    entry->setChecked(entry->data().toString() == appliedPolicy());
                 m_backend.request("apply_routing", {{"route", id}});
             });
+            action->setData(id);
         }
     });
     updateTray();
@@ -161,7 +164,13 @@ void Desktop::updateTray()
             break;
         }
     }
-    const QString text = active.isEmpty() ? status() : healthTip();
+    QString text = active.isEmpty() ? status() : healthTip();
+    const QString phase = connection.value("phase").toString();
+    if (!active.isEmpty() && phase == "starting")
+        text += '\n' + status();
+    const auto failure = connection.value("failure").toMap();
+    if (phase == "active" && !failure.isEmpty())
+        text += '\n' + Backend::failureText(failure);
     const QString title = name.isEmpty() ? tr("minip") : name;
     m_tray.setToolTip(title + '\n' + text);
     const QString current = marker();
@@ -170,7 +179,9 @@ void Desktop::updateTray()
         m_marker = current;
         m_tray.setIcon(StatusIcon::tray(current));
     }
-    m_statusAction->setText(text.section('\n', 0, 0));
+    QString menuStatus = phase == "active" && !failure.isEmpty()
+        ? Backend::failureText(failure) : status();
+    m_statusAction->setText(menuStatus.replace("&", "&&"));
     m_disconnectAction->setEnabled(connection.value("intent").toMap().value("requested").toBool()
                                    || !active.isEmpty());
     m_policyMenu->setEnabled(m_backend.ready());

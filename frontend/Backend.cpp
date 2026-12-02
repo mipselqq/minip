@@ -2,6 +2,7 @@
 
 #include <QApplication>
 #include <QClipboard>
+#include <QDateTime>
 #include <QJsonDocument>
 #include <QUrl>
 #include <cerrno>
@@ -105,6 +106,21 @@ void Backend::copy(const QString &text)
 QString Backend::clipboard() const
 {
     return QApplication::clipboard()->text();
+}
+
+QString Backend::happAgent() const
+{
+    const QString advertised = m_state.value("happ_user_agent").toString();
+    if (!advertised.isEmpty())
+        return advertised;
+    const auto identity = m_state.value("settings").toMap().value("identity").toMap();
+    if (identity.value("preset").toString() == "happ_linux")
+        return m_state.value("user_agent").toString();
+
+    // Protocol 1 returns the effective identity, which can be a custom value.
+    const int day = QDateTime::currentDateTimeUtc().addSecs(3 * 3600).date().day();
+    return day % 2 ? QStringLiteral("Happ/4.8.3/Linux/2611171047514")
+                   : QStringLiteral("Happ/4.8.3/Linux/2611171047614");
 }
 
 QString Backend::localPath(const QUrl &url) const

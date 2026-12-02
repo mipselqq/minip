@@ -136,6 +136,22 @@ Item {
         choose(currentId ? [currentId] : [])
     }
 
+    component GroupPointer: MouseArea {
+        id: pointer
+        anchors.fill: parent
+        acceptedButtons: Qt.LeftButton
+        preventStealing: true
+        required property string group
+        property point pressedAt
+        onPressed: mouse => { pressedAt = Qt.point(mouse.x, mouse.y) }
+        onReleased: mouse => {
+            if (Math.abs(mouse.y - pressedAt.y) > 8)
+                view.dropGroup(group, pointer, Qt.point(mouse.x, mouse.y))
+            else if (containsMouse)
+                view.groupClicked(group)
+        }
+    }
+
     FontMetrics { id: tableMetrics; font: prototype.font }
     Label { id: prototype; visible: false }
 
@@ -151,8 +167,9 @@ Item {
                 row = profileTable.indexOf(view.currentId)
             if (row < 0) return
             table.forceLayout()
+            table.positionViewAtIndex(row, ListView.Beginning)
             const bottom = Math.max(0, table.contentHeight - table.height)
-            table.contentY = table.originY + Math.min(bottom, row * view.rowHeight + view.scrollOffset)
+            table.contentY = Math.min(table.originY + bottom, table.contentY + view.scrollOffset)
         }
     }
 
@@ -202,12 +219,7 @@ Item {
                     acceptedButtons: Qt.RightButton
                     onTapped: view.groupMenu(groupItem.modelData.id)
                 }
-                DragHandler {
-                    target: null
-                    acceptedDevices: PointerDevice.Mouse
-                    onActiveChanged: if (!active && Math.abs(translation.y) > 5)
-                                         view.dropGroup(groupItem.modelData.id, groupItem, centroid.position)
-                }
+                GroupPointer { group: groupItem.modelData.id }
             }
 
             TapHandler {
@@ -336,13 +348,36 @@ Item {
                     focusPolicy: Qt.NoFocus
                     Accessible.name: groupHeader ? groupName : cells[3] || ""
                     Accessible.description: activeProfile ? desktop.healthTip : missing ? qsTr("Missing from subscription") : ""
+                    HoverHandler { id: rowHover }
+                    readonly property string tip: {
+                        if (groupHeader || !rowHover.hovered) return ""
+                        let x = rowHover.point.position.x
+                        for (let column = 0; column < view.columns.length; ++column) {
+                            if (x < view.cellWidth(column)) {
+                                switch (column) {
+                                case 2: return coreReason
+                                case 3: return ((activeProfile ? desktop.healthTip : "")
+                                               + (missing ? "\n" + qsTr("Missing from subscription") : "")).trim()
+                                case 4:
+                                case 5: return measurementTip
+                                case 6: return rankEstimate
+                                default: return ""
+                                }
+                            }
+                            x -= view.cellWidth(column)
+                        }
+                        return ""
+                    }
+                    ToolTip.visible: tip.length > 0
+                    ToolTip.delay: 450
+                    ToolTip.text: tip
                     // Pointer handlers keep the modifiers available for range and toggle selection.
                     TapHandler {
                         id: selectionTap
+                        enabled: !row.groupHeader
                         acceptedButtons: Qt.LeftButton
                         onTapped: function() {
-                            if (row.groupHeader) view.groupClicked(row.groupId)
-                            else view.clickProfile(row.profileId, row.groupId, selectionTap.point.modifiers)
+                            view.clickProfile(row.profileId, row.groupId, selectionTap.point.modifiers)
                         }
                         onDoubleTapped: if (!row.groupHeader) view.activation(row.profileId)
                     }
@@ -353,12 +388,9 @@ Item {
                             else view.contextProfile(row.profileId, row.groupId)
                         }
                     }
-                    DragHandler {
+                    GroupPointer {
                         enabled: row.groupHeader
-                        acceptedDevices: PointerDevice.Mouse
-                        target: null
-                        onActiveChanged: if (!active && Math.abs(translation.y) > 5)
-                                             view.dropGroup(row.groupId, row, centroid.position)
+                        group: row.groupId
                     }
 
                     contentItem: Item {
@@ -383,49 +415,29 @@ Item {
                             visible: !row.groupHeader
                             Repeater {
                                 model: row.groupHeader ? 0 : view.columns.length
-                                Item {
-                                    id: cell
+                                Label {
                                     required property int index
                                     width: view.cellWidth(index)
                                     height: row.height
-                                    readonly property string tip: index === 2 ? row.coreReason
-                                        : index === 4 || index === 5 ? row.measurementTip
-                                        : index === 6 ? row.rankEstimate
-                                        : index === 3 ? (row.activeProfile ? desktop.healthTip : "")
-                                                       + (row.missing ? "\n" + qsTr("Missing from subscription") : "")
-                                        : ""
-                                    RowLayout {
-                                        anchors.fill: parent
-                                        anchors.leftMargin: 5
-                                        anchors.rightMargin: 5
-                                        spacing: 4
-                                        Image {
-                                            visible: cell.index === 3 && row.activeProfile && desktop.marker !== ""
-                                            source: visible ? "image://status/" + desktop.marker : ""
-                                            Layout.preferredWidth: 16
-                                            Layout.preferredHeight: 16
-                                        }
-                                        Label {
-                                            Layout.fillWidth: true
-                                            text: row.cells[cell.index] || ""
-                                            textFormat: Text.PlainText
-                                            color: row.foreground
-                                            elide: Text.ElideRight
-                                            horizontalAlignment: cell.index === 0 || cell.index >= 4 ? Text.AlignRight : Text.AlignLeft
-                                        }
-                                        Label {
-                                            visible: cell.index === 3 && row.missing
-                                            text: qsTr("Missing")
-                                            color: row.foreground
-                                            font.italic: true
-                                        }
-                                    }
-                                    HoverHandler { id: hover }
-                                    ToolTip.visible: hover.hovered && tip.length > 0
-                                    ToolTip.delay: 450
-                                    ToolTip.text: tip.trim()
+                                    leftPadding: index === 3 && row.activeProfile ? 25 : 5
+                                    rightPadding: 5
+                                    text: (row.cells[index] || "") + (index === 3 && row.missing
+                                         ? " · " + qsTr("Missing") : "")
+                                    textFormat: Text.PlainText
+                                    color: row.foreground
+                                    elide: Text.ElideRight
+                                    verticalAlignment: Text.AlignVCenter
+                                    horizontalAlignment: index === 0 || index >= 4 ? Text.AlignRight : Text.AlignLeft
                                 }
                             }
+                        }
+                        Image {
+                            x: view.cellWidth(0) + view.cellWidth(1) + view.cellWidth(2) + 5
+                            anchors.verticalCenter: parent.verticalCenter
+                            width: 16
+                            height: 16
+                            visible: row.activeProfile && desktop.marker !== ""
+                            source: visible ? "image://status/" + desktop.marker : ""
                         }
                         Rectangle {
                             anchors.fill: parent

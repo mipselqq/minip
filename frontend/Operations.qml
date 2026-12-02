@@ -180,6 +180,7 @@ ColumnLayout {
 
     Dialog {
         id: rejectionDialog
+        objectName: "rejectionDialog"
         parent: Overlay.overlay
         anchors.centerIn: parent
         width: Math.min(parent.width - 30, 620)

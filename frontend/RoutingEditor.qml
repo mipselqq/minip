@@ -59,6 +59,13 @@ Dialog {
         requestId = 0
         if (!ok) {
             feedback = desktop.explain(failure) || qsTr("The routing profile could not be saved.")
+            if (failure.line > 0) {
+                const lines = draft.text.split("\n")
+                const line = Math.min(failure.line - 1, lines.length - 1)
+                const start = lines.slice(0, line).reduce((offset, text) => offset + text.length + 1, 0)
+                draft.forceActiveFocus()
+                draft.select(start, start + lines[line].length)
+            }
             return
         }
         routeId = data.route

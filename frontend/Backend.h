@@ -32,6 +32,7 @@ public:
     Q_INVOKABLE void shutdown(bool restart);
     Q_INVOKABLE void copy(const QString &text);
     Q_INVOKABLE QString clipboard() const;
+    Q_INVOKABLE QString happAgent() const;
     Q_INVOKABLE QString localPath(const QUrl &url) const;
 
     void start();

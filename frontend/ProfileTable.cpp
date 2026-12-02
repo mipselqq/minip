@@ -64,7 +64,8 @@ ProfileTable::ProfileTable(Backend &backend, QObject *parent)
     m_refreshTimer.setSingleShot(true);
     m_refreshTimer.setInterval(80);
     connect(&m_refreshTimer, &QTimer::timeout, this, [this] {
-        rebuild();
+        if (m_fullRefresh || !updateMeasurements())
+            rebuild();
         if (m_scan && !m_scanPublishing)
             emit scanProgress(m_scan, m_provisional.size(), m_scanTotal);
     });
@@ -96,6 +97,7 @@ ProfileTable::ProfileTable(Backend &backend, QObject *parent)
             clearScan();
         }
         m_liveValues = values;
+        m_fullRefresh = true;
         scheduleRefresh();
     });
 }
@@ -108,6 +110,8 @@ void ProfileTable::scheduleRefresh()
 
 void ProfileTable::clearScan()
 {
+    if (!m_provisional.isEmpty())
+        m_fullRefresh = true;
     m_scan = 0;
     m_scanTotal = 0;
     m_generation.clear();
@@ -151,13 +155,15 @@ void ProfileTable::processEvent(const QString &name, const QVariantMap &event)
     if (outcome == "failed" && failure.value("scope").toString() != "profile")
         return;
     m_provisional.insert(profile, result);
+    m_dirtyRows.insert(profile);
     scheduleRefresh();
 }
 
 bool ProfileTable::Row::operator==(const Row &other) const
 {
     return group == other.group && title == other.title && reason == other.reason
-        && estimate == other.estimate && measurementTip == other.measurementTip && missing == other.missing && cells == other.cells;
+        && estimate == other.estimate && measurementTip == other.measurementTip
+        && missing == other.missing && cells == other.cells && values == other.values;
 }
 
 int ProfileTable::rowCount(const QModelIndex &parent) const
@@ -290,113 +296,222 @@ int ProfileTable::nextProfile(int from, int direction) const
     return -1;
 }
 
+void ProfileTable::indexRows()
+{
+    m_indices.clear();
+    m_indices.reserve(m_rows.size());
+    m_groupEnds.clear();
+    for (int i = 0; i < m_rows.size(); ++i) {
+        const auto &row = m_rows.at(i);
+        m_indices.insert(row.key(), i);
+        m_groupEnds.insert(row.group, i + 1);
+    }
+}
+
+ProfileTable::Row ProfileTable::makeRow(const QVariantMap &item, int number) const
+{
+    const auto active = m_backend.connection().value("active").toMap();
+    const QString activeId = active.value("profile").toString();
+    Row row;
+    row.id = item.value("id").toString();
+    row.group = item.value("group").toString();
+    row.missing = item.value("missing").toBool();
+    const auto adapter = item.value("adapter").toMap();
+    const bool running = row.id == activeId;
+    const QVariant core = running ? active.value("core") : adapter.value("core");
+    row.reason = running ? active.value("adapter_reason").toString() : QString();
+    if (row.reason.isEmpty()) {
+        if (running && core != adapter.value("core"))
+            row.reason = tr("This session is running %1. The next activation would use %2. %3")
+                .arg(coreName(core), coreName(adapter.value("core")), adapter.value("reason").toString());
+        else
+            row.reason = adapter.value("reason").toString();
+    }
+    const auto rank = m_ranks.value(row.id);
+    const auto committed = m_outcomes.value(row.id).toMap();
+    const auto progress = m_provisional.value(row.id);
+    const auto result = progress.isEmpty() ? committed : progress;
+    const QString outcome = result.value("outcome").toString();
+    QVariant rate = rank.value("mbps");
+    QVariant headers;
+    if (!rank.value("headers_us").isNull())
+        headers = rank.value("headers_us").toDouble() / 1000.0;
+    QVariant place = rank.value("place");
+    QVariant estimate = rank.value("estimated_ms");
+    if (outcome == "confirmed" && !progress.isEmpty()) {
+        const auto sample = result.value("measurement").toMap();
+        const auto body = sample.value("body_us").toDouble();
+        if (body > 0) {
+            rate = 8.0 * sample.value("bytes").toDouble() / body;
+            headers = sample.value("headers_us").toDouble() / 1000.0;
+            place.clear();
+            estimate.clear();
+            row.measurementTip = tr("Confirmed in the current scan. Site Rank updates when the scan is published.");
+        }
+    } else if (outcome == "screening" && !progress.isEmpty()) {
+        const auto body = result.value("body_us").toDouble();
+        if (body > 0 && rate.isNull()) {
+            rate = 8.0 * result.value("bytes").toDouble() / body;
+            headers = result.value("headers_us").toDouble() / 1000.0;
+        }
+        row.measurementTip = tr("Screening sample. A confirmed measurement requires a separate download.");
+    } else if (outcome == "failed") {
+        const auto failure = result.value("failure").toMap();
+        if (failure.value("scope").toString() == "profile")
+            row.measurementTip = Backend::failureText(failure);
+    } else if (outcome == "deferred") {
+        row.measurementTip = tr("Deferred by the scan");
+    }
+    if (headers.isNull() && running) {
+        const auto health = active.value("health").toMap();
+        const auto verified = health.value("result").toMap().value("headers_us");
+        if (health.value("state").toString() == "connected" && !verified.isNull())
+            headers = verified.toDouble() / 1000.0;
+    }
+    if (row.measurementTip.isEmpty() && rate.isNull() && headers.isNull())
+        row.measurementTip = tr("No measurement on this network");
+    row.values = {number, item.value("protocol"), coreName(core), item.value("name"),
+                  rate, headers, place, item.value("rx"), item.value("tx")};
+    if (running) {
+        row.values[Rx] = addTraffic(row.values[Rx], active.value("rx"));
+        row.values[Tx] = addTraffic(row.values[Tx], active.value("tx"));
+    }
+    const bool provisional = outcome == "screening" && !progress.isEmpty() && rank.isEmpty();
+    const QString prefix = provisional && !rate.isNull() ? "~" : "";
+    row.cells = {QString::number(number), row.values[Type], row.values[Core], row.values[Name],
+                 prefix + displayNumber(rate, 2, tr(" Mbps")),
+                 prefix + displayNumber(headers, 1, tr(" ms")),
+                 displayRank(place), displayBytes(row.values[Rx]), displayBytes(row.values[Tx])};
+    if (!estimate.isNull())
+        row.estimate = tr("Estimated page load: %1 ms").arg(displayNumber(estimate, 0));
+
+    return row;
+}
+
+bool ProfileTable::matches(const Row &row) const
+{
+    for (int i = 0; i < ColumnCount; ++i) {
+        if (!m_filters[i].isEmpty() && !row.cells.at(i).toString().contains(m_filters[i], Qt::CaseInsensitive))
+            return false;
+    }
+    return true;
+}
+
+bool ProfileTable::orderedBefore(const Row &a, const Row &b) const
+{
+    if (m_sortDirection == 0)
+        return a.values[Number].toInt() < b.values[Number].toInt();
+    const int column = m_sortColumn;
+    const auto &left = a.values[column];
+    const auto &right = b.values[column];
+    if (left.isNull() != right.isNull())
+        return !left.isNull();
+    int order = 0;
+    if (!left.isNull()) {
+        if (column == Rx || column == Tx) {
+            const auto first = left.toULongLong();
+            const auto second = right.toULongLong();
+            order = (first > second) - (first < second);
+        } else if (isNumeric(column)) {
+            const double first = left.toDouble();
+            const double second = right.toDouble();
+            order = (first > second) - (first < second);
+        } else {
+            order = QString::localeAwareCompare(left.toString(), right.toString());
+        }
+    }
+    if (order == 0)
+        return a.values[Number].toInt() < b.values[Number].toInt();
+    return m_sortDirection == 1 ? order < 0 : order > 0;
+}
+
+void ProfileTable::moveRow(int from, int destination)
+{
+    if (from == destination || from + 1 == destination)
+        return;
+    if (!beginMoveRows({}, from, from, {}, destination))
+        return;
+    const int to = from < destination ? destination - 1 : destination;
+    m_rows.move(from, to);
+    for (int j = qMin(from, to); j <= qMax(from, to); ++j)
+        m_indices.insert(m_rows.at(j).key(), j);
+    endMoveRows();
+}
+
+bool ProfileTable::updateMeasurements()
+{
+    // A measurement can add or remove a filtered row. Rebuild that view from
+    // stored order when there is no visible row to update in place.
+    const bool measurementFilter = !m_filters[Rate].isEmpty() || !m_filters[Headers].isEmpty()
+        || !m_filters[Rank].isEmpty();
+    if (measurementFilter && !m_dirtyRows.isEmpty())
+        return false;
+
+    bool moved = false;
+    for (const auto &id : std::as_const(m_dirtyRows)) {
+        const int from = indexOf(id);
+        if (from < 0)
+            continue;
+        const auto &before = m_rows.at(from);
+        auto row = makeRow(m_profiles.value(id), before.values[Number].toInt());
+        if (row == before)
+            continue;
+
+        int target = from;
+        if (m_sortColumn >= 0 && row.values[m_sortColumn] != before.values[m_sortColumn]) {
+            const int start = m_grouped ? groupIndex(row.group) + 1 : 0;
+            const int end = m_grouped ? m_groupEnds.value(row.group) : m_rows.size();
+            const auto first = m_rows.cbegin();
+            if (orderedBefore(row, before))
+                target = std::lower_bound(first + start, first + from, row,
+                    [this](const Row &a, const Row &b) { return orderedBefore(a, b); }) - first;
+            else
+                target = std::lower_bound(first + from + 1, first + end, row,
+                    [this](const Row &a, const Row &b) { return orderedBefore(a, b); }) - first;
+            if (target != from && target != from + 1) {
+                if (!moved)
+                    emit orderAboutToChange();
+                moved = true;
+                moveRow(from, target);
+            }
+        }
+        const int index = indexOf(id);
+        m_rows[index] = std::move(row);
+        emit dataChanged(this->index(index), this->index(index));
+    }
+    m_dirtyRows.clear();
+    if (moved)
+        emit orderChanged();
+    return true;
+}
+
 void ProfileTable::rebuild()
 {
+    m_fullRefresh = false;
+    m_dirtyRows.clear();
     const auto state = m_backend.state();
-    const auto connection = m_backend.connection();
-    const auto active = connection.value("active").toMap();
-    const QString activeId = active.value("profile").toString();
     QList<Row> rows;
     QHash<QString, QList<Row>> byGroup;
     const auto profiles = state.value("profiles").toList();
-    QHash<QString, QVariantMap> ranks;
+    m_ranks.clear();
     if (m_ranksCurrent) {
         const auto confirmed = state.value("ranks").toList();
-        ranks.reserve(confirmed.size());
+        m_ranks.reserve(confirmed.size());
         for (const auto &item : confirmed) {
             const auto rank = item.toMap();
-            ranks.insert(rank.value("profile").toString(), rank);
+            m_ranks.insert(rank.value("profile").toString(), rank);
         }
     }
-    const auto outcomes = m_outcomesCurrent ? state.value("scan_outcomes").toMap() : QVariantMap();
+    m_outcomes = m_outcomesCurrent ? state.value("scan_outcomes").toMap() : QVariantMap();
     rows.reserve(profiles.size());
     m_profiles.clear();
     m_profiles.reserve(profiles.size());
     int number = 0;
     for (const auto &value : profiles) {
         const auto item = value.toMap();
-        Row row;
-        row.id = item.value("id").toString();
-        row.group = item.value("group").toString();
-        row.missing = item.value("missing").toBool();
+        auto row = makeRow(item, ++number);
         m_profiles.insert(row.id, item);
-        const auto adapter = item.value("adapter").toMap();
-        const bool running = row.id == activeId;
-        const QVariant core = running ? active.value("core") : adapter.value("core");
-        row.reason = running ? active.value("adapter_reason").toString() : QString();
-        if (row.reason.isEmpty()) {
-            if (running && core != adapter.value("core"))
-                row.reason = tr("This session is running %1. The next activation would use %2. %3")
-                    .arg(coreName(core), coreName(adapter.value("core")), adapter.value("reason").toString());
-            else
-                row.reason = adapter.value("reason").toString();
-        }
-        const auto rank = ranks.value(row.id);
-        const auto committed = outcomes.value(row.id).toMap();
-        const auto progress = m_provisional.value(row.id);
-        const auto result = progress.isEmpty() ? committed : progress;
-        const QString outcome = result.value("outcome").toString();
-        QVariant rate = rank.value("mbps");
-        QVariant headers;
-        if (!rank.value("headers_us").isNull())
-            headers = rank.value("headers_us").toDouble() / 1000.0;
-        QVariant place = rank.value("place");
-        QVariant estimate = rank.value("estimated_ms");
-        if (outcome == "confirmed" && !progress.isEmpty()) {
-            const auto sample = result.value("measurement").toMap();
-            const auto body = sample.value("body_us").toDouble();
-            if (body > 0) {
-                rate = 8.0 * sample.value("bytes").toDouble() / body;
-                headers = sample.value("headers_us").toDouble() / 1000.0;
-                place.clear();
-                estimate.clear();
-                row.measurementTip = tr("Confirmed in the current scan. Site Rank updates when the scan is published.");
-            }
-        } else if (outcome == "screening" && !progress.isEmpty()) {
-            const auto body = result.value("body_us").toDouble();
-            if (body > 0 && rate.isNull()) {
-                rate = 8.0 * result.value("bytes").toDouble() / body;
-                headers = result.value("headers_us").toDouble() / 1000.0;
-            }
-            row.measurementTip = tr("Screening sample. A confirmed measurement requires a separate download.");
-        } else if (outcome == "failed") {
-            const auto failure = result.value("failure").toMap();
-            if (failure.value("scope").toString() == "profile")
-                row.measurementTip = Backend::failureText(failure);
-        } else if (outcome == "deferred") {
-            row.measurementTip = tr("Deferred by the scan");
-        }
-        if (headers.isNull() && running) {
-            const auto health = active.value("health").toMap();
-            const auto verified = health.value("result").toMap().value("headers_us");
-            if (health.value("state").toString() == "connected" && !verified.isNull())
-                headers = verified.toDouble() / 1000.0;
-        }
-        if (row.measurementTip.isEmpty() && rate.isNull() && headers.isNull())
-            row.measurementTip = tr("No measurement on this network");
-        row.values = {++number, item.value("protocol"), coreName(core), item.value("name"),
-                      rate, headers, place, item.value("rx"), item.value("tx")};
-        if (running) {
-            row.values[Rx] = addTraffic(row.values[Rx], active.value("rx"));
-            row.values[Tx] = addTraffic(row.values[Tx], active.value("tx"));
-        }
-        const bool provisional = outcome == "screening" && !progress.isEmpty() && rank.isEmpty();
-        const QString prefix = provisional && !rate.isNull() ? "~" : "";
-        row.cells = {QString::number(number), row.values[Type], row.values[Core], row.values[Name],
-                     prefix + displayNumber(rate, 2, tr(" Mbps")),
-                     prefix + displayNumber(headers, 1, tr(" ms")),
-                     displayRank(place), displayBytes(row.values[Rx]), displayBytes(row.values[Tx])};
-        if (!estimate.isNull())
-            row.estimate = tr("Estimated page load: %1 ms").arg(displayNumber(estimate, 0));
-
-        bool matches = true;
-        for (int i = 0; i < ColumnCount; ++i) {
-            if (!m_filters[i].isEmpty() && !row.cells.at(i).toString().contains(m_filters[i], Qt::CaseInsensitive)) {
-                matches = false;
-                break;
-            }
-        }
-        if (!matches)
+        if (!matches(row))
             continue;
         if (m_grouped)
             byGroup[row.group].append(std::move(row));
@@ -404,24 +519,12 @@ void ProfileTable::rebuild()
             rows.append(std::move(row));
     }
 
+
     const auto sort = [this](QList<Row> &items) {
-        if (m_sortDirection == 0)
-            return;
-        const int column = m_sortColumn;
-        const bool ascending = m_sortDirection == 1;
-        std::stable_sort(items.begin(), items.end(), [column, ascending](const Row &a, const Row &b) {
-            const auto &left = a.values[column];
-            const auto &right = b.values[column];
-            if (left.isNull() || right.isNull())
-                return !left.isNull() && right.isNull();
-            if (column == Rx || column == Tx)
-                return ascending ? left.toULongLong() < right.toULongLong()
-                                 : left.toULongLong() > right.toULongLong();
-            if (isNumeric(column))
-                return ascending ? left.toDouble() < right.toDouble() : left.toDouble() > right.toDouble();
-            const int order = QString::localeAwareCompare(left.toString(), right.toString());
-            return ascending ? order < 0 : order > 0;
-        });
+        if (m_sortDirection != 0)
+            std::sort(items.begin(), items.end(), [this](const Row &a, const Row &b) {
+                return orderedBefore(a, b);
+            });
     };
     if (m_grouped) {
         const auto groups = state.value("groups").toList();
@@ -448,10 +551,7 @@ void ProfileTable::rebuild()
         emit orderAboutToChange();
         beginResetModel();
         m_rows.swap(rows);
-        m_indices.clear();
-        m_indices.reserve(m_rows.size());
-        for (int i = 0; i < m_rows.size(); ++i)
-            m_indices.insert(m_rows.at(i).key(), i);
+        indexRows();
         endResetModel();
         emit orderChanged();
         return;

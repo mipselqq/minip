@@ -8,6 +8,7 @@ Dialog {
 
     property var currentSettings: ({})
     property var defaultSettings: ({})
+    property string happAgent: ""
     property var draft: ({})
     property int requestId: 0
     property string error: ""
@@ -265,8 +266,7 @@ Dialog {
                         textFormat: Text.PlainText
                         text: {
                             const effective = dialog.identity.preset === "custom" ? dialog.identity.custom_user_agent
-                              : backend.state.happ_user_agent || (dialog.currentSettings.identity
-                                  && dialog.currentSettings.identity.preset === "happ_linux" ? backend.state.user_agent : "")
+                              : dialog.happAgent
                             return effective ? qsTr("Effective User-Agent: %1").arg(effective)
                                              : qsTr("The effective User-Agent appears after applying settings.")
                         }
