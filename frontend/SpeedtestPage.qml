@@ -21,6 +21,7 @@ ColumnLayout {
     property var status: null
     property real elapsed: 0
     property bool withDeadlines: false
+    property bool probeOnly: false
     readonly property var presented: foreground && visible && !pendingRequest ? status : null
     readonly property bool reportsProbes: typeof presented?.probe_started === "number"
     readonly property bool probing: presented?.phase === "probing"
@@ -34,8 +35,10 @@ ColumnLayout {
     signal problem(string text)
     signal focusPage()
 
-    function start(profiles, withDeadlines) {
-        const request = backend.request("speedtest", {profiles: profiles, with_deadlines: withDeadlines})
+    function start(profiles, withDeadlines, probeOnly) {
+        const request = backend.request("speedtest", {
+            profiles: profiles, with_deadlines: withDeadlines, probe_only: !!probeOnly
+        })
         if (request) {
             cancelOnAcceptance = false
             pendingRequest = request
@@ -79,6 +82,7 @@ ColumnLayout {
             status = null
             elapsed = 0
             withDeadlines = !!event.with_deadlines
+            probeOnly = !!event.probe_only
             cancelRequest = 0
             operation = event.operation
             if (!pendingRequest) focusPage()
@@ -88,7 +92,7 @@ ColumnLayout {
             return false
         if (tracks(event)) {
             if (event.phase === "failed")
-                problem(qsTr("Speedtest · %1").arg(desktop.explain(event.failure || {}) || qsTr("Operation failed")))
+                problem(qsTr("%1 · %2").arg(modeText()).arg(desktop.explain(event.failure || {}) || qsTr("Operation failed")))
             clearRun()
             return true
         }
@@ -118,6 +122,12 @@ ColumnLayout {
 
     function duration(ms) {
         return ms % 1000 ? qsTr("%1 ms").arg(ms) : qsTr("%1 s").arg(ms / 1000)
+    }
+
+    function modeText() {
+        if (probeOnly)
+            return withDeadlines ? qsTr("Deadline Connection Test") : qsTr("Connection Test")
+        return withDeadlines ? qsTr("Deadline Speedtest") : qsTr("Speedtest")
     }
 
     function phaseText() {
@@ -216,7 +226,7 @@ ColumnLayout {
         visible: !!page.presented
         text: {
             if (!page.presented) return ""
-            if (page.probing && page.reportsProbes)
+            if ((page.probing || page.probeOnly) && page.reportsProbes)
                 return qsTr("%1 of %2 probes finished (%3 valid replies)")
                     .arg(page.presented.probe_finished).arg(page.total).arg(page.presented.probe_valid)
             const confirmed = page.presented.confirmed
@@ -276,7 +286,7 @@ ColumnLayout {
         GridLayout {
             id: sections
             readonly property real minimumSectionWidth: Math.max(200, 30 * lineMetrics.averageCharacterWidth)
-            readonly property int sectionCount: page.reportsProbes ? 4 : 3
+            readonly property int sectionCount: page.probeOnly || !page.reportsProbes ? 3 : 4
             readonly property real sectionWidth: (width - (columns - 1) * columnSpacing) / columns
             width: Math.max(0, metricsView.width - metricsScroll.implicitWidth - columnSpacing / 2)
             height: implicitHeight
@@ -291,7 +301,7 @@ ColumnLayout {
                 title: qsTr("Scan")
                 Metric {
                     label: qsTr("Mode")
-                    text: page.withDeadlines ? qsTr("Speedtest With Deadlines") : qsTr("Speedtest")
+                    text: page.modeText()
                 }
                 Metric {
                     label: qsTr("Elapsed")
@@ -344,6 +354,7 @@ ColumnLayout {
 
             Section {
                 objectName: "speedtestDownloads"
+                visible: !page.probeOnly
                 Layout.preferredWidth: sections.sectionWidth
                 title: qsTr("Downloads")
                 Metric {

@@ -508,7 +508,10 @@ ProfileTable::Row ProfileTable::makeRow(const QVariantMap &item, int number) con
             headers = result.value("headers_us").toDouble() / 1000.0;
         }
         row.measurementTip = tr("Screening sample. A confirmed measurement requires a separate download.");
-    } else if (outcome == "failed") {
+    } else if (outcome == "probed") {
+        headers = result.value("headers_us").toDouble() / 1000.0;
+        row.measurementTip = tr("Time to response headers from a connection test.");
+    } else if (outcome == "failed" || outcome == "probe_failed") {
         const auto failure = result.value("failure").toMap();
         if (failure.value("scope").toString() == "profile")
             row.measurementTip = Backend::failureText(failure);

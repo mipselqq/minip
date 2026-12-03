@@ -437,6 +437,7 @@ async fn strategy_replay() {
                             interface: None,
                             endpoint: "https://example.invalid/".into(),
                             with_deadlines,
+                            probe_only: false,
                             metered: false,
                             telemetry: ScanTelemetry::new(1000),
                         };
@@ -525,6 +526,7 @@ async fn fall_short_uses_saved_order_and_independent_get_phases() {
         interface: None,
         endpoint: "https://example.invalid/".into(),
         with_deadlines: true,
+        probe_only: false,
         metered: false,
         telemetry,
     };
@@ -584,6 +586,7 @@ async fn probe_window_fills_a_shared_300_mbps_model_and_scales_on_10_mbps() {
             interface: None,
             endpoint: "https://example.invalid/".into(),
             with_deadlines,
+            probe_only: false,
             metered: false,
             telemetry: telemetry.clone(),
         };

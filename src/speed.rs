@@ -98,6 +98,7 @@ pub struct Plan {
     pub interface: Option<String>,
     pub endpoint: String,
     pub with_deadlines: bool,
+    pub probe_only: bool,
     pub metered: bool,
     pub telemetry: Arc<ScanTelemetry>,
 }
@@ -105,6 +106,14 @@ pub struct Plan {
 #[derive(Debug, Serialize)]
 #[serde(tag = "outcome", rename_all = "snake_case")]
 pub enum Status {
+    Probed {
+        headers_us: u64,
+        key: MeasurementKey,
+    },
+    ProbeFailed {
+        failure: Failure,
+        key: MeasurementKey,
+    },
     Screening {
         headers_us: u64,
         body_us: u64,
@@ -629,7 +638,7 @@ async fn scan_with<I: ProbeIo>(
         coverage: ScanCoverage {
             total,
             attempted: run.attempted.len(),
-            confirmed: run.samples.len(),
+            confirmed: run.plan.telemetry.counters().confirmed,
             skipped: run.fall_short_skipped,
             stop: result
                 .as_ref()
@@ -666,14 +675,23 @@ impl<I: ProbeIo> Run<I> {
 
     async fn emit_failure(&self, candidate: &Candidate, failure: Failure) {
         self.plan.telemetry.update(|counts| counts.failed += 1);
-        let key = MeasurementKey {
+        let key = self.measurement_key(candidate);
+        let status = if self.plan.probe_only {
+            Status::ProbeFailed { failure, key }
+        } else {
+            Status::Failed { failure, key }
+        };
+        self.emit(candidate, status).await;
+    }
+
+    fn measurement_key(&self, candidate: &Candidate) -> MeasurementKey {
+        MeasurementKey {
             profile: candidate.id.clone(),
             revision: candidate.profile.revision(),
             core: candidate.core,
             endpoint: self.plan.endpoint.clone(),
             network: self.plan.network.clone(),
-        };
-        self.emit(candidate, Status::Failed { failure, key }).await;
+        }
     }
 
     fn body_limit(&self, bytes: u64) -> Duration {
@@ -704,6 +722,9 @@ impl<I: ProbeIo> Run<I> {
         }
         let capacity = ProbeCapacity::new(self.plan.metered);
         let (mut downloads, pool) = self.discover(queue, capacity).await?;
+        if self.plan.probe_only {
+            return Ok(());
+        }
         self.plan.telemetry.enter_download(self.plan.with_deadlines);
         while !downloads.is_empty() {
             let count = capacity.listeners.min(downloads.len());
@@ -743,7 +764,7 @@ impl<I: ProbeIo> Run<I> {
         let mut window = ProbeWindow::new(self.plan.metered, capacity.parallel);
         let mut ready = Vec::new();
         let mut fallback = Vec::new();
-        let keep_pool = pending.len() <= capacity.listeners;
+        let keep_pool = !self.plan.probe_only && pending.len() <= capacity.listeners;
         let mut routes = None;
         let mut sequence = 0;
         while !pending.is_empty() {
@@ -789,12 +810,30 @@ impl<I: ProbeIo> Run<I> {
                     Ok(headers) => {
                         valid += 1;
                         window.best_headers = min_measurement(window.best_headers, headers);
-                        self.plan.telemetry.update(|counts| counts.probe_valid += 1);
-                        ready.push((headers, ordinal, candidate));
+                        self.plan.telemetry.update(|counts| {
+                            counts.probe_valid += 1;
+                            if self.plan.probe_only {
+                                counts.confirmed += 1;
+                            }
+                        });
+                        if self.plan.probe_only {
+                            self.emit(
+                                &candidate,
+                                Status::Probed {
+                                    headers_us: headers,
+                                    key: self.measurement_key(&candidate),
+                                },
+                            )
+                            .await;
+                        } else {
+                            ready.push((headers, ordinal, candidate));
+                        }
                     }
                     Err(failure) if failure.scope == Scope::Profile => {
                         if self.plan.with_deadlines && failure.cause == Cause::AdaptiveLimit {
                             self.skip_fall_short(&candidate, failure.stage).await;
+                        } else if self.plan.probe_only {
+                            self.emit_failure(&candidate, failure).await;
                         } else {
                             fallback.push((ordinal, candidate));
                         }

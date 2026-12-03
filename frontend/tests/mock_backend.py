@@ -226,6 +226,17 @@ for line in sys.stdin:
                 confirmed=0, stop="setup_failed")))
         changed("measurements")
         reply(msg, {"operation": 26})
+    elif cmd == "speedtest" and msg.get("probe_only"):
+        assert set(msg["profiles"]) == {"p1", "p2"}
+        adaptive = msg["with_deadlines"]
+        operation = 28 if adaptive else 27
+        op(operation, "scanning", total=2, network_generation=1, with_deadlines=adaptive, probe_only=True)
+        reply(msg, {"operation": operation})
+        result = dict(profile="p2", outcome="probed", headers_us=23460 if adaptive else 12340)
+        event("scan_progress", operation=operation, network_generation=1, result=result)
+        state["scan_outcomes"] = {"p2": result}
+        op(operation, "completed", data=dict(coverage=dict(attempted=2, total=2, confirmed=1, stop="exhausted")))
+        changed("measurements")
     elif cmd == "speedtest":
         assert msg["with_deadlines"] and set(msg["profiles"]) == {"p1", "p2"}
         state["scan"] = 25

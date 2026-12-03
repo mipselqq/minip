@@ -208,6 +208,43 @@ async fn speedtest_confirms_on_slow_and_fast_links_and_cancels_live_ranks() {
         }
     }
 
+    let ranks = wire.command(json!({"command":"snapshot"})).await["ranks"].clone();
+    for (with_deadlines, http_status) in [(false, 200), (true, 200), (true, 404)] {
+        fixture
+            .download_status
+            .store(http_status, Ordering::Relaxed);
+        let run = wire.command(json!({
+            "command":"speedtest", "profiles":ids, "with_deadlines":with_deadlines, "probe_only":true,
+        })).await["operation"].as_u64().unwrap();
+        let completed = wire.operation(run).await;
+        assert_eq!(completed["phase"], "completed", "{completed}");
+        let confirmed = if http_status == 200 { 2 } else { 0 };
+        assert_eq!(completed["data"]["coverage"]["confirmed"], confirmed);
+        let metrics = &wire
+            .pending
+            .iter()
+            .rev()
+            .find(|frame| frame["event"] == "scan_metrics" && frame["operation"] == run)
+            .unwrap()["metrics"];
+        assert_eq!(metrics["probe_finished"], 2);
+        assert_eq!(metrics["probe_peak"], 2);
+        assert_eq!(metrics["probe_valid"], confirmed);
+        assert_eq!(metrics["payload_bytes"], confirmed);
+        assert_eq!(metrics["download_requests"], 0);
+        let snapshot = wire.command(json!({"command":"snapshot"})).await;
+        assert_eq!(snapshot["ranks"], ranks);
+        for id in &ids {
+            let outcome = &snapshot["scan_outcomes"][id.as_str().unwrap()];
+            if http_status == 200 {
+                assert_eq!(outcome["outcome"], "probed");
+                assert!(outcome["headers_us"].is_u64());
+            } else {
+                assert_eq!(outcome["outcome"], "probe_failed");
+                assert_eq!(outcome["failure"]["cause"], "invalid_response");
+            }
+        }
+    }
+
     fixture.download_status.store(503, Ordering::Relaxed);
     let run = wire.command(scan.clone()).await["operation"]
         .as_u64()

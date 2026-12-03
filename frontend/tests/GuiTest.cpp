@@ -42,6 +42,7 @@ private slots:
     void stdoutClosure();
     void backgroundWindow();
     void connectionModes();
+    void connectionTests();
     void subscriptionRemoval();
     void liveRanks_data();
     void liveRanks();
@@ -696,6 +697,43 @@ void GuiTest::essentialPaths()
     backend.shutdown(false);
     QTRY_COMPARE(stopped.count(), 1);
     QVERIFY(desktop.marker().isEmpty());
+}
+
+void GuiTest::connectionTests()
+{
+    Backend backend;
+    Desktop desktop(backend);
+    ProfileTable profiles(backend);
+    QQmlApplicationEngine engine;
+    engine.addImageProvider("status", new StatusIcon);
+    engine.rootContext()->setContextProperty("backend", &backend);
+    engine.rootContext()->setContextProperty("desktop", &desktop);
+    engine.rootContext()->setContextProperty("profileTable", &profiles);
+    engine.rootContext()->setContextProperty("startInTray", false);
+    engine.load(QUrl::fromLocalFile(QStringLiteral(APP_DIR "/Main.qml")));
+    auto *window = qobject_cast<QQuickWindow *>(engine.rootObjects().value(0));
+    QVERIFY(window);
+    auto *menu = window->findChild<QObject *>("rowMenu");
+    QVERIFY(menu);
+    backend.start();
+    QTRY_VERIFY(profiles.indexOf("p2") >= 0);
+    const auto cells = [&](const QString &id) {
+        return profiles.data(profiles.index(profiles.indexOf(id)), Qt::UserRole + 5).toList();
+    };
+    evaluate(window, "menuProfiles = ['p1', 'p2']");
+    QCOMPARE(evaluate(menu, "itemAt(1).text").toString(), "Connection Test");
+    QCOMPARE(evaluate(menu, "itemAt(2).text").toString(), "Deadline Connection Test");
+    QCOMPARE(evaluate(menu, "itemAt(3).text").toString(), "Speedtest");
+    QCOMPARE(evaluate(menu, "itemAt(4).text").toString(), "Deadline Speedtest");
+    evaluate(menu, "itemAt(1).triggered()");
+    QTRY_COMPARE(cells("p2").at(4).toString(), "12.3 ms");
+    evaluate(menu, "itemAt(2).triggered()");
+    QTRY_COMPARE(cells("p2").at(4).toString(), "23.5 ms");
+    QVERIFY(cells("p2").at(5).toString().isEmpty());
+    QCOMPARE(cells("p1").at(6).toString(), "1.5");
+    QSignalSpy stopped(&backend, &Backend::stopped);
+    backend.shutdown(false);
+    QTRY_COMPARE(stopped.count(), 1);
 }
 
 void GuiTest::stdoutClosure()

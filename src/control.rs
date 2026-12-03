@@ -71,6 +71,8 @@ pub enum Command {
         profiles: Vec<Id>,
         #[serde(default)]
         with_deadlines: bool,
+        #[serde(default)]
+        probe_only: bool,
     },
     CreateGroup {
         name: String,
@@ -231,6 +233,7 @@ struct ActiveScan {
     task: Task,
     started: Instant,
     with_deadlines: bool,
+    probe_only: bool,
     outcomes: BTreeMap<Id, Status>,
     telemetry: Arc<ScanTelemetry>,
     ranks: LiveRanks,
@@ -567,11 +570,25 @@ impl Control {
 
     fn snapshot(&self) -> Value {
         let state = &self.store.state;
+        let mut scan_outcomes = BTreeMap::new();
         let profiles: Vec<_> = state.profiles.iter().map(|entry| {
+            let adapter = select(&entry.profile, state.settings.preferred_core).ok();
+            if let Some(outcome) = state.scan_outcomes.get(&entry.id) {
+                let kind = outcome["outcome"].as_str();
+                let key = &outcome["key"];
+                if !matches!(kind, Some("probed" | "probe_failed"))
+                    || (key["network"] == self.network.key.as_str()
+                        && key["endpoint"] == state.settings.speed_endpoint.as_str()
+                        && key["revision"] == entry.profile.revision().as_str()
+                        && adapter.as_ref().is_some_and(|choice| key["core"] == json!(choice.core)))
+                {
+                    scan_outcomes.insert(&entry.id, outcome);
+                }
+            }
             json!({
                 "id":entry.id,"group":entry.group,"source":entry.source,"name":entry.profile.name,"protocol":entry.profile.protocol(),
                 "missing":entry.missing_since_revision.is_some(),"rx":entry.rx,"tx":entry.tx,
-                "adapter":select(&entry.profile,state.settings.preferred_core).ok()
+                "adapter":adapter
             })
         }).collect();
         let sources: Vec<_> = state.sources.iter().map(|source| {
@@ -580,11 +597,12 @@ impl Control {
         }).collect();
         let scan_ranks = self.scan.as_ref().map(|scan| &scan.ranks.rows);
         json!({"revision":state.revision,"connection":self.connection_json(),"settings":state.settings,"groups":state.groups,"sources":sources,
-            "profiles":profiles,"routing":state.routing,"rules":state.rules,"scan_coverage":state.scan_coverage,"scan_outcomes":state.scan_outcomes,"ranks":self.ranks(None),
+            "profiles":profiles,"routing":state.routing,"rules":state.rules,"scan_coverage":state.scan_coverage,"scan_outcomes":scan_outcomes,"ranks":self.ranks(None),
             "scan":self.scan.as_ref().map(|scan| scan.task.id),"scan_ranks":scan_ranks,
             "scan_rank_revision":self.scan.as_ref().map(|scan| scan.ranks.revision),
             "scan_metrics":self.scan.as_ref().map(|scan| scan.telemetry.counters()),
             "scan_with_deadlines":self.scan.as_ref().map(|scan| scan.with_deadlines),
+            "scan_probe_only":self.scan.as_ref().map(|scan| scan.probe_only),
             "scan_elapsed_ms":self.scan.as_ref().map(|scan| scan.started.elapsed().as_millis()),
             "ui":state.ui,"user_agent":state.settings.identity.user_agent(http::happ_day())})
     }
@@ -738,8 +756,11 @@ impl Control {
             Command::Speedtest {
                 profiles,
                 with_deadlines,
+                probe_only,
             } => {
-                let operation = self.start_scan(profiles, with_deadlines).await?;
+                let operation = self
+                    .start_scan(profiles, with_deadlines, probe_only)
+                    .await?;
                 return Ok(json!({"operation":operation}));
             }
             Command::CreateGroup { name } => {
@@ -1820,7 +1841,12 @@ impl Control {
         Ok(json!({"source":source,"rejected":rejected}))
     }
 
-    async fn start_scan(&mut self, profiles: Vec<Id>, with_deadlines: bool) -> Result<u64> {
+    async fn start_scan(
+        &mut self,
+        profiles: Vec<Id>,
+        with_deadlines: bool,
+        probe_only: bool,
+    ) -> Result<u64> {
         ensure!(!profiles.is_empty(), "select at least one profile");
         if !self.network.online() {
             return Err(network_failure(false).into());
@@ -1891,6 +1917,7 @@ impl Control {
                 .then(|| self.network.interface.clone())
                 .flatten(),
             with_deadlines,
+            probe_only,
             metered: self.network.metered,
             telemetry: telemetry.clone(),
         };
@@ -1932,11 +1959,12 @@ impl Control {
             task: Task { id, handle },
             started: Instant::now(),
             with_deadlines,
+            probe_only,
             outcomes: BTreeMap::new(),
             telemetry,
             ranks: LiveRanks::new(self.ranks(None)),
         });
-        self.emit(json!({"event":"operation","operation":id,"phase":"scanning","total":total,"network_generation":generation,"with_deadlines":with_deadlines})).await;
+        self.emit(json!({"event":"operation","operation":id,"phase":"scanning","total":total,"network_generation":generation,"with_deadlines":with_deadlines,"probe_only":probe_only})).await;
         Ok(id)
     }
 
@@ -2548,6 +2576,7 @@ mod tests {
                 },
                 started: Instant::now(),
                 with_deadlines: false,
+                probe_only: false,
                 outcomes: BTreeMap::new(),
                 telemetry: ScanTelemetry::new(1),
                 ranks: LiveRanks::new(control.ranks(None)),

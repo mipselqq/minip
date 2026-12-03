@@ -175,9 +175,9 @@ ApplicationWindow {
         window.shareRequest = backend.request("share", {group: group})
     }
 
-    function requestScan(withDeadlines) {
+    function requestScan(withDeadlines, probeOnly) {
         problem = ""
-        speedtest.start(menuProfiles, withDeadlines)
+        speedtest.start(menuProfiles, withDeadlines, probeOnly)
     }
 
     function editSettings() {
@@ -674,12 +674,22 @@ ApplicationWindow {
             onTriggered: window.activate(window.menuProfile)
         }
         MenuItem {
+            text: qsTr("Connection Test")
+            enabled: window.canScan
+            onTriggered: window.requestScan(false, true)
+        }
+        MenuItem {
+            text: qsTr("Deadline Connection Test")
+            enabled: window.canScan
+            onTriggered: window.requestScan(true, true)
+        }
+        MenuItem {
             text: qsTr("Speedtest")
             enabled: window.canScan
             onTriggered: window.requestScan(false)
         }
         MenuItem {
-            text: qsTr("Speedtest With Deadlines")
+            text: qsTr("Deadline Speedtest")
             enabled: window.canScan
             ToolTip.visible: highlighted
             ToolTip.text: qsTr("Skip candidates that exceed the scan’s shortened deadlines.")
