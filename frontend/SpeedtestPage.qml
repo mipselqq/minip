@@ -21,8 +21,12 @@ ColumnLayout {
     property bool deep: false
     property bool byConnectionTime: false
     readonly property var presented: foreground && visible && !pendingRequest ? status : null
-    readonly property real minimumContentHeight: titleRow.implicitHeight + coverageRow.implicitHeight
-        + lineMetrics.height * 4 + spacing * 5
+    readonly property int settled: presented ? presented.confirmed + presented.failed : 0
+    readonly property real minimumContentHeight: titleRow.implicitHeight
+        + (engaged ? coverageBar.implicitHeight + spacing : 0)
+        + (presented ? coverageSummary.implicitHeight + 3 * lineMetrics.height + 2 * spacing : 0)
+
+    onOperationChanged: if (metricsView) metricsView.contentY = 0
 
     signal problem(string text)
     signal focusPage()
@@ -138,15 +142,43 @@ ColumnLayout {
         return first === last ? duration(first) : qsTr("%1–%2").arg(duration(first)).arg(duration(last))
     }
 
-    component Detail: Label {
+    component DetailLabel: Label {
         property string tip: text
-        Layout.fillWidth: true
-        Layout.preferredHeight: lineMetrics.height
         elide: Text.ElideRight
         textFormat: Text.PlainText
         ToolTip.visible: text !== "" && (truncated || tip !== text) && hover.hovered
         ToolTip.text: tip
         HoverHandler { id: hover }
+    }
+
+    component Metric: RowLayout {
+        id: metric
+        required property string label
+        property alias text: valueLabel.text
+        property string explanation: ""
+        Layout.fillWidth: true
+        spacing: 8
+
+        DetailLabel {
+            Layout.fillWidth: true
+            text: metric.label
+        }
+        DetailLabel {
+            id: valueLabel
+            Layout.maximumWidth: metric.width * 0.62
+            horizontalAlignment: Text.AlignRight
+            tip: metric.explanation ? text + "\n" + metric.explanation : text
+        }
+    }
+
+    component Section: GroupBox {
+        default property alias metrics: fields.data
+        Layout.fillWidth: true
+        Layout.alignment: Qt.AlignTop
+        contentItem: ColumnLayout {
+            id: fields
+            spacing: 2
+        }
     }
 
     FontMetrics { id: lineMetrics; font: phaseLabel.font }
@@ -156,11 +188,11 @@ ColumnLayout {
         id: titleRow
         Layout.fillWidth: true
 
-        Label {
+        DetailLabel {
             id: phaseLabel
             objectName: "speedtestPhase"
             Layout.fillWidth: true
-            elide: Text.ElideRight
+            font.bold: true
             text: page.phaseText()
         }
         ToolButton {
@@ -172,61 +204,181 @@ ColumnLayout {
         }
     }
 
-    RowLayout {
-        id: coverageRow
+    ProgressBar {
+        id: coverageBar
         Layout.fillWidth: true
         visible: page.engaged && page.foreground
+        indeterminate: visible && (!page.presented || page.total <= 0)
+        to: page.total || 1
+        value: page.settled
+        Accessible.name: qsTr("Profiles confirmed or failed")
+    }
 
-        ProgressBar {
-            Layout.fillWidth: true
-            indeterminate: coverageRow.visible && (!page.presented || page.total <= 0)
-            to: page.total || 1
-            value: page.presented ? page.presented.confirmed + page.presented.failed : 0
-            Accessible.name: qsTr("Profiles confirmed or failed")
+    DetailLabel {
+        id: coverageSummary
+        objectName: "speedtestCounts"
+        Layout.fillWidth: true
+        visible: !!page.presented
+        text: {
+            if (!page.presented) return ""
+            const confirmed = page.presented.confirmed
+            const failed = page.presented.failed
+            return page.total > 0
+                ? qsTr("%1 of %2 profiles completed (%3 confirmed, %4 failed)")
+                    .arg(page.settled).arg(page.total).arg(confirmed).arg(failed)
+                : qsTr("Profiles completed (%1 confirmed, %2 failed)").arg(confirmed).arg(failed)
         }
-        Label {
-            objectName: "speedtestCounts"
-            Layout.maximumWidth: coverageRow.width * 0.8
-            elide: Text.ElideRight
-            visible: !!page.presented
-            text: page.presented ? qsTr("%1 / %2 · %3 confirmed · %4 failed")
-                .arg(page.presented.confirmed + page.presented.failed).arg(page.total)
-                .arg(page.presented.confirmed).arg(page.presented.failed) : ""
+    }
+
+    Flickable {
+        id: metricsView
+        Layout.fillWidth: true
+        Layout.fillHeight: true
+        visible: !!page.presented
+        clip: true
+        interactive: false
+        boundsBehavior: Flickable.StopAtBounds
+        contentWidth: width
+        contentHeight: sections.implicitHeight
+
+        function scrollBy(pixels) {
+            contentY = Math.max(0, Math.min(contentY + pixels, contentHeight - height))
+        }
+
+        onContentHeightChanged: scrollBy(0)
+        onHeightChanged: scrollBy(0)
+
+        WheelHandler {
+            target: null
+            acceptedDevices: PointerDevice.Mouse | PointerDevice.TouchPad
+            onWheel: event => {
+                if (event.phase === Qt.ScrollMomentum) return
+                const pixels = event.pixelDelta.x || event.pixelDelta.y ? event.pixelDelta.y
+                    : event.angleDelta.y * Qt.styleHints.wheelScrollLines * lineMetrics.height / 120
+                metricsView.scrollBy(-pixels)
+            }
+        }
+
+        ScrollBar.vertical: ScrollBar {
+            id: metricsScroll
+            policy: ScrollBar.AsNeeded
+            activeFocusOnTab: visible
+            Accessible.name: qsTr("Speedtest details")
+            Keys.onUpPressed: metricsView.scrollBy(-lineMetrics.height)
+            Keys.onDownPressed: metricsView.scrollBy(lineMetrics.height)
+        }
+
+        GridLayout {
+            id: sections
+            readonly property real minimumSectionWidth: Math.max(200, 30 * lineMetrics.averageCharacterWidth)
+            readonly property real sectionWidth: (width - (columns - 1) * columnSpacing) / columns
+            width: Math.max(0, metricsView.width - metricsScroll.implicitWidth - columnSpacing / 2)
+            height: implicitHeight
+            columnSpacing: 8
+            rowSpacing: 6
+            columns: width >= 4 * minimumSectionWidth + 3 * columnSpacing ? 4
+                : width >= 2 * minimumSectionWidth + columnSpacing ? 2 : 1
+
+            Section {
+                objectName: "speedtestRun"
+                Layout.preferredWidth: sections.sectionWidth
+                title: qsTr("Scan")
+                Metric {
+                    label: qsTr("Mode")
+                    text: page.deep ? qsTr("Deep Scan") : qsTr("Fast Scan")
+                }
+                Metric {
+                    label: qsTr("Starts with")
+                    text: page.byConnectionTime ? qsTr("Connection Time") : qsTr("Download")
+                }
+                Metric {
+                    label: qsTr("Elapsed")
+                    text: page.presented ? page.duration(Math.floor(page.elapsed / 1000) * 1000) : ""
+                }
+                Metric {
+                    label: qsTr("Attempted")
+                    text: page.presented ? String(page.presented.attempted) : ""
+                }
+                Metric {
+                    label: qsTr("Deferred")
+                    text: page.presented ? String(page.presented.deferred_pending) : ""
+                }
+                Metric {
+                    label: qsTr("Retries")
+                    text: page.presented ? String(page.presented.retries) : ""
+                }
+            }
+
+            Section {
+                Layout.preferredWidth: sections.sectionWidth
+                title: qsTr("Deadlines")
+                Metric {
+                    label: qsTr("Core readiness")
+                    text: page.presented ? page.duration(page.presented.listener_readiness_ms) : ""
+                }
+                Metric {
+                    label: qsTr("Listener check")
+                    text: page.presented ? page.duration(page.presented.listener_check_ms) : ""
+                }
+                Metric {
+                    objectName: "speedtestLimits"
+                    label: qsTr("GET headers")
+                    text: page.presented ? page.headerLimits(page.presented) : ""
+                    explanation: qsTr("Limits for requests currently waiting for headers.")
+                }
+                Metric {
+                    label: qsTr("Body")
+                    text: page.presented ? page.duration(page.presented.body_ms) : ""
+                    explanation: qsTr("The body deadline starts after the headers arrive.")
+                }
+            }
+
+            Section {
+                objectName: "speedtestProbes"
+                Layout.preferredWidth: sections.sectionWidth
+                title: qsTr("Connection probes")
+                Metric {
+                    label: qsTr("Active / limit")
+                    text: page.presented ? qsTr("%1 / %2").arg(page.presented.connection_in_flight)
+                        .arg(page.presented.connection_window) : ""
+                }
+                Metric {
+                    label: qsTr("Started")
+                    text: page.presented ? String(page.presented.connection_started) : ""
+                }
+                Metric {
+                    label: qsTr("Succeeded")
+                    text: page.presented ? String(page.presented.connection_succeeded) : ""
+                }
+                Metric {
+                    label: qsTr("Timed out")
+                    text: page.presented ? String(page.presented.connection_timeouts) : ""
+                }
+                Metric {
+                    label: qsTr("Cancelled")
+                    text: page.presented ? String(page.presented.connection_cancelled) : ""
+                }
+            }
+
+            Section {
+                objectName: "speedtestDownloads"
+                Layout.preferredWidth: sections.sectionWidth
+                title: qsTr("Downloads")
+                Metric {
+                    label: qsTr("Requests")
+                    text: page.presented ? String(page.presented.download_requests) : ""
+                }
+                Metric {
+                    label: qsTr("Payload")
+                    text: page.presented ? page.bytes(page.presented.payload_bytes) : ""
+                    explanation: qsTr("Includes connection probes and partial responses.")
+                }
+            }
         }
     }
 
-    Detail {
-        objectName: "speedtestRun"
-        text: page.presented ? qsTr("%1 · %2 · %3 elapsed · %4 attempted · %5 deferred")
-            .arg(page.deep ? qsTr("Deep Scan") : qsTr("Fast Scan"))
-            .arg(page.byConnectionTime ? qsTr("Connection Time first") : qsTr("Download first"))
-            .arg(page.duration(Math.floor(page.elapsed / 1000) * 1000))
-            .arg(page.presented.attempted).arg(page.presented.deferred_pending) : ""
-        tip: text + "\n" + qsTr("Scans run until the selection is complete or the run is interrupted. Individual requests have time limits.")
+    Item {
+        Layout.fillHeight: true
+        visible: !metricsView.visible
     }
-
-    Detail {
-        objectName: "speedtestLimits"
-        text: page.presented ? qsTr("Core readiness %1 · GET headers %2 · Body %3")
-            .arg(page.duration(page.presented.listener_readiness_ms))
-            .arg(page.headerLimits(page.presented)).arg(page.duration(page.presented.body_ms)) : ""
-        tip: page.presented ? qsTr("Listener checks are limited to %1 each after the core launches. Header limits reflect requests currently waiting for a response. The body limit starts after the headers arrive.")
-            .arg(page.duration(page.presented.listener_check_ms)) : ""
-    }
-
-    Detail {
-        objectName: "speedtestProbes"
-        text: page.presented ? qsTr("Connection probes %1 / %2 active · %3 started · %4 succeeded · %5 timed out · %6 cancelled")
-            .arg(page.presented.connection_in_flight).arg(page.presented.connection_window)
-            .arg(page.presented.connection_started).arg(page.presented.connection_succeeded)
-            .arg(page.presented.connection_timeouts).arg(page.presented.connection_cancelled) : ""
-    }
-
-    Detail {
-        objectName: "speedtestDownloads"
-        text: page.presented ? qsTr("%1 download requests · %2 retries · %3 payload")
-            .arg(page.presented.download_requests).arg(page.presented.retries)
-            .arg(page.bytes(page.presented.payload_bytes)) : ""
-    }
-    Item { Layout.fillHeight: true }
 }
