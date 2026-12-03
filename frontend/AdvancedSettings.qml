@@ -69,7 +69,7 @@ Dialog {
         textRole: "name"
         valueRole: "value"
         property string value: ""
-        currentValue: value
+        currentIndex: model ? model.findIndex(option => option.value === value) : -1
         onActivated: valueEdited(currentValue)
         signal valueEdited(string value)
     }
