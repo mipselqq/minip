@@ -161,6 +161,8 @@ TUN uses a root-owned `/usr/libexec/minip/minip-tun-helper`, its fixed root-owne
 
 An unsuccessful PolicyKit invocation surfaces `authorization_required` and waits for an explicit retry. The failure message distinguishes a dismissed dialog from a refusal or launcher error. Updated helpers report fixed diagnostics for capture-binary, interface, route-ownership, capture-startup, route-installation and authorization-registration failures. A helper that exits without identifying a setup failure reports that it exited before the interface was ready.
 
+The helper configures IPv4 capture on every launch. It adds the IPv6 address and capture routes when Linux enables IPv6 for new interfaces. A user-local application update leaves the root-owned helper on its existing version.
+
 ## Verification and coverage
 
 The tested release executables were Xray 26.11.9, sing-box 1.14.7 and Mihomo 1.19.34. Core configuration and SOCKS routing checks used these releases and local synthetic endpoints. The checked-in subscription corpus runs only through the offline production parser and adapter renderer. It never supplies a network endpoint to runtime tests.
@@ -172,7 +174,7 @@ MINIP_TEST_TUN_NETWORK=isolated MINIP_TEST_CORE_DIR=/absolute/path/to/cores \
   unshare -Urn cargo test --locked tun::tests::namespace_capture_routes_and_cleans_up
 ```
 
-The optional HTTPS regression generates a loopback-only certificate with `openssl` and installs its CA only for the test backend process. Real-core checks exercise ordered routing and forced gateways, core termination with an unrelated session alive, request validation, archive atomicity, and recovery after killing the backend during a subscription refresh. They also cover cancellation and missing-profile failover, including a service-scoped failure that leaves the active profile in place. The namespace test verifies the privileged capture engine and owned route cleanup independent of desktop authorization.
+The optional HTTPS regression generates a loopback-only certificate with `openssl` and installs its CA only for the test backend process. Real-core checks exercise ordered routing and forced gateways, core termination with an unrelated session alive, request validation, archive atomicity, and recovery after killing the backend during a subscription refresh. They also cover cancellation and missing-profile failover, including a service-scoped failure that leaves the active profile in place. The namespace test verifies the privileged capture engine and owned route cleanup independent of desktop authorization. Run it in fresh namespaces with `net.ipv6.conf.default.disable_ipv6` set to 0 and to 1 to verify both routing modes.
 
 Current gaps include native provider graphs with dependent outbounds, extensions and protocols outside the adapter matrix, complete TUN DNS mapping and UDP accounting, the installed desktop authorization path, and measurements on a varied set of live tethered subscriptions. See the [controlled speedtest benchmarks](speedtest-benchmark.md) for the current replay and shaped-link results. The scheduler has time and byte limits per transfer. Speedtest repeats close leaders in alternating order. The routing update interval is persisted for frontend settings. The current backend sources custom routing from local text.
 

@@ -319,11 +319,24 @@ fn tun_failure(message: &str) -> Failure {
     Failure::new(Scope::Client, Stage::TunSetup, Cause::StartFailed, message)
 }
 
-pub fn capture_config(port: u16) -> Value {
+fn capture_ipv6_available() -> std::io::Result<bool> {
+    // New Linux interfaces inherit the default IPv6 setting.
+    match std::fs::read_to_string("/proc/sys/net/ipv6/conf/default/disable_ipv6") {
+        Ok(value) => Ok(value.trim() == "0"),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
+fn capture_config(port: u16, ipv6: bool) -> Value {
+    let mut addresses = vec!["198.19.255.1/30"];
+    if ipv6 {
+        addresses.push("fd8a:734d:a178::1/126");
+    }
     json!({
         "log":{"disabled":true},
         "inbounds":[{"type":"tun","tag":"capture","interface_name":DEVICE,
-            "address":["198.19.255.1/30","fd8a:734d:a178::1/126"],"mtu":1500,
+            "address":addresses,"mtu":1500,
             "auto_route":false,"dns_mode":"disabled","stack":"gvisor"}],
         "outbounds":[{"type":"socks","tag":"application","server":"127.0.0.1","server_port":port}],
         "route":{"rules":[{"port":[53],"action":"hijack-dns"}],"final":"application"},
@@ -536,8 +549,9 @@ async fn capture(
     output: CaptureOutput,
 ) -> Result<()> {
     ensure!(!device_exists(), HelperFailure::RouteOwnership);
+    let ipv6 = capture_ipv6_available().context(HelperFailure::CaptureStartup)?;
     let dir = tempfile::tempdir().context(HelperFailure::CaptureStartup)?;
-    let mut config = capture_config(setup.port);
+    let mut config = capture_config(setup.port, ipv6);
     core_log::enable(Core::SingBox, &mut config);
     write_config(dir.path(), &config).context(HelperFailure::CaptureStartup)?;
     let mut core = owned_command(executable)
@@ -579,7 +593,7 @@ async fn capture(
         .await
         .context(HelperFailure::CaptureStartup)?
         .context(HelperFailure::CaptureStartup)?;
-        rules.install().context(HelperFailure::Routes)?;
+        rules.install(ipv6).context(HelperFailure::Routes)?;
         if install_rule {
             authorize_again(uid, user).context(HelperFailure::AuthorizationRule)?;
         }
@@ -649,12 +663,13 @@ impl IpRules {
         Ok(())
     }
 
-    fn install(&mut self) -> Result<()> {
+    fn install(&mut self, ipv6: bool) -> Result<()> {
         // This bypass applies only when a minip core binds its socket to the physical interface.
         // The requesting UID's ordinary unbound traffic uses the capture table.
         let uid = self.uid.clone();
         let interface = self.interface.clone();
-        for version in ["-4", "-6"] {
+        let versions: &[_] = if ipv6 { &["-4", "-6"] } else { &["-4"] };
+        for &version in versions {
             self.apply(
                 version,
                 "route",
@@ -827,18 +842,20 @@ mod tests {
             return;
         };
         let bin = std::fs::canonicalize(Path::new(&dir).join("sing-box")).unwrap();
-        let data = tempfile::tempdir().unwrap();
-        write_config(data.path(), &capture_config(10808)).unwrap();
-        let output = std::process::Command::new(bin)
-            .args(["check", "-c", "config.json"])
-            .current_dir(data.path())
-            .output()
-            .unwrap();
-        assert!(
-            output.status.success(),
-            "{}",
-            String::from_utf8_lossy(&output.stderr)
-        );
+        for ipv6 in [false, true] {
+            let data = tempfile::tempdir().unwrap();
+            write_config(data.path(), &capture_config(10808, ipv6)).unwrap();
+            let output = std::process::Command::new(&bin)
+                .args(["check", "-c", "config.json"])
+                .current_dir(data.path())
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
     }
 
     #[tokio::test]
@@ -930,6 +947,14 @@ mod tests {
         })
         .await
         .unwrap();
+        let ipv6_rules = std::process::Command::new(IP)
+            .args(["-6", "rule", "show"])
+            .output()
+            .unwrap();
+        assert_eq!(
+            String::from_utf8_lossy(&ipv6_rules.stdout).contains(TABLE),
+            capture_ipv6_available().unwrap()
+        );
         let route = std::process::Command::new(IP)
             .args(["-j", "route", "get", "203.0.113.42", "oif", "physical"])
             .output()
@@ -949,10 +974,12 @@ mod tests {
         server.await.unwrap();
         capture.abort();
         let _ = capture.await;
-        let output = std::process::Command::new(IP)
-            .args(["rule", "show"])
-            .output()
-            .unwrap();
-        assert!(!String::from_utf8_lossy(&output.stdout).contains(TABLE));
+        for version in ["-4", "-6"] {
+            let output = std::process::Command::new(IP)
+                .args([version, "rule", "show"])
+                .output()
+                .unwrap();
+            assert!(!String::from_utf8_lossy(&output.stdout).contains(TABLE));
+        }
     }
 }
