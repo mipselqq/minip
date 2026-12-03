@@ -1,4 +1,8 @@
-# Speedtest scheduler benchmark
+# Current commands
+
+The current Speedtest and Speedtest With Deadlines both use direct downloads with no separate connection-time prechecks. The runs below are historical and describe the earlier two scheduling strategies. Their results are not timings for the current commands.
+
+# Earlier scheduler benchmarks
 
 The normal scan prioritizes promising profiles and continues through the full selection. Deep Scan also retries ambiguous downloads and verifies close leaders. Both modes use one sequential slot for all throughput samples.
 
@@ -59,3 +63,22 @@ The live subscription run used the same scheduler on an unshaped link. Connectio
 The Download-first check on the same list was cancelled at 60 s after 42 confirmations. It found an exact top-three member of the full reference run at 0.67 s and three members of the top quartile at 2.17 s. It read 389 MB before cancellation.
 
 Deep Scan rechecked 16 representative profiles, including the full run’s top 12. It confirmed all 16 in 20.37 s. The three leaders were the same profiles as in the full run, with second and third exchanging places. Median absolute movement in the estimated page time was 9.2% and the largest was 37.9%. Fine differences in the live order can move between runs.
+
+## Historical Fall Short replay with Connection Time prechecks
+
+The revised fast scan applies an adaptive deadline as soon as each valid GET completes. The deadline affects outstanding header waits from their original start time. An independent body deadline uses fresh download rate and payload size. A whole-selection precheck delayed the first confirmation in replay, so the accepted implementation sorts within bounded batches and publishes confirmations between them.
+
+The table reports 720 runs per strategy across the original 10, 30, 100 and 300 Mbps scenarios. The shared-link check reports 180 additional runs per strategy on a 10 Mbps model that serializes an 8 KiB handshake/header allowance per active discovery request on one bottleneck. A download still runs alone. All fixtures contain 1,000 profiles.
+
+| Scheduler and model | Start | First result p95 | Full scan median | Payload median | Three top-quartile results by 30 s |
+|---|---|---:|---:|---:|---:|
+| Previous, steady paths | Connection Time | 2.82 s | 28:24 | 396.4 MB | 98.6% |
+| Fall Short, steady paths | Connection Time | 4.91 s | 9:05 | 267.4 MB | 97.5% |
+| Previous, steady paths | Download | 3.16 s | 28:27 | 396.4 MB | 98.3% |
+| Fall Short, steady paths | Download | 5.10 s | 9:06 | 267.4 MB | 97.2% |
+| Fall Short, shared 10 Mbps | Connection Time | 4.33 s | 9:13 | 162.5 MB | 97.2% |
+| Fall Short, shared 10 Mbps | Download | 5.10 s | 9:12 | 162.5 MB | 96.7% |
+
+The full scan ends earlier and uses fewer bytes. It also confirms fewer profiles because capped requests can be skipped. Download First slightly exceeds the 5 s p95 target for the first confirmation. The shared-link model exercises contention during discovery. It does not establish a performance baseline for actual tethering or for arbitrary traffic mixes.
+
+Set `MINIP_REPLAY_SHARED_LINK=1` for the additional shared 10 Mbps cases.

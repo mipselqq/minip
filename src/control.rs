@@ -70,9 +70,7 @@ pub enum Command {
     Speedtest {
         profiles: Vec<Id>,
         #[serde(default)]
-        by_connection_time: bool,
-        #[serde(default)]
-        metered: bool,
+        with_deadlines: bool,
     },
     CreateGroup {
         name: String,
@@ -232,6 +230,7 @@ enum Completion {
 struct ActiveScan {
     task: Task,
     started: Instant,
+    with_deadlines: bool,
     outcomes: BTreeMap<Id, Status>,
     telemetry: Arc<ScanTelemetry>,
     ranks: LiveRanks,
@@ -585,6 +584,7 @@ impl Control {
             "scan":self.scan.as_ref().map(|scan| scan.task.id),"scan_ranks":scan_ranks,
             "scan_rank_revision":self.scan.as_ref().map(|scan| scan.ranks.revision),
             "scan_metrics":self.scan.as_ref().map(|scan| scan.telemetry.counters()),
+            "scan_with_deadlines":self.scan.as_ref().map(|scan| scan.with_deadlines),
             "scan_elapsed_ms":self.scan.as_ref().map(|scan| scan.started.elapsed().as_millis()),
             "ui":state.ui,"user_agent":state.settings.identity.user_agent(http::happ_day())})
     }
@@ -737,12 +737,9 @@ impl Control {
             }
             Command::Speedtest {
                 profiles,
-                by_connection_time,
-                metered,
+                with_deadlines,
             } => {
-                let operation = self
-                    .start_scan(profiles, by_connection_time, metered)
-                    .await?;
+                let operation = self.start_scan(profiles, with_deadlines).await?;
                 return Ok(json!({"operation":operation}));
             }
             Command::CreateGroup { name } => {
@@ -1823,12 +1820,7 @@ impl Control {
         Ok(json!({"source":source,"rejected":rejected}))
     }
 
-    async fn start_scan(
-        &mut self,
-        profiles: Vec<Id>,
-        by_connection_time: bool,
-        metered: bool,
-    ) -> Result<u64> {
+    async fn start_scan(&mut self, profiles: Vec<Id>, with_deadlines: bool) -> Result<u64> {
         ensure!(!profiles.is_empty(), "select at least one profile");
         if !self.network.online() {
             return Err(network_failure(false).into());
@@ -1889,7 +1881,6 @@ impl Control {
                 .as_ref()
                 .is_some_and(|pending| pending.intent.modes.tun);
         let total = candidates.len();
-        let deep = state.settings.deep_scan;
         let telemetry = ScanTelemetry::new(total);
         let plan = Plan {
             operation: id,
@@ -1899,9 +1890,7 @@ impl Control {
             interface: capture_routing
                 .then(|| self.network.interface.clone())
                 .flatten(),
-            by_connection_time,
-            deep,
-            metered: metered || self.network.metered,
+            with_deadlines,
             telemetry: telemetry.clone(),
         };
         self.stop_scan(Failure::cancelled()).await;
@@ -1941,11 +1930,12 @@ impl Control {
         self.scan = Some(ActiveScan {
             task: Task { id, handle },
             started: Instant::now(),
+            with_deadlines,
             outcomes: BTreeMap::new(),
             telemetry,
             ranks: LiveRanks::new(self.ranks(None)),
         });
-        self.emit(json!({"event":"operation","operation":id,"phase":"scanning","total":total,"network_generation":generation,"by_connection_time":by_connection_time,"deep":deep})).await;
+        self.emit(json!({"event":"operation","operation":id,"phase":"scanning","total":total,"network_generation":generation,"with_deadlines":with_deadlines})).await;
         Ok(id)
     }
 
@@ -2556,6 +2546,7 @@ mod tests {
                     handle: tokio::spawn(std::future::pending()),
                 },
                 started: Instant::now(),
+                with_deadlines: false,
                 outcomes: BTreeMap::new(),
                 telemetry: ScanTelemetry::new(1),
                 ranks: LiveRanks::new(control.ranks(None)),
@@ -2629,6 +2620,7 @@ mod tests {
                         total: 1,
                         attempted: 1,
                         confirmed: 1,
+                        skipped: 0,
                         stop: "completed".into(),
                     },
                     failure: None,

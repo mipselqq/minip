@@ -443,7 +443,11 @@ void Backend::handle(const QJsonObject &message)
         const auto coverage = message.value("data").toObject().value("coverage").toObject();
         if (!coverage.isEmpty()) {
             QString stop = coverage.value("stop").toString();
-            stop.replace('_', ' ');
+            const auto skipped = coverage.value("skipped").toInteger();
+            if (stop == "fall_short" && skipped > 0)
+                stop = tr("%1 skipped by deadline").arg(skipped);
+            else
+                stop.replace('_', ' ');
             m_applicationLog.append(tr("%1 of %2 profiles attempted · %3 confirmed%4")
                 .arg(coverage.value("attempted").toInteger())
                 .arg(coverage.value("total").toInteger())

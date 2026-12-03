@@ -26,7 +26,7 @@ use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpStream},
     process::Command,
-    sync::{RwLock, Semaphore, watch},
+    sync::{Mutex as AsyncMutex, Semaphore, watch},
     time::{Instant, sleep, timeout},
 };
 use tokio_util::sync::CancellationToken;
@@ -38,7 +38,7 @@ pub(crate) const LISTENER_CHECK_LIMIT: Duration = Duration::from_millis(300);
 pub struct Runner {
     dir: PathBuf,
     slots: Arc<Semaphore>,
-    test_traffic: Arc<RwLock<()>>,
+    test_traffic: Arc<AsyncMutex<()>>,
     runtime: Option<PathBuf>,
     logs: LogHub,
     proxy_port: u16,
@@ -49,7 +49,7 @@ impl Runner {
         Self {
             dir,
             slots: Arc::new(Semaphore::new(12)),
-            test_traffic: Arc::new(RwLock::new(())),
+            test_traffic: Arc::new(AsyncMutex::new(())),
             runtime: None,
             logs: LogHub::default(),
             proxy_port: 0,
@@ -101,18 +101,11 @@ impl Runner {
         core: Core,
         interface: Option<&str>,
         log_context: core_log::Context,
-        download: bool,
     ) -> Result<Session, Failure> {
         let policy = Policy::parse(crate::routing::PROXY).expect("built-in routing policy");
-        if download {
-            let guard = self.test_traffic.clone().write_owned().await;
-            self.start_guarded(profile, core, &policy, interface, log_context, guard)
-                .await
-        } else {
-            let guard = self.test_traffic.clone().read_owned().await;
-            self.start_guarded(profile, core, &policy, interface, log_context, guard)
-                .await
-        }
+        let guard = self.test_traffic.clone().lock_owned().await;
+        self.start_guarded(profile, core, &policy, interface, log_context, guard)
+            .await
     }
 
     async fn start_guarded(

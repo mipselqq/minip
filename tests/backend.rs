@@ -138,12 +138,11 @@ async fn speedtest_confirms_on_slow_and_fast_links_and_cancels_live_ranks() {
     assert_eq!(ids.len(), 2);
     let mut settings = initial["settings"].clone();
     settings["speed_endpoint"] = json!(fixture.url("/download"));
-    settings["deep_scan"] = json!(true);
     wire.command(json!({"command":"apply_settings","settings":settings}))
         .await;
     fixture.download_rate.store(125_000, Ordering::Relaxed);
 
-    let scan = json!({"command":"speedtest","profiles":ids,"by_connection_time":true});
+    let scan = json!({"command":"speedtest","profiles":ids,"with_deadlines":false});
     let old = wire.command(scan.clone()).await["operation"]
         .as_u64()
         .unwrap();
@@ -250,7 +249,6 @@ async fn speedtest_confirms_on_slow_and_fast_links_and_cancels_live_ranks() {
     }
     wire.command(json!({"command":"paste","group":group,"text":additional.join("\n")}))
         .await;
-    settings["deep_scan"] = json!(false);
     wire.command(json!({"command":"apply_settings","settings":settings}))
         .await;
     let state = wire.command(json!({"command":"snapshot"})).await;
@@ -261,7 +259,7 @@ async fn speedtest_confirms_on_slow_and_fast_links_and_cancels_live_ranks() {
         .map(|row| row["id"].clone())
         .collect();
     let fast = wire
-        .command(json!({"command":"speedtest","profiles":profiles}))
+        .command(json!({"command":"speedtest","profiles":profiles,"with_deadlines":true}))
         .await["operation"]
         .as_u64()
         .unwrap();
@@ -301,7 +299,6 @@ async fn frontend_protocol_with_real_core_and_local_https() {
     let mut settings = snapshot["settings"].clone();
     settings["probes"] = json!([{"url":fixture.url("/probe"),"expect":{"type":"ip"}}]);
     settings["speed_endpoint"] = json!(fixture.url("/download"));
-    settings["deep_scan"] = json!(true);
     wire.command(json!({"command":"apply_settings","settings":settings}))
         .await;
     wire.command(json!({"command":"connect","profile":profile,"mode":"proxy"}))
@@ -370,7 +367,7 @@ async fn frontend_protocol_with_real_core_and_local_https() {
     assert_eq!(good["profiles"].as_array().unwrap().len(), 2);
 
     let scan = wire
-        .command(json!({"command":"speedtest","profiles":[profile],"by_connection_time":true}))
+        .command(json!({"command":"speedtest","profiles":[profile],"with_deadlines":false}))
         .await["operation"]
         .as_u64()
         .unwrap();

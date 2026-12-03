@@ -216,7 +216,6 @@ pub struct Settings {
     pub honor_source_interval: bool,
     pub routing_interval_secs: u64,
     pub identity: Identity,
-    pub deep_scan: bool,
     pub autostart: bool,
     pub speed_endpoint: String,
 }
@@ -240,7 +239,6 @@ impl Default for Settings {
             honor_source_interval: true,
             routing_interval_secs: 3600,
             identity: Identity::default(),
-            deep_scan: false,
             autostart: false,
             speed_endpoint: "https://speed.cloudflare.com/__down".into(),
         }
@@ -362,7 +360,13 @@ pub struct ScanCoverage {
     pub total: usize,
     pub attempted: usize,
     pub confirmed: usize,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub skipped: usize,
     pub stop: String,
+}
+
+fn is_zero(value: &usize) -> bool {
+    *value == 0
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

@@ -24,7 +24,7 @@ Request a snapshot after hello. Clear all live verification and active-session U
 | `authorize_tun` | | `operation` for retrying the pending combination after a dismissed authorization |
 | `disconnect` | | null |
 | `verify` | | `operation` for the one current verification |
-| `speedtest` | `profiles`: captured profile IDs, optional `by_connection_time`, optional `metered` | `operation` |
+| `speedtest` | `profiles`: captured profile IDs, optional `with_deadlines` (defaults to false) | `operation` |
 | `scan_ranks` | `operation`, `network_generation` | Current rank checkpoint for that scan, or null if the scope has expired |
 | `create_group` | `name` | `group`: ID |
 | `reorder_groups` | `groups`: array of every group ID in desired order | null |
@@ -49,7 +49,7 @@ Request a snapshot after hello. Clear all live verification and active-session U
 {"id":2,"command":"create_group","name":"Travel"}
 {"id":7,"command":"set_modes","proxy":true,"tun":true}
 {"id":3,"command":"connect","profile":"<profile ID>"}
-{"id":4,"command":"speedtest","profiles":["<profile ID>"],"by_connection_time":true}
+{"id":4,"command":"speedtest","profiles":["<profile ID>"],"with_deadlines":true}
 {"id":5,"command":"cancel","operation":7}
 {"id":6,"command":"disconnect"}
 ```
@@ -109,24 +109,24 @@ State and exports use schema 2. A schema 1 file maps its saved `mode` to the cor
 
 ## Speedtest data
 
-Both commands use `speedtest` and read the persisted `deep_scan` toggle at start. Both visit the full selection unless interrupted. Deep Scan retries ambiguous downloads and confirms close leaders. The scan starts isolated core processes using the same adapters as activation. Linux binds test-core transport to the physical interface during TUN capture. Requests use the configured HTTPS download endpoint with a `bytes` query parameter and require an HTTP 200 response with exactly that much payload. Small connection-time GETs also validate their bodies. Startup, headers and body have independent deadlines. Download measurements, including short samples, run one at a time.
+Both commands use `speedtest`. The caller selects Speedtest or Speedtest With Deadlines by passing `with_deadlines:false` or `true`. Speedtest uses full phase limits, retries ambiguous downloads, and confirms close leaders. With Deadlines applies Fall Short. Both use scored history to order direct downloads and choose initial sample size. Every sample uses one validated HTTPS GET for both time to headers and download throughput. The scan starts isolated core processes using the same adapters as activation. Linux binds test-core transport to the physical interface during TUN capture. Requests use the configured HTTPS download endpoint with a `bytes` query parameter and require an HTTP 200 response with exactly that much payload. Only one speed measurement runs at a time, including resizing and test-core cleanup across successive scans.
 
-`scan_progress` events report `operation`, `network_generation` and `result`. The latter contains a profile ID and `outcome` tagged as `connection_time`, `screening`, `confirmed`, `failed`, or `deferred`. A connection-time result includes validated `headers_us` and a deferred profile can be revisited later. Screening includes phase timings and bytes, confirmation includes the full `measurement`, and failures include a scoped `failure`. The terminal operation includes `coverage` with `total`, `attempted`, `confirmed` and `stop` when results are published. An infrastructure failure ends the run with one diagnostic and commits measurements already confirmed. Unstarted profiles receive no failure. Cancellation or withdrawal after a network change preserves the previous committed results.
+`scan_progress` events report `operation`, `network_generation` and `result`, with profile ID and an `outcome` of `screening`, `confirmed`, `failed` or `deferred`. Screening includes phase timings and bytes, confirmation includes the full `measurement`, and failures include a scoped `failure`. Fall Short emits `deferred` with the affected `stage` when a shortened deadline excludes a candidate. This outcome leaves its committed history eligible for ranking. The terminal operation includes `coverage` with `total`, `attempted`, `confirmed`, `stop` and optional nonzero `skipped`. The stop reason is `fall_short` when the run finishes with adaptive skips. An infrastructure failure ends the run with one diagnostic and commits measurements already confirmed. Cancellation or withdrawal after a network change preserves the previous committed results.
 
-A snapshot exposes `scan` (current operation or null), `scan_coverage`, `scan_outcomes` and committed `ranks`. While a scan is active, `scan_ranks` and `scan_rank_revision` provide the current live ranking and its sequence. Revision zero starts with the committed ranking. A terminal operation with coverage is followed by a `measurements` state change for committed data. Cancellation restores the committed view.
+A snapshot exposes `scan` (current operation or null), `scan_with_deadlines`, `scan_coverage`, `scan_outcomes` and committed `ranks`. While a scan is active, `scan_ranks` and `scan_rank_revision` provide the current live ranking and its sequence. Revision zero starts with the committed ranking. A terminal operation with coverage is followed by a `measurements` state change for committed data. Cancellation restores the committed view.
 
 Live `scan_ranks` events carry `operation`, `network_generation`, `revision`, zero-based `offset`, `last` and up to 128 `changes`. A row carries `profile`, shared `place`, `estimated_ms`, `headers_us` and `mbps`. A change containing just `profile` removes its rank. The backend coalesces changes over 100 ms. Apply a revision after its contiguous chunks arrive, and ignore stale scopes and revisions. Use the rank-only command with the current operation and network generation to replace the live ranking after a gap. Its reply contains the same scope fields, `revision` and `ranks`. Scan metrics include `rank_revision` so clients can detect a missed final chunk. A foreground snapshot also supplies a fresh checkpoint.
 
 Rank is global across groups and uses comparable measurements on the current network. Measurements incorporate profile configuration revision, core, endpoint, and network key. Keep ranks independent of visual filtering and sorting.
 
+A `scan_metrics` event carries `operation`, `network_generation`, `elapsed_ms` and `metrics`. While running, the backend sends changed counters at most four times per second, plus one final update before publication. The snapshot exposes the current counters as `scan_metrics` and elapsed time as `scan_elapsed_ms`. The start event carries `with_deadlines`.
 
-A `scan_metrics` event carries `operation`, `network_generation`, `elapsed_ms` and `metrics`. While running, the backend sends changed counters at most four times per second, plus one final update before publication. The snapshot exposes the current counters as `scan_metrics` and elapsed time as `scan_elapsed_ms`. The start event also carries the captured `by_connection_time` and `deep` options.
+- `phase` is one of `preparing`, `download`, `confirming`, `finished` or `failed`.
+- `total` is the selection size. `attempted`, `confirmed`, `failed` and `fall_short_skipped` count distinct profiles. Add confirmed, failed and skipped for settled work.
+- `download_requests` counts all sequential samples, including resized downloads and repeated confirmations. `retries` counts ambiguous attempts scheduled for retry. `payload_bytes` counts HTTP body bytes read across requests, including partial responses.
+- `listener_readiness_ms` and `listener_check_ms` identify startup limits. `body_ms` is the body timeout for the current or most recent request. `min_header_ms` and `max_header_ms` report the current header limit, or null when no request is waiting for headers.
 
-- `phase` is one of `preparing`, `connection_time`, `download`, `confirming`, `finished` or `failed`.
-- `total` is the selection size. `attempted`, `confirmed` and `failed` count distinct profiles. `confirmed + failed` gives settled work for the progress bar. `deferred_pending` counts profiles temporarily postponed from the download queue.
-- `connection_window` is the configured discovery limit. `connection_in_flight` counts current requests. `connection_started`, `connection_succeeded`, `connection_timeouts` and `connection_cancelled` count individual lightweight attempts, including interrupted requests that return to the queue.
-- `download_requests` counts all sequential speed samples, including resized downloads and repeated confirmations. `retries` counts ambiguous attempts scheduled for retry. `payload_bytes` counts HTTP body bytes read by the test client across both kinds of GET, including partial responses. The count excludes TCP, TLS and tunnel overhead.
-- `listener_readiness_ms` and `listener_check_ms` identify the startup readiness threshold and limit for each listener check. `body_ms` is the response body timeout. `min_header_ms` and `max_header_ms` report the configured limits of the requests currently waiting for headers, or null when none are waiting.
+With Deadlines starts with a 1.5 s header limit or seeds it from comparable history. Its adaptive header limit is four times the best comparable header result plus 250 ms, between 650 ms and 1.5 s. The independent adaptive body limit is three times the projected complete transfer time at the best fresh confirmed rate, between 2 s and 12 s. The body timer starts after headers arrive. Speedtest uses fixed phase limits of 8 s and 12 s.
 
 
 ## Core logs
@@ -169,6 +169,6 @@ MINIP_TEST_TUN_NETWORK=isolated MINIP_TEST_CORE_DIR=/absolute/path/to/cores \
 
 The optional HTTPS regression generates a loopback-only certificate with `openssl` and installs its CA only for the test backend process. Real-core checks exercise ordered routing and forced gateways, core termination with an unrelated session alive, request validation, archive atomicity, and recovery after killing the backend during a subscription refresh. They also cover cancellation and missing-profile failover, including a service-scoped failure that leaves the active profile in place. The namespace test verifies the privileged capture engine and owned route cleanup independent of desktop authorization.
 
-Current gaps include native provider graphs with dependent outbounds, extensions and protocols outside the adapter matrix, complete TUN DNS mapping and UDP accounting, the installed desktop authorization path, and stable-link and tethering speedtest baselines on large sets. The scheduler has bounded Connection Time concurrency and time and byte limits per transfer. Deep Scan repeats close leaders in alternating order. Load adaptation still needs baseline calibration. The routing update interval is persisted for frontend settings. The current backend sources custom routing from local text.
+Current gaps include native provider graphs with dependent outbounds, extensions and protocols outside the adapter matrix, complete TUN DNS mapping and UDP accounting, the installed desktop authorization path, and stable-link and tethering speedtest baselines on large sets. The scheduler has time and byte limits per transfer. Speedtest repeats close leaders in alternating order. The routing update interval is persisted for frontend settings. The current backend sources custom routing from local text.
 
 Configuration references include [Xray routing](https://xtls.github.io/en/config/routing.html), [sing-box route rules](https://sing-box.sagernet.org/configuration/route/rule/), [sing-box TUN](https://sing-box.sagernet.org/configuration/inbound/tun/), and [Mihomo routing](https://wiki.metacubex.one/en/config/rules/).

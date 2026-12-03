@@ -680,9 +680,9 @@ void GuiTest::essentialPaths()
     evaluate(advanced, "updateProbe(1, {expect: {type: 'ip'}})");
     QCOMPARE(expectation->property("currentText").toString(), "Plain IP address");
     settingsTabs->setProperty("currentIndex", 0);
-    evaluate(advanced, "updateProbe(1, null); update('deep_scan', true); apply(draft)");
+    evaluate(advanced, "updateProbe(1, null); update('preferred_core', 'sing_box'); apply(draft)");
     QTRY_VERIFY(!advanced->property("opened").toBool());
-    QTRY_VERIFY(backend.state().value("settings").toMap().value("deep_scan").toBool());
+    QTRY_COMPARE(backend.state().value("settings").toMap().value("preferred_core").toString(), "sing_box");
 
     evaluate(editor, "edit(); choose(3); save(false)");
     QTRY_VERIFY(editor->property("feedback").toString().contains("Line 2"));

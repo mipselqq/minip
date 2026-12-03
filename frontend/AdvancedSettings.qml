@@ -125,12 +125,6 @@ Dialog {
                             checked: !!dialog.draft.autostart
                             onToggled: dialog.update("autostart", checked)
                         }
-                        CheckBox {
-                            Layout.columnSpan: 2
-                            text: qsTr("Deep Scan")
-                            checked: !!dialog.draft.deep_scan
-                            onToggled: dialog.update("deep_scan", checked)
-                        }
                         Label { text: qsTr("Preferred core"); wrapMode: Text.Wrap }
                         ChoiceBox {
                             Layout.fillWidth: true
@@ -144,8 +138,8 @@ Dialog {
                             Layout.columnSpan: 2
                             Layout.alignment: Qt.AlignLeft
                             text: qsTr("Restore General Defaults")
-                            onClicked: dialog.restore(["autostart", "deep_scan", "preferred_core"],
-                                                       {autostart: false, deep_scan: false, preferred_core: "xray"})
+                            onClicked: dialog.restore(["autostart", "preferred_core"],
+                                                       {autostart: false, preferred_core: "xray"})
                         }
                         FormDivider { Layout.columnSpan: 2 }
                         CheckBox {

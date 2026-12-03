@@ -28,7 +28,7 @@ network = {"generation": 1, "key": "controlled"}
 conn = dict(phase="disconnected", network=network,
             intent=dict(requested=False, modes=dict(proxy=False, tun=False), selected=None))
 groups = [dict(id="a", name="Manual"), dict(id="b", name="Imported", managed_by="src")]
-settings = dict(preferred_core="xray", deep_scan=False, autostart=False, auto_refresh=False,
+settings = dict(preferred_core="xray", autostart=False, auto_refresh=False,
     honor_source_interval=True, refresh_interval_secs=3600, routing_interval_secs=3600,
     probes=[dict(url="https://example.invalid/", expect=dict(type="ip"))],
     identity=dict(preset="happ_linux", device_headers=True, model="Desktop", os="Linux", os_version="Linux",
@@ -227,15 +227,12 @@ for line in sys.stdin:
         changed("measurements")
         reply(msg, {"operation": 26})
     elif cmd == "speedtest":
-        assert msg["by_connection_time"] and set(msg["profiles"]) == {"p1", "p2"}
+        assert msg["with_deadlines"] and set(msg["profiles"]) == {"p1", "p2"}
         state["scan"] = 25
-        op(25, "scanning", total=2, network_generation=1, by_connection_time=True, deep=False)
+        op(25, "scanning", total=2, network_generation=1, with_deadlines=True)
         event("scan_metrics", operation=25, network_generation=1, elapsed_ms=1200, metrics=dict(
-            phase="download", total=2, attempted=1, confirmed=0, failed=0, deferred_pending=0,
-            connection_window=4, connection_in_flight=0, connection_started=1,
-            connection_succeeded=1, connection_cancelled=0, connection_timeouts=0,
-            download_requests=1, retries=0, payload_bytes=1024, listener_readiness_ms=8000,
-            listener_check_ms=300, body_ms=12000, min_header_ms=1250, max_header_ms=1250))
+            phase="download", total=2, attempted=1, confirmed=0, failed=0, fall_short_skipped=0,
+            download_requests=1, payload_bytes=1024, body_ms=12000, min_header_ms=1250, max_header_ms=1250))
         event("scan_progress", operation=25, network_generation=0,
             result=dict(profile="p1", outcome="confirmed", measurement=dict(headers_us=1000, body_us=1000, bytes=999999)))
         event("scan_progress", operation=25, network_generation=1,

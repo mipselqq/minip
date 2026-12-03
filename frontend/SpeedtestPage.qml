@@ -20,10 +20,10 @@ ColumnLayout {
     property int total: 0
     property var status: null
     property real elapsed: 0
-    property bool deep: false
-    property bool byConnectionTime: false
+    property bool withDeadlines: false
     readonly property var presented: foreground && visible && !pendingRequest ? status : null
-    readonly property int settled: presented ? presented.confirmed + presented.failed : 0
+    readonly property int skipped: presented?.fall_short_skipped ?? 0
+    readonly property int settled: presented ? presented.confirmed + presented.failed + skipped : 0
     readonly property real minimumContentHeight: titleRow.implicitHeight
         + (engaged ? 4 * lineMetrics.height + 2 * spacing : 0)
 
@@ -32,8 +32,8 @@ ColumnLayout {
     signal problem(string text)
     signal focusPage()
 
-    function start(profiles, byConnectionTime) {
-        const request = backend.request("speedtest", {profiles: profiles, by_connection_time: byConnectionTime})
+    function start(profiles, withDeadlines) {
+        const request = backend.request("speedtest", {profiles: profiles, with_deadlines: withDeadlines})
         if (request) {
             cancelOnAcceptance = false
             pendingRequest = request
@@ -76,8 +76,7 @@ ColumnLayout {
             total = event.total || 0
             status = null
             elapsed = 0
-            deep = !!event.deep
-            byConnectionTime = !!event.by_connection_time
+            withDeadlines = !!event.with_deadlines
             cancelRequest = 0
             operation = event.operation
             if (!pendingRequest) focusPage()
@@ -123,7 +122,6 @@ ColumnLayout {
         if (cancelling) return qsTr("Cancelling speedtest…")
         if (pendingRequest || engaged && !presented) return qsTr("Preparing speedtest…")
         switch (presented?.phase) {
-        case "connection_time": return qsTr("Measuring connection time")
         case "download": return qsTr("Measuring download speed")
         case "confirming": return qsTr("Rechecking finalists")
         case "finished": return qsTr("Publishing results…")
@@ -136,7 +134,8 @@ ColumnLayout {
         const first = metrics.min_header_ms
         const last = metrics.max_header_ms
         if (first === null || first === undefined) return qsTr("—")
-        return first === last ? duration(first) : qsTr("%1–%2").arg(duration(first)).arg(duration(last))
+        return last === null || last === undefined || first === last
+            ? duration(first) : qsTr("%1–%2").arg(duration(first)).arg(duration(last))
     }
 
     component DetailLabel: Label {
@@ -216,6 +215,13 @@ ColumnLayout {
             if (!page.presented) return ""
             const confirmed = page.presented.confirmed
             const failed = page.presented.failed
+            if (page.skipped > 0) {
+                return page.total > 0
+                    ? qsTr("%1 of %2 profiles processed (%3 confirmed, %4 failed, %5 skipped)")
+                        .arg(page.settled).arg(page.total).arg(confirmed).arg(failed).arg(page.skipped)
+                    : qsTr("Profiles processed (%1 confirmed, %2 failed, %3 skipped)")
+                        .arg(confirmed).arg(failed).arg(page.skipped)
+            }
             return page.total > 0
                 ? qsTr("%1 of %2 profiles completed (%3 confirmed, %4 failed)")
                     .arg(page.settled).arg(page.total).arg(confirmed).arg(failed)
@@ -269,7 +275,7 @@ ColumnLayout {
             height: implicitHeight
             columnSpacing: 8
             rowSpacing: 6
-            columns: width >= 4 * minimumSectionWidth + 3 * columnSpacing ? 4
+            columns: width >= 3 * minimumSectionWidth + 2 * columnSpacing ? 3
                 : width >= 2 * minimumSectionWidth + columnSpacing ? 2 : 1
 
             Section {
@@ -278,11 +284,7 @@ ColumnLayout {
                 title: qsTr("Scan")
                 Metric {
                     label: qsTr("Mode")
-                    text: page.deep ? qsTr("Deep Scan") : qsTr("Fast Scan")
-                }
-                Metric {
-                    label: qsTr("Starts with")
-                    text: page.byConnectionTime ? qsTr("Connection Time") : qsTr("Download")
+                    text: page.withDeadlines ? qsTr("Speedtest With Deadlines") : qsTr("Speedtest")
                 }
                 Metric {
                     label: qsTr("Elapsed")
@@ -292,64 +294,21 @@ ColumnLayout {
                     label: qsTr("Attempted")
                     text: page.presented ? String(page.presented.attempted) : ""
                 }
-                Metric {
-                    label: qsTr("Deferred")
-                    text: page.presented ? String(page.presented.deferred_pending) : ""
-                }
-                Metric {
-                    label: qsTr("Retries")
-                    text: page.presented ? String(page.presented.retries) : ""
-                }
             }
 
             Section {
                 Layout.preferredWidth: sections.sectionWidth
                 title: qsTr("Deadlines")
                 Metric {
-                    label: qsTr("Core readiness")
-                    text: page.presented ? page.duration(page.presented.listener_readiness_ms) : ""
-                }
-                Metric {
-                    label: qsTr("Listener check")
-                    text: page.presented ? page.duration(page.presented.listener_check_ms) : ""
-                }
-                Metric {
                     objectName: "speedtestLimits"
                     label: qsTr("GET headers")
                     text: page.presented ? page.headerLimits(page.presented) : ""
-                    explanation: qsTr("Limits for requests currently waiting for headers.")
+                    explanation: qsTr("Time allowed to receive the response headers.")
                 }
                 Metric {
                     label: qsTr("Body")
                     text: page.presented ? page.duration(page.presented.body_ms) : ""
                     explanation: qsTr("The body deadline starts after the headers arrive.")
-                }
-            }
-
-            Section {
-                objectName: "speedtestProbes"
-                Layout.preferredWidth: sections.sectionWidth
-                title: qsTr("Connection probes")
-                Metric {
-                    label: qsTr("Active / limit")
-                    text: page.presented ? qsTr("%1 / %2").arg(page.presented.connection_in_flight)
-                        .arg(page.presented.connection_window) : ""
-                }
-                Metric {
-                    label: qsTr("Started")
-                    text: page.presented ? String(page.presented.connection_started) : ""
-                }
-                Metric {
-                    label: qsTr("Succeeded")
-                    text: page.presented ? String(page.presented.connection_succeeded) : ""
-                }
-                Metric {
-                    label: qsTr("Timed out")
-                    text: page.presented ? String(page.presented.connection_timeouts) : ""
-                }
-                Metric {
-                    label: qsTr("Cancelled")
-                    text: page.presented ? String(page.presented.connection_cancelled) : ""
                 }
             }
 
@@ -364,7 +323,7 @@ ColumnLayout {
                 Metric {
                     label: qsTr("Payload")
                     text: page.presented ? page.formatBytes(page.presented.payload_bytes) : ""
-                    explanation: qsTr("Includes connection probes and partial responses.")
+                    explanation: qsTr("Includes partial responses.")
                 }
             }
         }

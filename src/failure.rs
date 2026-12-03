@@ -34,6 +34,7 @@ pub enum Cause {
     NetworkChanged,
     SessionInterrupted,
     Timeout,
+    AdaptiveLimit,
     RequestFailed,
     InvalidResponse,
     HttpStatus,

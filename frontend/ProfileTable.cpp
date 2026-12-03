@@ -501,10 +501,7 @@ ProfileTable::Row ProfileTable::makeRow(const QVariantMap &item, int number) con
         headers = rank.value("headers_us").toDouble() / 1000.0;
     const auto place = rank.value("place");
     const auto estimate = rank.value("estimated_ms");
-    if (outcome == "connection_time") {
-        if (headers.isNull())
-            headers = result.value("headers_us").toDouble() / 1000.0;
-    } else if (outcome == "screening" && !progress.isEmpty()) {
+    if (outcome == "screening" && !progress.isEmpty()) {
         const auto body = result.value("body_us").toDouble();
         if (body > 0 && rate.isNull()) {
             rate = 8.0 * result.value("bytes").toDouble() / body;
@@ -516,7 +513,8 @@ ProfileTable::Row ProfileTable::makeRow(const QVariantMap &item, int number) con
         if (failure.value("scope").toString() == "profile")
             row.measurementTip = Backend::failureText(failure);
     } else if (outcome == "deferred") {
-        row.measurementTip = tr("Deferred by the scan");
+        row.measurementTip = result.value("stage").isNull()
+            ? tr("Deferred by the scan") : tr("Skipped after reaching an adaptive deadline");
     }
     if (headers.isNull() && running) {
         const auto health = active.value("health").toMap();

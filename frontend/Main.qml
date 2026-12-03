@@ -175,9 +175,9 @@ ApplicationWindow {
         window.shareRequest = backend.request("share", {group: group})
     }
 
-    function requestScan(byConnectionTime) {
+    function requestScan(withDeadlines) {
         problem = ""
-        speedtest.start(menuProfiles, byConnectionTime)
+        speedtest.start(menuProfiles, withDeadlines)
     }
 
     function editSettings() {
@@ -590,16 +590,6 @@ ApplicationWindow {
                             checked = Qt.binding(() => !!window.settings.autostart)
                         }
                     }
-                    MenuItem {
-                        text: qsTr("Deep Scan")
-                        checkable: true
-                        checked: !!window.settings.deep_scan
-                        enabled: window.settingsRequest === 0
-                        onTriggered: {
-                            window.applySettings({deep_scan: checked})
-                            checked = Qt.binding(() => !!window.settings.deep_scan)
-                        }
-                    }
                     MenuSeparator {}
                     MenuItem { text: qsTr("Advanced Settings…"); onTriggered: window.editSettings() }
                 }
@@ -684,17 +674,15 @@ ApplicationWindow {
             onTriggered: window.activate(window.menuProfile)
         }
         MenuItem {
-            text: qsTr("Speedtest: Download first")
+            text: qsTr("Speedtest")
             enabled: window.canScan
-            ToolTip.visible: highlighted
-            ToolTip.text: qsTr("Use when most profiles already respond.")
             onTriggered: window.requestScan(false)
         }
         MenuItem {
-            text: qsTr("Speedtest: Connection Time first")
+            text: qsTr("Speedtest With Deadlines")
             enabled: window.canScan
             ToolTip.visible: highlighted
-            ToolTip.text: qsTr("Use for unfamiliar lists or frequent connection failures.")
+            ToolTip.text: qsTr("Skip candidates that exceed the scan’s shortened deadlines.")
             onTriggered: window.requestScan(true)
         }
     }

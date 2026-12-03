@@ -16,46 +16,22 @@ struct Path {
 struct Mock {
     paths: Arc<Vec<Path>>,
     bytes: Arc<AtomicU64>,
-    network_ops: Arc<tokio::sync::RwLock<()>>,
+    network_ops: Arc<tokio::sync::Mutex<()>>,
 }
 
 struct MockSession {
     path: Path,
-    download: bool,
-    _guard: MockGuard,
-}
-
-enum MockGuard {
-    Header {
-        _guard: tokio::sync::OwnedRwLockReadGuard<()>,
-    },
-    Download {
-        _guard: tokio::sync::OwnedRwLockWriteGuard<()>,
-    },
+    _guard: tokio::sync::OwnedMutexGuard<()>,
 }
 
 impl ProbeIo for Mock {
     type Session = MockSession;
 
-    async fn start(
-        &self,
-        _: &Plan,
-        candidate: &Candidate,
-        download: bool,
-    ) -> Result<MockSession, Failure> {
+    async fn start(&self, _: &Plan, candidate: &Candidate) -> Result<MockSession, Failure> {
         let path = self.paths[candidate.id.parse::<usize>().unwrap()];
-        let guard = if download {
-            MockGuard::Download {
-                _guard: self.network_ops.clone().write_owned().await,
-            }
-        } else {
-            MockGuard::Header {
-                _guard: self.network_ops.clone().read_owned().await,
-            }
-        };
+        let guard = self.network_ops.clone().lock_owned().await;
         let session = MockSession {
             path,
-            download,
             _guard: guard,
         };
         tokio::time::sleep(Duration::from_millis(25)).await;
@@ -64,13 +40,14 @@ impl ProbeIo for Mock {
 
     async fn request(
         &self,
-        _: &Plan,
+        plan: &Plan,
         session: &MockSession,
         bytes: u64,
-        header_budget: Duration,
+        limits: RequestLimits,
     ) -> Result<(Duration, Duration), Failure> {
-        assert_eq!(session.download, bytes > HEADER_BYTES);
         let path = session.path;
+        let header_budget = limits.headers;
+        let _limit = plan.telemetry.track_header_limit(header_budget);
         if !path.alive {
             let duration = if path.timeout {
                 header_budget
@@ -90,7 +67,6 @@ impl ProbeIo for Mock {
             ));
         }
         let headers = Duration::from_millis(path.headers_ms);
-        let body = Duration::from_secs_f64(bytes as f64 * 8.0 / (path.mbps * 1e6));
         tokio::time::sleep(headers.min(header_budget)).await;
         if headers > header_budget {
             return Err(Failure::new(
@@ -100,10 +76,12 @@ impl ProbeIo for Mock {
                 "scripted slow headers",
             ));
         }
-        tokio::time::sleep(body.min(BODY_BUDGET)).await;
-        if body > BODY_BUDGET {
+        drop(_limit);
+        let body = Duration::from_secs_f64(bytes as f64 * 8.0 / (path.mbps * 1e6));
+        tokio::time::sleep(body.min(limits.body)).await;
+        if body > limits.body {
             self.bytes.fetch_add(
-                (BODY_BUDGET.as_secs_f64() * path.mbps * 1e6 / 8.0) as u64,
+                (limits.body.as_secs_f64() * path.mbps * 1e6 / 8.0) as u64,
                 Relaxed,
             );
             return Err(Failure::new(
@@ -223,14 +201,14 @@ async fn strategy_replay() {
         .and_then(|value| value.parse::<u64>().ok())
         .unwrap_or(0);
     println!(
-        "seed,link,alive,shape,strategy,first_s,top10_s,three_s,top10_bytes,three_bytes,best30,top3_s,total_s,bytes,confirmed,header_requests"
+        "seed,link,alive,shape,strategy,first_s,top10_s,three_s,top10_bytes,three_bytes,best30,top3_s,total_s,bytes,confirmed,download_requests"
     );
     for link in [10, 30, 100, 300] {
         for alive in [20, 60, 100] {
             for shape in 0..3 {
                 for seed in offset..offset + seeds {
-                    for (strategy, by_connection_time) in
-                        [("ConnectionFirst", true), ("DownloadFirst", false)]
+                    for (strategy, with_deadlines) in
+                        [("Speedtest", false), ("WithDeadlines", true)]
                     {
                         let (mock, candidates) = fixture(seed, link, alive, shape);
                         let mut reference: Vec<_> = mock
@@ -255,8 +233,11 @@ async fn strategy_replay() {
                             let mut three_bytes = 0;
                             let mut best30 = f64::INFINITY;
                             let mut good = 0;
+                            let mut seen = HashSet::new();
                             while let Some(Progress { profile, status }) = rx.recv().await {
-                                if matches!(status, Status::Confirmed { .. }) {
+                                if matches!(status, Status::Confirmed { .. })
+                                    && seen.insert(profile.clone())
+                                {
                                     let true_score =
                                         score(io.paths[profile.parse::<usize>().unwrap()]);
                                     let now = start.elapsed().as_secs_f64();
@@ -296,18 +277,19 @@ async fn strategy_replay() {
                             network: "mock".into(),
                             interface: None,
                             endpoint: "https://example.invalid/".into(),
-                            by_connection_time,
-                            deep: false,
-                            metered: false,
+                            with_deadlines,
                             telemetry: ScanTelemetry::new(1000),
                         };
                         let counters = plan.telemetry.clone();
                         let result = scan_with(plan, candidates, tx, mock.clone()).await;
                         assert!(result.failure.is_none(), "{:?}", result.failure);
                         assert_eq!(result.coverage.attempted, 1000);
+                        let reachable = mock.paths.iter().filter(|path| path.alive).count();
+                        assert!(result.coverage.confirmed <= reachable);
+                        let metrics = counters.counters();
                         assert_eq!(
-                            result.coverage.confirmed,
-                            mock.paths.iter().filter(|path| path.alive).count()
+                            result.coverage.confirmed + metrics.failed + metrics.fall_short_skipped,
+                            1000
                         );
                         let (first, top10_s, three, top10_bytes, three_bytes, best30, top3_s) =
                             observer.await.unwrap();
@@ -316,11 +298,79 @@ async fn strategy_replay() {
                             start.elapsed().as_secs_f64(),
                             mock.bytes.load(Relaxed),
                             result.coverage.confirmed,
-                            counters.counters().connection_started
+                            counters.counters().download_requests
                         );
                     }
                 }
             }
         }
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn fall_short_uses_saved_order_and_independent_get_phases() {
+    let paths = [
+        Path {
+            headers_ms: 40,
+            mbps: 500.0,
+            alive: true,
+            timeout: false,
+        },
+        Path {
+            headers_ms: 100,
+            mbps: 10.0,
+            alive: true,
+            timeout: false,
+        },
+        Path {
+            headers_ms: 800,
+            mbps: 10.0,
+            alive: true,
+            timeout: false,
+        },
+    ];
+    let (mut io, mut candidates) = fixture(101, 100, 100, 0);
+    io.paths = Arc::new(paths.to_vec());
+    candidates.truncate(paths.len());
+    candidates[0].history = Some(Measurement {
+        profile: candidates[0].id.clone(),
+        revision: candidates[0].profile.revision(),
+        core: Core::Xray,
+        endpoint: "https://example.invalid/".into(),
+        network: "mock".into(),
+        headers_us: 40_000,
+        body_us: 32_000,
+        bytes: 2_000_000,
+    });
+    candidates.swap(0, 1);
+    let telemetry = ScanTelemetry::new(candidates.len());
+    let plan = Plan {
+        operation: 1,
+        runner: Runner::new("unused".into()),
+        network: "mock".into(),
+        interface: None,
+        endpoint: "https://example.invalid/".into(),
+        with_deadlines: true,
+        telemetry,
+    };
+    let (tx, mut rx) = mpsc::channel(16);
+    let result = scan_with(plan, candidates, tx, io).await;
+    assert!(result.failure.is_none());
+    assert_eq!(result.coverage.confirmed, 2);
+    assert_eq!(result.coverage.skipped, 1);
+    assert_eq!(result.samples[0].profile, "0");
+    assert_eq!(result.samples[1].profile, "1");
+    assert_eq!(result.samples[1].headers_us, 100_000);
+    assert!(result.samples[1].body_us > 160_000);
+    let mut skipped = false;
+    while let Some(progress) = rx.recv().await {
+        skipped |= progress.profile == "2"
+            && matches!(
+                progress.status,
+                Status::Deferred {
+                    stage: Stage::GetHeaders
+                }
+            );
+    }
+    assert!(skipped);
 }
