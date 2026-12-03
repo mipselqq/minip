@@ -1,7 +1,8 @@
 use crate::{
     adapter::Core,
-    core_log::{self, Batch, LogHub, Origin, Redactor, Source, Subscriber},
+    core_log::{self, Batch, LogHub, Origin, Source, Subscriber},
     failure::{Cause, Failure, Scope, Stage},
+    redaction::Redactor,
     runtime::{owned_command, write_config},
 };
 use anyhow::{Context, Result, ensure};

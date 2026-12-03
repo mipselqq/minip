@@ -27,6 +27,7 @@ public:
     QHash<int, QByteArray> roleNames() const override;
 
     Q_INVOKABLE void cycleSort(int column);
+    Q_INVOKABLE void setSort(int column, int direction);
     Q_INVOKABLE void filter(int column, const QString &text);
     Q_INVOKABLE void clearFilters();
     Q_INVOKABLE QString keyAt(int row) const;

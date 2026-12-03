@@ -1,7 +1,10 @@
 use crate::{
     profile::{Configuration, Profile, Share},
     routing::{Action, Policy},
+    state::https_url,
+    xray_pool::{Pool, observatory},
 };
+use base64::{Engine as _, engine::general_purpose::STANDARD};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -44,6 +47,22 @@ pub struct Choice {
     pub reason: String,
 }
 
+fn explain_rejections(rejections: &[(Core, &'static str)]) -> String {
+    let mut groups: Vec<(&str, Vec<&str>)> = Vec::new();
+    for &(core, reason) in rejections {
+        if let Some((_, cores)) = groups.iter_mut().find(|(message, _)| *message == reason) {
+            cores.push(core.binary());
+        } else {
+            groups.push((reason, vec![core.binary()]));
+        }
+    }
+    groups
+        .into_iter()
+        .map(|(reason, cores)| format!("{}: {reason}", cores.join(", ")))
+        .collect::<Vec<_>>()
+        .join("; ")
+}
+
 pub fn select(profile: &Profile, preferred: Core) -> Result<Choice, String> {
     let ranking = if profile.protocol() == "hysteria2" {
         [Core::SingBox, Core::Mihomo, Core::Xray]
@@ -55,19 +74,26 @@ pub fn select(profile: &Profile, preferred: Core) -> Result<Choice, String> {
         .into_iter()
         .chain(ranking.into_iter().filter(|core| *core != preferred))
     {
-        match outbound(profile, core) {
+        let capability = match &profile.config {
+            Configuration::XrayPool(pool) if core == Core::Xray => pool.validate(),
+            _ => outbound(profile, core).map(|_| ()),
+        };
+        match capability {
             Ok(_) => {
                 let reason = if core == preferred {
                     "preferred adapter supports this configuration".to_owned()
                 } else {
-                    format!("selected by capability ranking; {}", why.join("; "))
+                    format!(
+                        "selected by capability ranking; {}",
+                        explain_rejections(&why)
+                    )
                 };
                 return Ok(Choice { core, reason });
             }
-            Err(error) => why.push(format!("{}: {error}", core.binary())),
+            Err(error) => why.push((core, error)),
         }
     }
-    Err(why.join("; "))
+    Err(explain_rejections(&why))
 }
 
 fn outbound(profile: &Profile, core: Core) -> Result<Value, &'static str> {
@@ -85,10 +111,20 @@ fn outbound(profile: &Profile, core: Core) -> Result<Value, &'static str> {
             Ok(outbound)
         }
         Configuration::Share(share) => share_outbound(share, core),
+        Configuration::XrayPool(pool) if core == Core::Xray => {
+            pool.validate()?;
+            let mut outbound = pool
+                .fallback_outbound()
+                .expect("validated pool fallback")
+                .clone();
+            outbound["tag"] = json!("proxy");
+            Ok(outbound)
+        }
+        Configuration::XrayPool(_) => Err("server pool requires Xray"),
     }
 }
 
-fn validate_native(core: Core, value: &Value) -> Result<(), &'static str> {
+pub(crate) fn validate_native(core: Core, value: &Value) -> Result<(), &'static str> {
     let protocol = value[if core == Core::Xray {
         "protocol"
     } else {
@@ -223,6 +259,8 @@ fn share_outbound(share: &Share, core: Core) -> Result<Value, &'static str> {
             }
             let mut user = json!({"id":share.username});
             if kind == "vless" {
+                // Some subscription generators append a publisher attribution.
+                options.take("Telegram");
                 let encryption = options.default("encryption", "none");
                 if encryption != "none" && core != Core::Xray {
                     return Err("VLESS encryption extension requires Xray");
@@ -280,6 +318,13 @@ fn share_outbound(share: &Share, core: Core) -> Result<Value, &'static str> {
                     }
                     (Core::Mihomo, "none") => {}
                     (Core::Xray, "none") => {}
+                    (Core::Xray, "xudp") if kind == "vless" => {
+                        // Enable XUDP for UDP only. Keep TCP streams separate.
+                        outbound["mux"] = json!({
+                            "enabled":true, "concurrency":-1, "xudpConcurrency":1,
+                            "xudpProxyUDP443":"allow"
+                        });
+                    }
                     _ => return Err("packet encoding is unavailable in this adapter"),
                 }
             }
@@ -322,7 +367,13 @@ fn share_outbound(share: &Share, core: Core) -> Result<Value, &'static str> {
                 outbound["password"] = json!(share.password);
             }
         }
-        "trojan" | "hysteria2" | "anytls" => {
+        "hysteria2" => {
+            if core == Core::Xray {
+                return Err("share-link protocol requires a different adapter");
+            }
+            hysteria2_options(&mut outbound, core, share, &mut options)?;
+        }
+        "trojan" | "anytls" => {
             if share.username.is_empty() || !share.password.is_empty() {
                 return Err("expected a single server password");
             }
@@ -332,22 +383,6 @@ fn share_outbound(share: &Share, core: Core) -> Result<Value, &'static str> {
                 }
                 (Core::Xray, _) => return Err("share-link protocol requires a different adapter"),
                 _ => outbound["password"] = json!(share.username),
-            }
-            if kind == "hysteria2"
-                && let Some(obfs) = options.take("obfs")
-            {
-                if obfs != "salamander" {
-                    return Err("unsupported Hysteria 2 obfuscation");
-                }
-                let password = options
-                    .take("obfs-password")
-                    .ok_or("missing Hysteria 2 obfuscation password")?;
-                if core == Core::SingBox {
-                    outbound["obfs"] = json!({"type":obfs,"password":password});
-                } else {
-                    outbound["obfs"] = json!(obfs);
-                    outbound["obfs-password"] = json!(password);
-                }
             }
         }
         "socks" | "http" | "https" => {
@@ -383,6 +418,100 @@ fn share_outbound(share: &Share, core: Core) -> Result<Value, &'static str> {
     Ok(outbound)
 }
 
+fn hysteria2_options(
+    outbound: &mut Value,
+    core: Core,
+    share: &Share,
+    options: &mut Options,
+) -> Result<(), &'static str> {
+    if options.take("pinSHA256").is_some() {
+        return Err("required Hysteria 2 leaf certificate pin is unavailable in this adapter");
+    }
+    let password = if share.password.is_empty() {
+        share.username.clone()
+    } else if !share.username.is_empty() {
+        format!("{}:{}", share.username, share.password)
+    } else {
+        return Err("missing Hysteria 2 username");
+    };
+    if let Some(auth) = options.take("auth")
+        && auth != password
+    {
+        return Err("conflicting Hysteria 2 credentials");
+    }
+    if password.is_empty() {
+        return Err("missing Hysteria 2 password");
+    }
+    outbound["password"] = json!(password);
+
+    if let Some(ports) = options.take("mport") {
+        let ranges = ports
+            .split(',')
+            .map(|range| {
+                let (start, end) = range.split_once('-').unwrap_or((range, range));
+                match (start.parse::<u16>(), end.parse::<u16>()) {
+                    (Ok(start), Ok(end)) if start != 0 && start <= end => Ok((start, end)),
+                    _ => Err("invalid Hysteria 2 port range"),
+                }
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        if core == Core::SingBox {
+            let ranges: Vec<_> = ranges
+                .iter()
+                .map(|(start, end)| format!("{start}:{end}"))
+                .collect();
+            outbound.as_object_mut().unwrap().remove("server_port");
+            outbound["server_ports"] = json!(ranges);
+        } else {
+            outbound["ports"] = json!(ports);
+        }
+    }
+    if let Some(obfs) = options.take("obfs") {
+        if obfs != "salamander" {
+            return Err("unsupported Hysteria 2 obfuscation");
+        }
+        let password = options
+            .take("obfs-password")
+            .ok_or("missing Hysteria 2 obfuscation password")?;
+        if core == Core::SingBox {
+            outbound["obfs"] = json!({"type":obfs,"password":password});
+        } else {
+            outbound["obfs"] = json!(obfs);
+            outbound["obfs-password"] = json!(password);
+        }
+    }
+    Ok(())
+}
+
+fn xray_ech_config(input: &str) -> Result<&str, &'static str> {
+    if input.contains("://") {
+        let resolver = if input.starts_with("https://") {
+            input
+        } else {
+            let (domain, resolver) = input.split_once('+').ok_or("invalid ECH resolver")?;
+            if !matches!(url::Host::parse(domain), Ok(url::Host::Domain(host)) if host == domain.to_ascii_lowercase())
+            {
+                return Err("invalid ECH lookup name");
+            }
+            resolver
+        };
+        // Xray splits on the first '+' even when it occurs inside the resolver URL.
+        if resolver.contains('+') || https_url(resolver).is_err() {
+            return Err("ECH requires an HTTPS resolver without userinfo or fragments");
+        }
+    } else {
+        let bytes = STANDARD
+            .decode(input)
+            .map_err(|_| "invalid ECH config list")?;
+        if !matches!(bytes.as_slice(), [hi, lo, configs @ ..] if !configs.is_empty()
+            && usize::from(u16::from_be_bytes([*hi, *lo])) == configs.len())
+        {
+            return Err("invalid ECH config list");
+        }
+    }
+    Ok(input)
+}
+
 fn transport_and_tls(
     outbound: &mut Value,
     core: Core,
@@ -396,8 +525,18 @@ fn transport_and_tls(
         other => other,
     };
     let mut stream = json!({});
-    if options.default("headerType", "none") != "none" {
+    let header = options.take("headerType");
+    let legacy_header = options.take("headertype");
+    if header.is_some() && legacy_header.is_some() && header != legacy_header {
+        return Err("conflicting transport header options");
+    }
+    if !matches!(header.or(legacy_header).as_deref(), None | Some("none")) {
         return Err("unsupported transport header disguise");
+    }
+    if network == "tcp" && matches!(kind, "vless" | "vmess" | "trojan") {
+        // A raw stream without header disguise has no HTTP host or path.
+        options.take("host");
+        options.take("path");
     }
     if network != "tcp" {
         if !matches!(kind, "vless" | "vmess" | "trojan") {
@@ -427,16 +566,30 @@ fn transport_and_tls(
             }
             "grpc" => {
                 let service = options.default("serviceName", "");
+                if let Some(path) = options.take("path")
+                    && path != service
+                {
+                    return Err("gRPC path differs from service name");
+                }
                 let mode = options.default("mode", "gun");
                 if mode != "gun" && !(mode == "multi" && core == Core::Xray) {
                     return Err("gRPC mode unavailable in this adapter");
+                }
+                if service.starts_with('/') && core != Core::Xray {
+                    return Err("custom gRPC path requires Xray");
                 }
                 let mut settings = match core {
                     Core::Xray => json!({"serviceName":service,"multiMode":mode == "multi"}),
                     Core::SingBox => json!({"service_name":service}),
                     Core::Mihomo => json!({"grpc-service-name":service}),
                 };
-                if let Some(authority) = options.take("authority") {
+                let authority = options.take("authority");
+                if let Some(host) = options.take("host")
+                    && authority.as_ref().or_else(|| options.0.get("sni")) != Some(&host)
+                {
+                    return Err("gRPC host differs from authority or TLS server name");
+                }
+                if let Some(authority) = authority {
                     if core != Core::Xray {
                         return Err("gRPC authority requires Xray");
                     }
@@ -498,6 +651,11 @@ fn transport_and_tls(
         if matches!(kind, "hysteria2" | "anytls" | "https") {
             return Err("protocol requires TLS");
         }
+        for key in ["insecure", "allowInsecure"] {
+            if matches!(options.0.get(key).map(String::as_str), Some("0" | "false")) {
+                options.take(key);
+            }
+        }
     } else if matches!(security.as_str(), "tls" | "reality") {
         let insecure = options.take("insecure");
         let allow_insecure = options.take("allowInsecure");
@@ -509,12 +667,33 @@ fn transport_and_tls(
             Some("1" | "true") => true,
             _ => return Err("invalid TLS verification option"),
         };
+        if insecure && security == "tls" && core == Core::Xray {
+            return Err("Xray no longer supports disabling TLS certificate verification");
+        }
         let sni = options.take("sni");
         let fp = options.take("fp");
-        let alpn = options
+        let mut alpn = options
             .take("alpn")
             .map(|list| list.split(',').map(str::to_owned).collect::<Vec<_>>());
+        let ech = options.take("ech");
+        if ech.is_some() && (security != "tls" || core != Core::Xray) {
+            return Err("TLS ECH extension requires Xray with TLS transport");
+        }
         let reality = if security == "reality" {
+            let xray_chrome = core == Core::Xray && matches!(fp.as_deref(), None | Some("chrome"));
+            if let Some(hybrid) = options.take("support-x25519mlkem768")
+                && !(hybrid == "true" && xray_chrome)
+            {
+                return Err("REALITY hybrid key exchange requires a compatible fingerprint");
+            }
+            // The bundled Xray's Chrome preset already advertises this exact ALPN list.
+            if xray_chrome
+                && alpn
+                    .as_deref()
+                    .is_some_and(|list| list == ["h2", "http/1.1"])
+            {
+                alpn = None;
+            }
             if insecure || alpn.is_some() {
                 return Err("unsupported TLS option with REALITY");
             }
@@ -528,6 +707,9 @@ fn transport_and_tls(
         match core {
             Core::Xray => {
                 let mut settings = json!({});
+                if let Some(ech) = ech {
+                    settings["echConfigList"] = json!(xray_ech_config(&ech)?);
+                }
                 if let Some(sni) = sni {
                     settings["serverName"] = json!(sni);
                 }
@@ -536,9 +718,6 @@ fn transport_and_tls(
                 }
                 if let Some(alpn) = alpn {
                     settings["alpn"] = json!(alpn);
-                }
-                if insecure {
-                    settings["allowInsecure"] = json!(true);
                 }
                 stream["security"] = json!(security);
                 if let Some((key, sid, path)) = reality {
@@ -616,7 +795,14 @@ pub fn render(
     core: Core,
     policy: &Policy,
     ports: Listeners,
+    background_balancing: bool,
 ) -> Result<Value, &'static str> {
+    if let Configuration::XrayPool(pool) = &profile.config
+        && core == Core::Xray
+        && background_balancing
+    {
+        return xray_pool_config(pool, policy, ports);
+    }
     let proxy = outbound(profile, core)?;
     let rules = &policy.rules;
     let fallback = policy.fallback.tag();
@@ -682,16 +868,63 @@ pub fn render(
     Ok(config)
 }
 
+fn xray_pool_config(pool: &Pool, policy: &Policy, ports: Listeners) -> Result<Value, &'static str> {
+    let compiled = pool.compile("pool")?;
+    let mut outbounds = vec![
+        json!({"protocol":"blackhole","tag":"reject"}),
+        json!({"protocol":"freedom","tag":"direct"}),
+    ];
+    outbounds.extend(compiled.outbounds);
+    let target = |mut rule: Value, action: Action| {
+        if action == Action::Direct {
+            rule["outboundTag"] = json!("direct");
+        } else {
+            rule["balancerTag"] = json!("pool");
+        }
+        rule
+    };
+    let mut rules = vec![json!({"type":"field","inboundTag":["gateway"],"balancerTag":"pool"})];
+    rules.extend(policy.rules.iter().map(|(keyword, action)| {
+        target(json!({"type":"field","inboundTag":["traffic"],"domain":[format!("keyword:{keyword}")]}), *action)
+    }));
+    rules.push(target(
+        json!({"type":"field","inboundTag":["traffic"]}),
+        policy.fallback,
+    ));
+    Ok(json!({
+        "log":{"loglevel":"none"},
+        "inbounds":[xray_inbound(ports.traffic,"traffic"),xray_inbound(ports.gateway,"gateway")],
+        "outbounds":outbounds,
+        "routing":{"domainStrategy":"AsIs","rules":rules,"balancers":[compiled.balancer]},
+        "observatory":observatory(compiled.subjects)
+    }))
+}
+
 pub(crate) fn render_probes(
     core: Core,
     profiles: &[(&Profile, u16)],
+    background_balancing: bool,
 ) -> Result<Value, &'static str> {
     let mut listeners = Vec::new();
     let mut outbounds = Vec::new();
     let mut rules = Vec::new();
+    let mut balancers = Vec::new();
+    let mut subjects = Vec::new();
     for (index, &(profile, port)) in profiles.iter().enumerate() {
         let inbound = format!("probe-in-{index}");
         let target = format!("probe-out-{index}");
+        if let Configuration::XrayPool(pool) = &profile.config
+            && core == Core::Xray
+            && background_balancing
+        {
+            let compiled = pool.compile(&target)?;
+            outbounds.extend(compiled.outbounds);
+            balancers.push(compiled.balancer);
+            subjects.extend(compiled.subjects);
+            listeners.push(xray_inbound(port, &inbound));
+            rules.push(json!({"type":"field","inboundTag":[inbound],"balancerTag":target}));
+            continue;
+        }
         let mut proxy = outbound(profile, core)?;
         let key = if core == Core::Mihomo { "name" } else { "tag" };
         proxy[key] = json!(target);
@@ -714,7 +947,13 @@ pub(crate) fn render_probes(
     Ok(match core {
         Core::Xray => {
             outbounds.insert(0, json!({"protocol":"blackhole","tag":"reject"}));
-            json!({"inbounds":listeners,"outbounds":outbounds,"routing":{"domainStrategy":"AsIs","rules":rules}})
+            let mut config = json!({"inbounds":listeners,"outbounds":outbounds,
+                "routing":{"domainStrategy":"AsIs","rules":rules}});
+            if !balancers.is_empty() {
+                config["routing"]["balancers"] = json!(balancers);
+                config["observatory"] = observatory(subjects);
+            }
+            config
         }
         Core::SingBox => {
             rules.push(json!({"action":"reject"}));

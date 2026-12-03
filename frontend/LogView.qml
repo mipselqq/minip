@@ -13,6 +13,10 @@ Item {
     property string notice: ""
     property bool follow: true
     property var anchorKey: 0
+    property var selectionAnchor: 0
+    property var selectionEnd: 0
+    readonly property real firstSelected: Math.min(selectionAnchor, selectionEnd)
+    readonly property real lastSelected: Math.max(selectionAnchor, selectionEnd)
     readonly property var severityOptions: {
         const common = [{key: "", label: qsTr("All")}, {key: "error", label: qsTr("Error")},
                         {key: "warn", label: qsTr("Warning")}, {key: "info", label: qsTr("Info")}]
@@ -44,6 +48,32 @@ Item {
             const row = log.model.indexOf(anchorKey)
             log.positionViewAtIndex(Math.max(0, row), ListView.Beginning)
         }
+    }
+
+    function selectEntry(key, modifiers) {
+        if (!(modifiers & Qt.ShiftModifier) || !selectionAnchor)
+            selectionAnchor = key
+        selectionEnd = key
+        log.forceActiveFocus(Qt.MouseFocusReason)
+    }
+
+    function clearSelection() {
+        selectionAnchor = 0
+        selectionEnd = 0
+    }
+
+    function messageText(entry) {
+        return entry.repeats > 1 ? qsTr("%1  ×%2").arg(entry.message).arg(entry.repeats) : entry.message
+    }
+
+    function copySelection() {
+        const lines = log.model.entriesBetween(firstSelected, lastSelected).map(entry => {
+            const fields = [entry.timestamp, severityName(entry.severity)]
+            if (core) fields.push(context(entry))
+            fields.push(messageText(entry))
+            return fields.join(" · ")
+        })
+        if (lines.length) backend.copy(lines.join("\n"))
     }
 
     function coreName(core) {
@@ -127,6 +157,7 @@ Item {
                 if (!view.model || !view.severityOptions[currentIndex]) return
                 view.follow = true
                 view.anchorKey = 0
+                view.clearSelection()
                 view.model.selectSeverity(view.severityOptions[currentIndex].key)
                 Qt.callLater(view.followLog)
             }
@@ -169,9 +200,12 @@ Item {
             Layout.fillWidth: true
             Layout.fillHeight: true
             Layout.preferredHeight: 2 * Math.ceil(rowMetrics.height + 4)
+            wheelMultiplier: 1.5
             clip: true
             reuseItems: true
             cacheBuffer: 80
+            activeFocusOnTab: true
+            Accessible.name: view.core ? qsTr("Core logs") : qsTr("Application logs")
             readonly property real scrollbarGutter: contentHeight > height ? logScroll.implicitWidth : 0
             ScrollBar.vertical: ScrollBar {
                 id: logScroll
@@ -191,7 +225,22 @@ Item {
             Connections {
                 target: log.model
                 function onModelReset() {
+                    view.clearSelection()
                     if (log.visible && log.count) Qt.callLater(view.restoreScroll)
+                }
+            }
+
+            Shortcut {
+                sequence: StandardKey.Copy
+                enabled: log.activeFocus && view.selectionAnchor !== 0
+                onActivated: view.copySelection()
+            }
+            Shortcut {
+                sequence: StandardKey.SelectAll
+                enabled: log.activeFocus && log.count > 0
+                onActivated: {
+                    view.selectionAnchor = log.model.keyAt(0)
+                    view.selectionEnd = log.model.keyAt(log.count - 1)
                 }
             }
 
@@ -200,9 +249,20 @@ Item {
                 required property int index
                 required property var entry
                 readonly property string source: view.core ? view.context(entry) : ""
+                readonly property bool selected: entry.key >= view.firstSelected && entry.key <= view.lastSelected
+                readonly property color stripe: index % 2 ? message.palette.alternateBase : message.palette.base
+                readonly property color foreground: selected
+                    ? Colors.selectionText(message.palette.text, color, message.palette.highlightedText)
+                    : message.palette.text
                 width: log.width
                 height: line.implicitHeight + 4
-                color: index % 2 ? message.palette.alternateBase : message.palette.base
+                color: selected ? Colors.selectionSurface(stripe, message.palette.highlight) : stripe
+
+                TapHandler {
+                    id: rowSelection
+                    acceptedButtons: Qt.LeftButton
+                    onTapped: view.selectEntry(row.entry.key, rowSelection.point.modifiers)
+                }
 
                 RowLayout {
                     id: line
@@ -217,6 +277,7 @@ Item {
                         Layout.alignment: Qt.AlignTop
                         text: (row.entry.timestamp || "").slice(11, 23)
                         textFormat: Text.PlainText
+                        color: row.foreground
                         Accessible.name: row.entry.timestamp || ""
                     }
                     Label {
@@ -227,7 +288,7 @@ Item {
                         text: view.severityName(row.entry.severity)
                         textFormat: Text.PlainText
                         font.bold: row.entry.severity === "fatal"
-                        color: view.severityColor(row.entry.severity, palette.text, row.color)
+                        color: view.severityColor(row.entry.severity, row.foreground, row.color)
                         Accessible.name: text
                     }
                     Label {
@@ -236,6 +297,7 @@ Item {
                         Layout.alignment: Qt.AlignTop
                         text: row.source
                         textFormat: Text.PlainText
+                        color: row.foreground
                         elide: Text.ElideRight
                         ToolTip.visible: metadata.hovered
                         ToolTip.delay: 400
@@ -248,10 +310,18 @@ Item {
                         objectName: "logMessage"
                         Layout.fillWidth: true
                         Layout.alignment: Qt.AlignTop
-                        text: row.entry.message
+                        text: view.messageText(row.entry)
                         textFormat: Text.PlainText
+                        color: row.foreground
                         wrapMode: Text.Wrap
                         font.family: "monospace"
+                    }
+                    ToolButton {
+                        objectName: "copyLogDebugInfo"
+                        visible: !!row.entry.debugInfo
+                        Layout.alignment: Qt.AlignTop
+                        text: qsTr("Copy debug info")
+                        onClicked: backend.copy(row.entry.debugInfo)
                     }
                 }
             }

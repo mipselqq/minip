@@ -210,6 +210,7 @@ impl Identity {
 #[serde(default)]
 pub struct Settings {
     pub preferred_core: Core,
+    pub background_balancing: bool,
     pub probes: Vec<Probe>,
     pub auto_refresh: bool,
     pub refresh_interval_secs: u64,
@@ -224,6 +225,7 @@ impl Default for Settings {
     fn default() -> Self {
         Self {
             preferred_core: Core::default(),
+            background_balancing: false,
             probes: vec![
                 Probe {
                     url: "https://api64.ipify.org/".into(),

@@ -687,7 +687,9 @@ impl<I: ProbeIo> Run<I> {
     fn measurement_key(&self, candidate: &Candidate) -> MeasurementKey {
         MeasurementKey {
             profile: candidate.id.clone(),
-            revision: candidate.profile.revision(),
+            revision: candidate
+                .profile
+                .measurement_revision(self.plan.runner.background_balancing()),
             core: candidate.core,
             endpoint: self.plan.endpoint.clone(),
             network: self.plan.network.clone(),
@@ -1110,7 +1112,9 @@ impl<I: ProbeIo> Run<I> {
         let headers_us = http::micros(headers);
         Ok(Measurement {
             profile: candidate.id.clone(),
-            revision: candidate.profile.revision(),
+            revision: candidate
+                .profile
+                .measurement_revision(self.plan.runner.background_balancing()),
             core: candidate.core,
             endpoint: self.plan.endpoint.clone(),
             network: self.plan.network.clone(),

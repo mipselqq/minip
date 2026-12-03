@@ -16,12 +16,17 @@ fn real_core_config_checks() {
         Policy::parse("default direct\n[direct]\nkeyword:sub.example\n[proxy]\nkeyword:example")
             .unwrap();
     for core in Core::ALL {
-        let links = [
+        let mut links = vec![
             "socks5://127.0.0.1:1080",
             "vless://c0b4e970-1e48-48f5-993a-4a46aa5c3258@example.test:443?security=tls&type=ws&path=%2Fa&sni=example.test",
+            "vless://c0b4e970-1e48-48f5-993a-4a46aa5c3258@example.test:443?security=tls&type=grpc&serviceName=tunnel&path=tunnel&host=example.test&sni=example.test",
             "trojan://synthetic@example.test:443?security=tls",
             "ss://aes-128-gcm:synthetic@example.test:1080",
         ];
+        match core {
+            Core::Xray => links.push("vless://c0b4e970-1e48-48f5-993a-4a46aa5c3258@example.test:443?security=tls&type=xhttp&packetEncoding=xudp"),
+            Core::SingBox | Core::Mihomo => links.push("hysteria2://user:example@example.test:443?auth=user%3Aexample&mport=20000,21000-21003&obfs=salamander&obfs-password=synthetic"),
+        }
         for link in links {
             let profile = parse_link(link).unwrap();
             let config = render(
@@ -32,6 +37,7 @@ fn real_core_config_checks() {
                     traffic: 1080,
                     gateway: 1081,
                 },
+                false,
             )
             .unwrap();
             std::fs::write(

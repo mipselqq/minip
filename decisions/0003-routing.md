@@ -59,6 +59,8 @@ Parse once into an ordered list of matchers and actions plus a fallback. Generat
 | sing-box | `domain_keyword` | Target direct or the selected outbound. Set `route.final` to the fallback. |
 | Mihomo | `DOMAIN-KEYWORD` | Target DIRECT or the selected proxy. Finish with MATCH and the fallback target. |
 
+For an imported Xray server pool, an explicit proxy action, the private gateway and isolated speedtests route to the profile's configured fallback server by default, with no background pool probes. With Background Balancing enabled, these routes use the profile's balancer and its HTTPS observatory. Give each pool independent outbound tags when profiles share a test core. Direct actions use the host route only for user traffic. Unmatched internal routes in a balancing configuration reject traffic. Applying a change reconnects an active pool and cancels any in-progress scan containing a pool. Keep measurement history separate for the two modes.
+
 Validate emitted configurations and exercise matching with each bundled core. [Xray routing](https://xtls.github.io/en/config/routing.html) · [sing-box rules](https://sing-box.sagernet.org/configuration/route/rule/) · [sing-box actions](https://sing-box.sagernet.org/configuration/route/rule_action/) · [Mihomo rules](https://wiki.metacubex.one/en/config/rules/)
 
 ## Regression checks

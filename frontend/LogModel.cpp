@@ -5,6 +5,22 @@
 
 namespace {
 constexpr int capacity = 512;
+
+bool sameRecord(const QVariantMap &left, const QVariantMap &right)
+{
+    for (const auto *field : {"message", "severity", "core", "stream", "source",
+                              "instance", "session", "operation", "profile", "debugInfo"}) {
+        const auto key = QLatin1String(field);
+        if (left.value(key) != right.value(key))
+            return false;
+    }
+    return true;
+}
+
+void addRepeats(QVariantMap &entry, int additional)
+{
+    entry.insert("repeats", entry.value("repeats", 1).toInt() + additional);
+}
 }
 
 LogFilterModel::LogFilterModel()
@@ -35,6 +51,17 @@ int LogFilterModel::indexOf(qint64 key) const
 {
     const int row = static_cast<const LogModel *>(sourceModel())->indexOf(key);
     return row >= 0 ? mapFromSource(sourceModel()->index(row, 0)).row() : -1;
+}
+
+QVariantList LogFilterModel::entriesBetween(qint64 first, qint64 last) const
+{
+    QVariantList entries;
+    for (int row = 0; row < rowCount(); ++row) {
+        const auto key = keyAt(row);
+        if (key >= first && key <= last)
+            entries.append(index(row, 0).data(LogModel::EntryRole));
+    }
+    return entries;
 }
 
 LogModel::LogModel()
@@ -113,14 +140,17 @@ void LogModel::noteGap()
     }
 }
 
-void LogModel::append(const QString &message, const QString &severity)
+void LogModel::append(const QString &message, const QString &severity, const QString &debugInfo)
 {
     if (!message.isEmpty()) {
-        appendBatch({QVariantMap{
+        QVariantMap entry {
             {"timestamp", QDateTime::currentDateTimeUtc().toString(Qt::ISODateWithMs)},
             {"message", message.simplified().left(2000)},
             {"severity", severity}
-        }});
+        };
+        if (!debugInfo.isEmpty())
+            entry.insert("debugInfo", debugInfo);
+        appendBatch({std::move(entry)});
     }
 }
 
@@ -128,6 +158,28 @@ void LogModel::appendBatch(QList<QVariantMap> entries)
 {
     if (entries.isEmpty())
         return;
+
+    QList<QVariantMap> distinct;
+    distinct.reserve(entries.size());
+    int repeatedTail = 0;
+    for (auto &entry : entries) {
+        if (!distinct.isEmpty() && sameRecord(distinct.constLast(), entry))
+            addRepeats(distinct.last(), 1);
+        else if (distinct.isEmpty() && !m_entries.isEmpty() && sameRecord(m_entries.constLast(), entry))
+            ++repeatedTail;
+        else
+            distinct.append(std::move(entry));
+    }
+    if (repeatedTail) {
+        addRepeats(m_entries.last(), repeatedTail);
+        if (m_present) {
+            const auto tail = index(m_entries.size() - 1);
+            emit dataChanged(tail, tail, {EntryRole});
+        }
+    }
+    if (distinct.isEmpty())
+        return;
+    entries = std::move(distinct);
 
     const qsizetype total = m_entries.size() + entries.size();
     // Reserve room for one combined loss notice whenever earlier entries are missing.

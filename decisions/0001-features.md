@@ -91,7 +91,8 @@ Offer a custom User-Agent and editable device fields for providers that need the
 - Accept diverse subscription formats and test against the user's subscription corpus when supplied. Process servers independently so a malformed or incompatible entry does not prevent importing its valid neighbors.
 - Cover every protocol supported by at least one bundled core. Evaluate the entire server configuration, including transport, security settings, and required extensions. Check parameters against the official documentation for the bundled core version. Translate equivalent parameters only when their semantics are preserved.
 - Use the preferred core whenever it can represent the complete configuration. Otherwise choose a capable core using a deterministic ranking based on support quality for that feature combination. A configuration that requires a particular core uses it regardless of preference.
-- Report rejected servers in a dialog headed `These subs are incompatible with any core:` with a `Copy debug info` action. Identify the affected server and explain which required features or values prevented import or selection. Redact credentials, keys, and subscription tokens from diagnostics.
+- Import Xray provider profiles with a single default `leastPing` or `leastLoad` balancer as one profile. Preserve its eligible outbounds, observation membership, weights and proxied fallback. Use app-owned listeners, routing, DNS and HTTPS observation settings. Provider listener settings and destination rules do not apply. Reject profiles whose selected pool needs external dependencies or a direct fallback.
+- Report rejected servers as a warning in the Application log with a `Copy debug info` action. Associate each entry with its redacted link when available and the reason it was rejected. Remove credentials, keys, and subscription tokens before exporting diagnostics.
 
 ## Speed testing
 

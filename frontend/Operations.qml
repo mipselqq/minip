@@ -2,9 +2,10 @@ import QtQuick
 import QtQuick.Controls
 import QtQuick.Layouts
 
-ColumnLayout {
+Item {
     id: pane
     property bool foreground: true
+    required property Item button
     property var running: ({})
     property var pending: backend.connection.pending || 0
     readonly property var activeOperations: {
@@ -15,11 +16,8 @@ ColumnLayout {
     }
     property var finished: ({})
     property var cancelRequests: ({})
-    property var rejections: []
     signal previewReady(var data)
     signal problem(string text)
-
-    onForegroundChanged: if (foreground && rejections.length) rejectionDialog.open()
 
     function phaseText(phase) {
         switch (phase) {
@@ -83,7 +81,6 @@ ColumnLayout {
                       .arg(desktop.explain(update.failure || {}) || qsTr("Operation failed")))
             } else if (update.phase === "completed") {
                 if (update.data && update.data.token) previewReady(update.data)
-                reportRejections(update.data)
             }
         } else {
             next[update.operation] = update
@@ -93,18 +90,11 @@ ColumnLayout {
 
     function acknowledged(command, data) {
         if (!data) return
-        reportRejections(data)
         if (data.remaining) problem(data.remaining)
         const operations = data.operations || (data.operation ? [data.operation] : [])
         for (const id of operations) {
             if (!finished[id]) observe({operation: id, label: operationLabel(command), command: command})
         }
-    }
-
-    function reportRejections(data) {
-        if (!data || !data.rejected || data.rejected.length === 0) return
-        rejections = rejections.concat(data.rejected)
-        if (foreground) rejectionDialog.open()
     }
 
     function cancel(id) {
@@ -129,7 +119,14 @@ ColumnLayout {
         cancelRequests = ({})
     }
 
-    spacing: 0
+    function toggleProgress() {
+        if (progressPopup.visible) progressPopup.close()
+        else progressPopup.open()
+    }
+
+    function closeProgress() {
+        progressPopup.close()
+    }
 
     ToolButton {
         id: cancelSize
@@ -137,84 +134,66 @@ ColumnLayout {
         visible: false
     }
 
-    PixelListView {
-        readonly property real rowHeight: cancelSize.implicitHeight
-        wheelStep: rowHeight
-        Layout.fillWidth: true
-        Layout.preferredHeight: Math.min(count * rowHeight, rowHeight * 3)
-        visible: count > 0
-        clip: true
-        objectName: "operationProgress"
-        model: pane.foreground && pane.visible ? pane.activeOperations : []
-        ScrollBar.vertical: ScrollBar { policy: ScrollBar.AsNeeded }
+    Popup {
+        id: progressPopup
+        parent: pane.button
+        width: pane.width
+        x: parent.width - width
+        y: -height - 4
+        margins: 5
+        focus: true
 
-        delegate: RowLayout {
-            required property var modelData
-            width: ListView.view.width
-            height: ListView.view.rowHeight
-            Label {
-                Layout.fillWidth: true
-                elide: Text.ElideRight
-                textFormat: Text.PlainText
-                text: {
-                    const state = modelData.cancelling ? "cancelling" : modelData.phase
-                    return modelData.label
-                         ? qsTr("%1 · %2").arg(modelData.label).arg(pane.phaseText(state))
-                         : pane.phaseText(state)
+        contentItem: PixelListView {
+            readonly property real rowHeight: cancelSize.implicitHeight
+            readonly property real scrollbarGutter: contentHeight > height ? progressScroll.implicitWidth : 0
+            wheelStep: rowHeight
+            implicitHeight: Math.min(count, 3) * rowHeight
+            clip: true
+            objectName: "operationProgress"
+            model: pane.foreground && progressPopup.visible ? pane.activeOperations : []
+            ScrollBar.vertical: ScrollBar {
+                id: progressScroll
+                policy: ScrollBar.AsNeeded
+            }
+
+            delegate: RowLayout {
+                required property var modelData
+                width: ListView.view.width - ListView.view.scrollbarGutter
+                height: ListView.view.rowHeight
+                Label {
+                    Layout.fillWidth: true
+                    elide: Text.ElideRight
+                    textFormat: Text.PlainText
+                    text: {
+                        const state = modelData.cancelling ? "cancelling" : modelData.phase
+                        return modelData.label
+                             ? qsTr("%1 · %2").arg(modelData.label).arg(pane.phaseText(state))
+                             : pane.phaseText(state)
+                    }
+                    ToolTip.visible: truncated && phaseHover.hovered
+                    ToolTip.text: text
+                    HoverHandler { id: phaseHover }
+                }
+                Label {
+                    visible: modelData.total > 0 && (modelData.completed !== undefined || modelData.reported !== undefined)
+                    text: modelData.completed !== undefined
+                          ? qsTr("%1 / %2").arg(modelData.completed).arg(modelData.total)
+                          : qsTr("%1 / %2 with results").arg(modelData.reported).arg(modelData.total)
+                }
+                ProgressBar {
+                    Layout.preferredWidth: 105
+                    indeterminate: !(modelData.total > 0 && (modelData.completed !== undefined || modelData.reported !== undefined))
+                    to: indeterminate ? 1 : modelData.total
+                    value: indeterminate ? 0 : (modelData.completed !== undefined ? modelData.completed : modelData.reported)
+                }
+                ToolButton {
+                    objectName: "cancelOperation"
+                    text: qsTr("Cancel")
+                    enabled: backend.ready && !modelData.cancelling
+                    onClicked: pane.cancel(modelData.operation)
                 }
             }
-            Label {
-                visible: modelData.total > 0 && (modelData.completed !== undefined || modelData.reported !== undefined)
-                text: modelData.completed !== undefined
-                      ? qsTr("%1 / %2").arg(modelData.completed).arg(modelData.total)
-                      : qsTr("%1 / %2 with results").arg(modelData.reported).arg(modelData.total)
-            }
-            ProgressBar {
-                Layout.preferredWidth: 105
-                indeterminate: !(modelData.total > 0 && (modelData.completed !== undefined || modelData.reported !== undefined))
-                to: indeterminate ? 1 : modelData.total
-                value: indeterminate ? 0 : (modelData.completed !== undefined ? modelData.completed : modelData.reported)
-            }
-            ToolButton {
-                objectName: "cancelOperation"
-                text: qsTr("Cancel")
-                enabled: backend.ready && !modelData.cancelling
-                onClicked: pane.cancel(modelData.operation)
-            }
         }
     }
 
-    Dialog {
-        id: rejectionDialog
-        objectName: "rejectionDialog"
-        parent: Overlay.overlay
-        anchors.centerIn: parent
-        width: Math.min(parent.width - 30, 620)
-        height: Math.min(parent.height - 30, 400)
-        modal: true
-        title: qsTr("These subs are incompatible with any core:")
-        onClosed: pane.rejections = []
-        readonly property string report: pane.rejections.map(item => qsTr("Entry %1: %2")
-                                                    .arg(item.entry).arg(item.reason)).join("\n")
-        contentItem: ScrollView {
-            TextArea {
-                readOnly: true
-                textFormat: TextEdit.PlainText
-                text: rejectionDialog.report
-                wrapMode: TextEdit.Wrap
-            }
-        }
-        footer: DialogButtonBox {
-            Button {
-                text: qsTr("Copy debug info")
-                DialogButtonBox.buttonRole: DialogButtonBox.ActionRole
-                onClicked: backend.copy(rejectionDialog.title + "\n" + rejectionDialog.report)
-            }
-            Button {
-                text: qsTr("Close")
-                DialogButtonBox.buttonRole: DialogButtonBox.RejectRole
-            }
-            onRejected: rejectionDialog.close()
-        }
-    }
 }

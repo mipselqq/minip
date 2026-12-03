@@ -1,10 +1,14 @@
-use crate::adapter::{Core, select};
+use crate::{
+    adapter::{Core, select},
+    redaction,
+    xray_pool::Pool,
+};
 use base64::{Engine, engine::general_purpose};
 use percent_encoding::percent_decode_str;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
-use std::collections::{BTreeMap, HashSet};
+use std::collections::BTreeMap;
 use url::Url;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -20,6 +24,7 @@ pub struct Profile {
 pub enum Configuration {
     Share(Share),
     Native { core: Core, outbound: Value },
+    XrayPool(Pool),
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -37,6 +42,19 @@ impl Profile {
         digest(&serde_json::to_vec(&self.config).expect("configuration is serializable"))
     }
 
+    pub(crate) fn measurement_revision(&self, background_balancing: bool) -> String {
+        let revision = self.revision();
+        if self.is_xray_pool() {
+            digest(format!("xray-pool/{background_balancing}/{revision}").as_bytes())
+        } else {
+            revision
+        }
+    }
+
+    pub(crate) fn is_xray_pool(&self) -> bool {
+        matches!(&self.config, Configuration::XrayPool(_))
+    }
+
     // Used only as a refresh hint after exact matches, and only if unique in both snapshots.
     pub fn source_identity(&self) -> Option<String> {
         let endpoint = match &self.config {
@@ -44,13 +62,7 @@ impl Profile {
             Configuration::Native {
                 core: Core::Xray,
                 outbound,
-            } => {
-                let settings = &outbound["settings"];
-                let server = [&settings["vnext"][0], &settings["servers"][0], settings]
-                    .into_iter()
-                    .find(|value| value["address"].is_string() && value["port"].is_u64())?;
-                (server["address"].as_str()?, server["port"].as_u64()?)
-            }
+            } => xray_endpoint(outbound)?,
             Configuration::Native { core, outbound } => (
                 outbound["server"].as_str()?,
                 outbound[if *core == Core::Mihomo {
@@ -60,6 +72,7 @@ impl Profile {
                 }]
                 .as_u64()?,
             ),
+            Configuration::XrayPool(pool) => xray_endpoint(pool.fallback_outbound()?)?,
         };
         let key = (
             &self.name,
@@ -79,8 +92,16 @@ impl Profile {
                 .as_str()
                 .or(outbound["type"].as_str())
                 .unwrap_or("native"),
+            Configuration::XrayPool(_) => "xray-pool",
         }
     }
+}
+
+fn xray_endpoint(outbound: &Value) -> Option<(&str, u64)> {
+    let settings = &outbound["settings"];
+    [&settings["vnext"][0], &settings["servers"][0], settings]
+        .into_iter()
+        .find_map(|server| Some((server["address"].as_str()?, server["port"].as_u64()?)))
 }
 
 pub fn digest(value: &[u8]) -> String {
@@ -91,6 +112,8 @@ pub fn digest(value: &[u8]) -> String {
 pub struct Rejection {
     pub entry: usize,
     pub reason: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub link: Option<String>,
 }
 
 #[derive(Default, Debug, Serialize)]
@@ -101,13 +124,27 @@ pub struct Import {
 }
 
 impl Import {
-    fn push(&mut self, entry: usize, profile: Result<Profile, &'static str>) {
-        match profile
-            .map_err(str::to_owned)
-            .and_then(|profile| select(&profile, Core::Xray).map(|_| profile))
-        {
-            Ok(profile) => self.profiles.push(profile),
-            Err(reason) => self.rejected.push(Rejection { entry, reason }),
+    fn push(&mut self, entry: usize, input: Option<&str>, profile: Result<Profile, &'static str>) {
+        let reason = match &profile {
+            Ok(profile) => select(profile, Core::Xray).err(),
+            Err(reason) => Some((*reason).to_owned()),
+        };
+        if let Some(reason) = reason {
+            let resolved = profile
+                .as_ref()
+                .ok()
+                .and_then(|profile| match &profile.config {
+                    Configuration::Share(share) => Some((share.host.as_str(), share.port)),
+                    Configuration::Native { .. } | Configuration::XrayPool(_) => None,
+                });
+            let link = input.and_then(|input| redaction::link_endpoint(input, resolved));
+            self.rejected.push(Rejection {
+                entry,
+                reason,
+                link,
+            });
+        } else if let Ok(profile) = profile {
+            self.profiles.push(profile);
         }
     }
 }
@@ -157,7 +194,8 @@ pub fn parse(input: &[u8]) -> Import {
             .enumerate()
             .filter(|(_, line)| !line.trim().is_empty())
         {
-            result.push(index + 1, parse_link(entry.trim()));
+            let link = entry.trim();
+            result.push(index + 1, Some(link), parse_link(link));
         }
     }
     result
@@ -169,6 +207,7 @@ fn parse_structured(value: Value, result: &mut Import) {
         for (index, outbound) in entries.iter().enumerate() {
             result.push(
                 index + 1,
+                None,
                 native(Core::Mihomo, outbound.clone(), outbound["name"].as_str()),
             );
         }
@@ -181,14 +220,14 @@ fn parse_structured(value: Value, result: &mut Import) {
     };
     result.recognized = true;
     for (index, row) in entries.into_iter().enumerate() {
-        result.push(index + 1, native_row(row));
+        match row {
+            Value::String(link) => result.push(index + 1, Some(&link), parse_link(&link)),
+            row => result.push(index + 1, None, native_row(row)),
+        }
     }
 }
 
 fn native_row(row: Value) -> Result<Profile, &'static str> {
-    if let Some(link) = row.as_str() {
-        return parse_link(link);
-    }
     let outbounds = row["outbounds"]
         .as_array()
         .ok_or("expected an outbound configuration")?;
@@ -206,6 +245,18 @@ fn native_row(row: Value) -> Result<Profile, &'static str> {
     });
     let outbound = candidates.next().ok_or("no server outbound")?;
     if candidates.next().is_some() || !row["routing"]["balancers"].is_null() {
+        if core == Core::Xray {
+            let pool = Pool::from_provider(&row, outbounds)?;
+            return Ok(Profile {
+                name: row["remarks"]
+                    .as_str()
+                    .or(row["name"].as_str())
+                    .unwrap_or("Xray server pool")
+                    .to_owned(),
+                original_link: None,
+                config: Configuration::XrayPool(pool),
+            });
+        }
         return Err(
             "multiple dependent outbounds or routing balancers require a provider configuration graph",
         );
@@ -338,40 +389,61 @@ fn vmess(payload: &str) -> Result<Profile, &'static str> {
     let bytes = decode_base64(payload).ok_or("invalid VMess encoding")?;
     let value: Value = serde_json::from_slice(&bytes).map_err(|_| "invalid VMess JSON")?;
     let value = value.as_object().ok_or("expected VMess object")?;
+    let plaintext = matches!(value.get("tls"), None | Some(Value::Null))
+        || matches!(value.get("tls").and_then(Value::as_str), Some("" | "none"));
     let mut options = BTreeMap::new();
-    let mut reserved = HashSet::new();
-    for (key, target) in [
-        ("v", ""),
-        ("ps", ""),
-        ("add", ""),
-        ("port", ""),
-        ("id", ""),
-        ("aid", "alterId"),
-        ("scy", "cipher"),
-        ("net", "type"),
-        ("type", "headerType"),
-        ("tls", "security"),
-        ("host", "host"),
-        ("path", "path"),
-        ("sni", "sni"),
-        ("fp", "fp"),
-        ("alpn", "alpn"),
-    ] {
-        reserved.insert(key);
-        if !target.is_empty()
-            && let Some(field) = value.get(key)
-        {
-            let field = field
-                .as_str()
-                .map(str::to_owned)
-                .unwrap_or_else(|| field.to_string());
-            if !field.is_empty() {
-                options.insert(target.to_owned(), field);
+    for (key, field) in value {
+        let target = match key.as_str() {
+            "v" | "ps" | "name" | "test_name" | "add" | "port" | "id" => continue,
+            "scy" | "type" | "tls" | "sni" | "fp" | "alpn" if field.is_null() => continue,
+            "type"
+                if field.as_str() == Some("---")
+                    && value.get("net").and_then(Value::as_str) == Some("ws") =>
+            {
+                continue;
             }
+            "aid" => "alterId",
+            "scy" => "cipher",
+            "net" => "type",
+            "type" => "headerType",
+            "tls" => "security",
+            "sni" | "fp" | "alpn" if plaintext && field.is_string() => continue,
+            "skip-cert-verify" | "allowInsecure" | "allowinsecure" | "insecure"
+                if plaintext
+                    && (field.is_boolean()
+                        || matches!(field.as_str(), Some("" | "0" | "1" | "true" | "false"))) =>
+            {
+                continue;
+            }
+            "host" | "path" | "sni" | "fp" | "alpn" | "insecure" => key,
+            "skip-cert-verify" | "allowInsecure" | "allowinsecure" => "allowInsecure",
+            // Some QR exporters include these fields even when no extension is enabled.
+            "batch" | "cp" | "cs" | "dialMode" | "ech" | "echConfigList" | "echServerKeys"
+            | "esr" | "fakehost_domain" | "interval" | "length" | "mux" | "muxConcurrency"
+            | "packets" | "pcs" | "pqv" | "serviceName" | "tut" | "vcn" | "xhttp_extra"
+            | "nation"
+                if field.as_str() == Some("") =>
+            {
+                continue;
+            }
+            "serverPort" if field.as_u64() == Some(0) || field.as_str() == Some("0") => continue,
+            "security" if field.is_string() && value.get("scy") == Some(field) => continue,
+            _ => return Err("unsupported VMess JSON parameter"),
+        };
+        let field = field
+            .as_str()
+            .map(str::to_owned)
+            .unwrap_or_else(|| field.to_string());
+        if field.is_empty() {
+            continue;
         }
-    }
-    if value.keys().any(|key| !reserved.contains(key.as_str())) {
-        return Err("unsupported VMess JSON parameter");
+        if options
+            .get(target)
+            .is_some_and(|previous| previous != &field)
+        {
+            return Err("conflicting TLS verification options");
+        }
+        options.insert(target.to_owned(), field);
     }
     let host = value
         .get("add")
@@ -394,10 +466,10 @@ fn vmess(payload: &str) -> Result<Profile, &'static str> {
         .and_then(Value::as_str)
         .ok_or("missing VMess UUID")?
         .to_owned();
-    let name = value
-        .get("ps")
-        .and_then(Value::as_str)
-        .filter(|value| !value.is_empty())
+    let name = ["ps", "name"]
+        .into_iter()
+        .filter_map(|key| value.get(key).and_then(Value::as_str))
+        .find(|value| !value.is_empty())
         .unwrap_or(&host)
         .to_owned();
     Ok(Profile {

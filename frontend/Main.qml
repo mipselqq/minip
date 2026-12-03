@@ -29,6 +29,7 @@ ApplicationWindow {
     property int defaultsRequest: 0
     readonly property string selectedProfile: profiles.currentId || intent.selected || ""
     property bool loadedUi: false
+    property int uiSaveRequest: 0
     property int settingsRequest: 0
     property int shareRequest: 0
     property string shareObject: ""
@@ -102,15 +103,23 @@ ApplicationWindow {
     function saveUi() {
         if (!loadedUi || !backend.ready) return
         const previous = backend.state.ui || {}
-        const value = Object.assign({}, previous, {grouped: profileTable.grouped})
+        const value = Object.assign({}, previous, {
+            grouped: profileTable.grouped,
+            sort_column: profileTable.sortColumn,
+            sort_direction: profileTable.sortDirection
+        })
         if (profiles.diagnosticsHeight > 0) value.diagnostics_height = profiles.diagnosticsHeight
         if (visibility === Window.Windowed || visibility === Window.Hidden || visibility === Window.Minimized) {
             value.width = width
             value.height = height
         }
-        if (value.width !== previous.width || value.height !== previous.height
-                || value.grouped !== previous.grouped || value.diagnostics_height !== previous.diagnostics_height)
-            backend.request("set_ui", {value: value})
+        if (uiSaveRequest || value.width !== previous.width || value.height !== previous.height
+                || value.grouped !== previous.grouped || value.diagnostics_height !== previous.diagnostics_height
+                || value.sort_column !== (previous.sort_column ?? -1)
+                || value.sort_direction !== (previous.sort_direction ?? 0)) {
+            const request = backend.request("set_ui", {value: value})
+            if (request) uiSaveRequest = request
+        }
     }
 
     function closeApplication(restart) {
@@ -227,6 +236,7 @@ ApplicationWindow {
     Connections {
         target: profileTable
         function onGroupedChanged() { if (window.loadedUi && window.foreground) rememberLayout.restart() }
+        function onSortChanged() { if (window.loadedUi && window.foreground) rememberLayout.restart() }
     }
 
     Connections {
@@ -256,12 +266,17 @@ ApplicationWindow {
                 window.height = ui.height
             profiles.diagnosticsHeight = ui.diagnostics_height > 0 ? ui.diagnostics_height : 0
             profileTable.grouped = !!ui.grouped
+            const column = ui.sort_column
+            const direction = ui.sort_direction
+            const validColumn = Number.isInteger(column) && column >= 0 && column < profiles.columns.length
+            profileTable.setSort(validColumn ? column : -1, direction === 1 || direction === -1 ? direction : 0)
             profiles.restoreSelection(window.intent.selected)
             window.loadedUi = true
         }
         function onReadyChanged() { if (!backend.ready) speedtest.lost() }
         function onUnavailable(message) {
             window.problem = message
+            window.uiSaveRequest = 0
             window.settingsRequest = 0
             window.pendingSettings = null
             window.modeRequests = ({})
@@ -271,6 +286,7 @@ ApplicationWindow {
             operations.lost()
         }
         function onReply(id, command, ok, data, failure) {
+            if (id === window.uiSaveRequest) window.uiSaveRequest = 0
             if (id === window.removalRequest) {
                 window.removalRequest = 0
                 if (!ok) window.removingSource = ""
@@ -483,13 +499,14 @@ ApplicationWindow {
                 readonly property int running: window.operations.activeOperations.length + (speedtest.engaged ? 1 : 0)
                 readonly property bool attention: window.problem !== "" || !!backend.connection.failure
                     || window.active.health?.state === "verification_failed"
-                label: running ? qsTr("Diagnostics · %1 running").arg(running) : qsTr("Diagnostics")
-                counter: running ? String(running) : ""
+                label: qsTr("Diagnostics")
+                readonly property string runningStatus: running === 1 ? qsTr("1 operation running")
+                    : running > 1 ? qsTr("%1 operations running").arg(running) : ""
                 compactAt: 2
                 icon.name: attention ? "dialog-warning" : "network-workgroup"
                 checkable: true
                 checked: profiles.trafficOpen
-                Accessible.description: attention ? qsTr("Connection or operation details need attention") : ""
+                Accessible.description: attention ? qsTr("Connection or operation details need attention") : runningStatus
                 onClicked: {
                     if (speedtest.engaged) {
                         speedtest.focusPage()
@@ -502,7 +519,7 @@ ApplicationWindow {
                     checked = Qt.binding(() => profiles.trafficOpen)
                 }
                 ToolTip.visible: hovered
-                ToolTip.text: [label, desktop.healthTip, desktop.explain(backend.connection.failure || {}),
+                ToolTip.text: [label, runningStatus, desktop.healthTip, desktop.explain(backend.connection.failure || {}),
                                window.problem, window.notice,
                                backend.connection.cleanup ? qsTr("Releasing previous sessions (%1)")
                                    .arg(backend.connection.cleanup) : ""]

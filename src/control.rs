@@ -231,6 +231,7 @@ enum Completion {
 
 struct ActiveScan {
     task: Task,
+    includes_pool: bool,
     started: Instant,
     with_deadlines: bool,
     probe_only: bool,
@@ -579,7 +580,7 @@ impl Control {
                 if !matches!(kind, Some("probed" | "probe_failed"))
                     || (key["network"] == self.network.key.as_str()
                         && key["endpoint"] == state.settings.speed_endpoint.as_str()
-                        && key["revision"] == entry.profile.revision().as_str()
+                        && key["revision"] == entry.profile.measurement_revision(state.settings.background_balancing).as_str()
                         && adapter.as_ref().is_some_and(|choice| key["core"] == json!(choice.core)))
                 {
                     scan_outcomes.insert(&entry.id, outcome);
@@ -900,6 +901,8 @@ impl Control {
                 let mut state = self.store.state.clone();
                 let verify_changed = serde_json::to_value(&settings.probes)?
                     != serde_json::to_value(&state.settings.probes)?;
+                let balancing_changed =
+                    settings.background_balancing != state.settings.background_balancing;
                 let autostart_changed = settings.autostart != state.settings.autostart;
                 if autostart_changed {
                     platform::autostart(settings.autostart).map_err(|_| {
@@ -912,6 +915,18 @@ impl Control {
                         let _ = platform::autostart(self.store.state.settings.autostart);
                     }
                     return Err(error);
+                }
+                if balancing_changed {
+                    self.health_by_profile.retain(|id, _| {
+                        self.store
+                            .state
+                            .entry(id)
+                            .is_some_and(|entry| !entry.profile.is_xray_pool())
+                    });
+                    if self.scan.as_ref().is_some_and(|scan| scan.includes_pool) {
+                        self.stop_scan(Failure::cancelled()).await;
+                    }
+                    self.restart_pool_session().await?;
                 }
                 if verify_changed && self.active.is_some() {
                     self.stop_check(Failure::cancelled()).await;
@@ -981,6 +996,45 @@ impl Control {
         self.transition
             .as_ref()
             .map_or(&self.store.state.intent, |pending| &pending.intent)
+    }
+
+    async fn restart_pool_session(&mut self) -> Result<()> {
+        let is_pool = |id: &str| {
+            self.store
+                .state
+                .entry(id)
+                .is_some_and(|entry| entry.profile.is_xray_pool())
+        };
+        let active_pool = self
+            .active
+            .as_ref()
+            .is_some_and(|active| is_pool(&active.profile));
+        let intent = self.desired_intent().clone();
+        let pending_pool =
+            self.transition.is_some() && intent.selected.as_deref().is_some_and(is_pool);
+        if !active_pool && !pending_pool {
+            return Ok(());
+        }
+        let routing = self.transition.as_ref().map_or_else(
+            || self.store.state.routing.clone(),
+            |pending| pending.routing.clone(),
+        );
+        let previous = self
+            .transition
+            .as_ref()
+            .and_then(|pending| pending.previous.clone());
+        self.stop_transition(false).await?;
+        if active_pool {
+            let _ = self.save_traffic();
+            self.stop_check(Failure::cancelled()).await;
+            self.drop_active();
+        }
+        if intent.requested {
+            self.launch(intent, previous, routing, true).await?;
+        } else {
+            self.connection().await;
+        }
+        Ok(())
     }
 
     async fn connect(&mut self, intent: Intent, routing: Id) -> Result<u64> {
@@ -1083,7 +1137,10 @@ impl Control {
         self.authorization = None;
         let id = self.next_id();
         let tx = self.completed.clone();
-        let runner = self.runner.clone();
+        let runner = self
+            .runner
+            .clone()
+            .with_background_balancing(self.store.state.settings.background_balancing);
         let online = self.network.online();
         let interface = self.network.interface.clone();
         let bind_outbounds = intent.modes.tun
@@ -1598,7 +1655,9 @@ impl Control {
             let chosen = select(&entry.profile, state.settings.preferred_core)
                 .ok()?
                 .core;
-            let revision = entry.profile.revision();
+            let revision = entry
+                .profile
+                .measurement_revision(state.settings.background_balancing);
             state
                 .measurements
                 .iter()
@@ -1886,7 +1945,9 @@ impl Control {
             let core = select(&entry.profile, state.settings.preferred_core)
                 .map_err(anyhow::Error::msg)?
                 .core;
-            let revision = entry.profile.revision();
+            let revision = entry
+                .profile
+                .measurement_revision(state.settings.background_balancing);
             let history = histories
                 .get(&(id.as_str(), core, revision.as_str()))
                 .map(|sample| (*sample).clone());
@@ -1907,10 +1968,16 @@ impl Control {
                 .as_ref()
                 .is_some_and(|pending| pending.intent.modes.tun);
         let total = candidates.len();
+        let includes_pool = candidates
+            .iter()
+            .any(|candidate| candidate.profile.is_xray_pool());
         let telemetry = ScanTelemetry::new(total);
         let plan = Plan {
             operation: id,
-            runner: self.runner.clone(),
+            runner: self
+                .runner
+                .clone()
+                .with_background_balancing(state.settings.background_balancing),
             network: self.network.key.clone(),
             endpoint: state.settings.speed_endpoint.clone(),
             interface: capture_routing
@@ -1957,6 +2024,7 @@ impl Control {
         });
         self.scan = Some(ActiveScan {
             task: Task { id, handle },
+            includes_pool,
             started: Instant::now(),
             with_deadlines,
             probe_only,
@@ -2061,7 +2129,11 @@ impl Control {
                             .ok()
                             .map(|choice| choice.core)
                     });
-                    core == Some(sample.core) && entry.profile.revision() == sample.revision
+                    core == Some(sample.core)
+                        && entry
+                            .profile
+                            .measurement_revision(state.settings.background_balancing)
+                            == sample.revision
                 })
         };
         let mut current: HashMap<_, _> = state
@@ -2574,6 +2646,7 @@ mod tests {
                     id,
                     handle: tokio::spawn(std::future::pending()),
                 },
+                includes_pool: false,
                 started: Instant::now(),
                 with_deadlines: false,
                 probe_only: false,

@@ -56,6 +56,8 @@ Request a snapshot after hello. Clear all live verification and active-session U
 
 Each request is limited to 32 MiB. A normal reply contains `ok:true` and `data`. An error reply contains `ok:false` and `failure`. Treat added fields, phases, events and commands as backward compatible extensions.
 
+`settings.background_balancing` defaults to false. When false, an Xray pool uses its configured fallback outbound for connections and tests. When true, Xray runs the pool's balancer and its observatory. Changing the setting restarts an active pool and cancels any in-progress scan containing a pool.
+
 ## State, events and cancellation
 
 `snapshot` includes `revision`, `connection`, `settings`, `groups`, `sources`, `profiles`, `routing`, `rules`, `ui`, the effective subscription `user_agent`, and the scan fields below. Profiles and groups arrive in stored order. Profile rows carry `id`, `group`, nullable `source`, `name`, `protocol`, `missing`, `adapter` (core and explanation), `rx` and `tx`. An active row uses the actual core from the connection event. A `state_changed` event carries the committed revision and a domain. A client can coalesce those events into a request for the latest snapshot.
@@ -95,7 +97,7 @@ The `session_traffic` capability supplies an on-demand sample for the active ses
 
 ## Subscription, routing and state operations
 
-Subscription fetches choose their route at operation start. An active session routes the complete GET and redirects through its forced-profile gateway, using proxy-side name resolution. Without an active session the host resolves and dials. Session interruption ends the fetch. The Happ preset uses a pinned 4.8.3 identity with UTC+3 day parity. Device headers and URL basic auth stay within the original origin. Parser diagnostics carry a one-based `entry` and redacted `reason`.
+Subscription fetches choose their route at operation start. An active session routes the complete GET and redirects through its forced-profile gateway, using proxy-side name resolution. Without an active session the host resolves and dials. Session interruption ends the fetch. The Happ preset uses a pinned 4.8.3 identity with UTC+3 day parity. Device headers and URL basic auth stay within the original origin. Parser diagnostics carry a one-based `entry`, a redacted `reason` and an optional `link` containing only the scheme and safely parsed endpoint. The original link, URL credentials, path, query and fragment are excluded from diagnostics.
 
 A refresh commits only the affected source, preserving entries that disappeared and marking them missing. A newer refresh supersedes a pending refresh of that source. An exact configuration match or an unambiguous same-name, same-protocol, same-endpoint update retains the existing profile ID. A fresh profile-scoped GET failure on a missing active entry can emit `notification` with `kind:missing_profile_verification_failed`, the failed profile's `profile` ID and `name`, and optional `replacement` with ID and name. Qt displays the desktop notification. Client, network and service failures alone cannot trigger that switch. The replacement is selected from eligible profiles by current-network measurement or by random choice.
 

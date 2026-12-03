@@ -1,9 +1,10 @@
 use crate::{
     adapter::{Core, Listeners, render, render_probes},
     connections::{Connections, Direction, Ingress, Observer, RELAY_LIMIT},
-    core_log::{self, LogHub, Origin, Redactor},
+    core_log::{self, LogHub, Origin},
     failure::{Cause, Failure, Scope, Stage},
     profile::Profile,
+    redaction::Redactor,
     routing::Policy,
 };
 use nix::{
@@ -42,6 +43,7 @@ pub struct Runner {
     runtime: Option<PathBuf>,
     logs: LogHub,
     proxy_port: u16,
+    background_balancing: bool,
 }
 
 impl Runner {
@@ -53,6 +55,7 @@ impl Runner {
             runtime: None,
             logs: LogHub::default(),
             proxy_port: 0,
+            background_balancing: false,
         }
     }
 
@@ -64,6 +67,15 @@ impl Runner {
     pub fn with_proxy_port(mut self, port: u16) -> Self {
         self.proxy_port = port;
         self
+    }
+
+    pub(crate) fn with_background_balancing(mut self, enabled: bool) -> Self {
+        self.background_balancing = enabled;
+        self
+    }
+
+    pub(crate) fn background_balancing(&self) -> bool {
+        self.background_balancing
     }
 
     pub fn logs(&self) -> LogHub {
@@ -93,10 +105,16 @@ impl Runner {
     ) -> Result<Session, Failure> {
         let reserved = reserve_ports(self.proxy_port)?;
         let [traffic, gateway] = [local_port(&reserved[0])?, local_port(&reserved[1])?];
-        let mut config =
-            render(profile, core, policy, Listeners { traffic, gateway }).map_err(|message| {
-                Failure::new(Scope::Profile, Stage::Setup, Cause::InvalidInput, message)
-            })?;
+        let mut config = render(
+            profile,
+            core,
+            policy,
+            Listeners { traffic, gateway },
+            self.background_balancing,
+        )
+        .map_err(|message| {
+            Failure::new(Scope::Profile, Stage::Setup, Cause::InvalidInput, message)
+        })?;
         if let Some(interface) = interface {
             bind_outbounds(&mut config, core, interface);
         }
@@ -144,9 +162,10 @@ impl Runner {
             .copied()
             .zip(ports.iter().copied())
             .collect();
-        let mut config = render_probes(core, &bindings).map_err(|message| {
-            Failure::new(Scope::Client, Stage::Setup, Cause::InvalidInput, message)
-        })?;
+        let mut config =
+            render_probes(core, &bindings, self.background_balancing).map_err(|message| {
+                Failure::new(Scope::Client, Stage::Setup, Cause::InvalidInput, message)
+            })?;
         if let Some(interface) = interface {
             bind_outbounds(&mut config, core, interface);
         }
@@ -290,6 +309,13 @@ fn bind_outbounds(config: &mut serde_json::Value, core: Core, interface: &str) {
                     outbound["streamSettings"]["sockopt"] = json!({});
                 }
                 outbound["streamSettings"]["sockopt"]["interface"] = json!(interface);
+                if let Some(tls) = outbound["streamSettings"].get_mut("tlsSettings")
+                    && tls["echConfigList"]
+                        .as_str()
+                        .is_some_and(|ech| ech.contains("://"))
+                {
+                    tls["echSockopt"]["interface"] = json!(interface);
+                }
             }
         }
         Core::SingBox => config["route"]["default_interface"] = json!(interface),

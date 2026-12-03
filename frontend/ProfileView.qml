@@ -30,6 +30,7 @@ Item {
     readonly property int filterCount: Object.values(filters).filter(value => value.trim() !== "").length
     readonly property int nameColumn: 3
     readonly property int cellPadding: 7
+    readonly property int resizeHandleThickness: 12
     readonly property var columns: [qsTr("No."), qsTr("Type"), qsTr("Core"), qsTr("Name"),
                                     qsTr("Connection time"), qsTr("Rx speed"), qsTr("Site Rank"),
                                     qsTr("Rx traffic"), qsTr("Tx traffic")]
@@ -243,6 +244,26 @@ Item {
     FontMetrics { id: tableMetrics; font: prototype.font }
     Label { id: prototype; visible: false }
 
+    component ResizeGrip: Item {
+        id: grip
+        property bool vertical: false
+        property bool engaged: false
+
+        Rectangle {
+            anchors.centerIn: parent
+            width: grip.vertical ? 1 : parent.width
+            height: grip.vertical ? parent.height : 1
+            color: Colors.blend(prototype.palette.window, prototype.palette.windowText, 0.20)
+        }
+        Rectangle {
+            anchors.centerIn: parent
+            width: grip.vertical ? 3 : 30
+            height: grip.vertical ? 30 : 3
+            radius: 1.5
+            color: Colors.blend(prototype.palette.window, prototype.palette.windowText, grip.engaged ? 0.45 : 0.28)
+        }
+    }
+
     Connections {
         target: profileTable
         function onOrderAboutToChange() {
@@ -265,17 +286,12 @@ Item {
         id: panes
         anchors.fill: parent
 
-        handle: Rectangle {
-            id: sidebarHandle
+        handle: ResizeGrip {
             objectName: "sidebarSplitter"
-            implicitWidth: 1
+            implicitWidth: view.resizeHandleThickness
             implicitHeight: panes.height
-            color: Colors.blend(prototype.palette.window, prototype.palette.windowText, 0.20)
-            containmentMask: Item {
-                x: -7
-                width: sidebarHandle.width + 14
-                height: sidebarHandle.height
-            }
+            vertical: true
+            engaged: SplitHandle.hovered || SplitHandle.pressed
         }
 
         PixelListView {
@@ -284,7 +300,7 @@ Item {
             readonly property int scrollbarGutter: contentHeight > height ? Math.ceil(sidebarScroll.implicitWidth) : 0
             wheelStep: rowHeight
             objectName: "sidebar"
-            SplitView.preferredWidth: 178
+            SplitView.preferredWidth: 200
             SplitView.minimumWidth: 105
             clip: true
             model: view.groups
@@ -473,7 +489,7 @@ Item {
             PixelListView {
                 id: table
                 wheelStep: view.rowHeight
-                wheelMultiplier: 2
+                wheelMultiplier: 3
                 objectName: "table"
                 Layout.fillWidth: true
                 Layout.fillHeight: true
@@ -623,6 +639,15 @@ Item {
 
                     background: Rectangle {
                         color: row.surface
+                        Rectangle {
+                            anchors.left: parent.left
+                            anchors.leftMargin: 2
+                            anchors.verticalCenter: parent.verticalCenter
+                            width: 2
+                            height: Math.round(parent.height / 2)
+                            color: Colors.blend(row.surface, row.foreground, 0.65)
+                            visible: row.keyboardFocus
+                        }
                     }
                     contentItem: Item {
                         Label {
@@ -646,7 +671,6 @@ Item {
                                     width: view.cellWidth(index)
                                     height: row.height
                                     leftPadding: view.cellPadding
-                                    font.bold: index === view.nameColumn && row.keyboardFocus
                                     rightPadding: view.cellPadding
                                     text: (row.cells[index] || "") + (index === 3 && row.missing
                                          ? " · " + qsTr("Missing") : "")
@@ -673,7 +697,7 @@ Item {
                 id: diagnosticHandle
                 objectName: "diagnosticsSplitter"
                 visible: traffic.visible
-                implicitHeight: 12
+                implicitHeight: view.resizeHandleThickness
                 Layout.fillWidth: true
                 Layout.preferredHeight: implicitHeight
                 hoverEnabled: true
@@ -695,19 +719,9 @@ Item {
                         view.diagnosticsHeight = Math.round(view.clampDiagnosticsHeight(
                             startHeight + pressY - mapToItem(view, mouse.x, mouse.y).y))
                 }
-                Rectangle {
-                    anchors.verticalCenter: parent.verticalCenter
-                    width: parent.width
-                    height: 1
-                    color: Colors.blend(prototype.palette.window, prototype.palette.windowText, 0.20)
-                }
-                Rectangle {
-                    anchors.centerIn: parent
-                    width: 30
-                    height: 3
-                    radius: height / 2
-                    color: Colors.blend(prototype.palette.window, prototype.palette.windowText,
-                                         parent.containsMouse || parent.pressed || parent.activeFocus ? 0.45 : 0.28)
+                ResizeGrip {
+                    anchors.fill: parent
+                    engaged: diagnosticHandle.containsMouse || diagnosticHandle.pressed || diagnosticHandle.activeFocus
                 }
             }
             ConnectionDrawer {

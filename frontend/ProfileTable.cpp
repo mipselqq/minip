@@ -368,15 +368,24 @@ void ProfileTable::cycleSort(int column)
 {
     if (column < 0 || column >= ColumnCount)
         return;
-    if (m_sortColumn != column) {
-        m_sortColumn = column;
-        m_sortDirection = 1;
-    } else if (m_sortDirection == 1) {
-        m_sortDirection = -1;
-    } else {
-        m_sortColumn = -1;
-        m_sortDirection = 0;
+    if (m_sortColumn != column)
+        setSort(column, 1);
+    else if (m_sortDirection == 1)
+        setSort(column, -1);
+    else
+        setSort(-1, 0);
+}
+
+void ProfileTable::setSort(int column, int direction)
+{
+    if (column < 0 || column >= ColumnCount || (direction != 1 && direction != -1)) {
+        column = -1;
+        direction = 0;
     }
+    if (m_sortColumn == column && m_sortDirection == direction)
+        return;
+    m_sortColumn = column;
+    m_sortDirection = direction;
     rebuild();
     emit sortChanged();
 }

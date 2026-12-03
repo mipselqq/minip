@@ -28,7 +28,7 @@ network = {"generation": 1, "key": "controlled"}
 conn = dict(phase="disconnected", network=network,
             intent=dict(requested=False, modes=dict(proxy=False, tun=False), selected=None))
 groups = [dict(id="a", name="Manual"), dict(id="b", name="Imported", managed_by="src")]
-settings = dict(preferred_core="xray", autostart=False, auto_refresh=False,
+settings = dict(preferred_core="xray", autostart=False, auto_refresh=False, background_balancing=False,
     honor_source_interval=True, refresh_interval_secs=3600, routing_interval_secs=3600,
     probes=[dict(url="https://example.invalid/", expect=dict(type="ip"))],
     identity=dict(preset="happ_linux", device_headers=True, model="Desktop", os="Linux", os_version="Linux",
@@ -100,14 +100,14 @@ for line in sys.stdin:
         event("connection", connection=conn)
         reply(msg, {"revision": state["revision"]})
     elif cmd == "test_activity_burst":
-        diagnostic = dict(scope="operation", stage="validation", cause="invalid_input", message="Log test event")
-        for _ in range(540):
-            event("diagnostic", failure=diagnostic)
+        for number in range(540):
+            event("diagnostic", failure=dict(scope="operation", stage="validation", cause="invalid_input",
+                                            message=f"Log test event {number}"))
         reply(msg)
     elif cmd == "test_core_burst":
         for start in range(6, 548, 32):
             end = min(start + 32, 548)
-            core_batch([core_entry(sequence, "info", "retained event")
+            core_batch([core_entry(sequence, "info", f"retained event {sequence}")
                         for sequence in range(start, end)], end - 1, dropped=3)
         reply(msg)
     elif cmd == "defaults":
@@ -329,7 +329,7 @@ for line in sys.stdin:
         reply(msg, {"operation": 30})
     elif cmd == "import":
         assert msg["token"] == "mock-token"
-        state["ui"]["grouped"] = True
+        state["ui"] = dict(grouped=True, sort_column=6, sort_direction=-1)
         changed("import")
         reply(msg)
     elif cmd == "apply_settings":
@@ -355,7 +355,8 @@ for line in sys.stdin:
             reply(msg, {"rejected": [], "operations": []})
         else:
             assert msg["group"] == "a"
-            reply(msg, {"rejected": [{"entry": 2, "reason": "Unsupported option"}], "operations": []})
+            reply(msg, {"rejected": [{"entry": 2, "link": "vless://example.invalid:443",
+                                      "reason": "Unsupported option"}], "operations": []})
     elif cmd == "set_ui":
         state["ui"] = msg["value"]
         state["revision"] += 1

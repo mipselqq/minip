@@ -27,13 +27,30 @@ Pane {
     property int pendingRequest: 0
     property var sample: ({})
     property string problem: ""
+    readonly property bool hasOperations: visible && activeWindow && operationsPane.activeOperations.length > 0
+    property bool showOperationsButton: false
     readonly property bool wide: width >= 640
     readonly property real minimumContentHeight: topPadding + bottomPadding + drawerLayout.spacing
         + tabRow.implicitHeight + (currentTab === 0
-            ? operationsPane.implicitHeight + 2 * connectionPage.spacing + connectionActions.implicitHeight
-                + connectionHeader.implicitHeight + 24
+            ? connectionPage.spacing + connectionActions.implicitHeight + connectionHeader.implicitHeight + 24
             : currentTab === 1 ? coreEntries.implicitHeight
             : currentTab === 2 ? applicationEntries.implicitHeight : speedtestPage.minimumContentHeight)
+
+    onHasOperationsChanged: {
+        if (hasOperations) {
+            operationsDelay.start()
+        } else {
+            operationsDelay.stop()
+            showOperationsButton = false
+            operationsPane.closeProgress()
+        }
+    }
+
+    Timer {
+        id: operationsDelay
+        interval: 180
+        onTriggered: drawer.showOperationsButton = true
+    }
 
     ListModel { id: connectionModel }
 
@@ -205,7 +222,8 @@ Pane {
             TabBar {
                 id: tabs
                 objectName: "diagnosticsTabs"
-                Layout.preferredWidth: Math.min(440, parent.width - closeTab.implicitWidth - 2 * parent.spacing)
+                Layout.preferredWidth: Math.min(440, parent.width - closeTab.implicitWidth
+                                              - operationsButton.implicitWidth - 3 * parent.spacing)
                 clip: true
                 TabButton { text: qsTr("Connections") }
                 TabButton { text: qsTr("Core") }
@@ -213,6 +231,23 @@ Pane {
                 TabButton { id: speedtestTab; text: qsTr("Speedtest") }
             }
             Item { Layout.fillWidth: true }
+            Item {
+                Layout.preferredWidth: operationsButton.implicitWidth
+                Layout.preferredHeight: closeTab.implicitHeight
+
+                ToolButton {
+                    id: operationsButton
+                    objectName: "diagnosticOperationsButton"
+                    anchors.centerIn: parent
+                    visible: drawer.showOperationsButton
+                    text: qsTr("Active operations")
+                    icon.name: "view-list-details"
+                    display: AbstractButton.IconOnly
+                    ToolTip.visible: hovered
+                    ToolTip.text: text
+                    onClicked: operationsPane.toggleProgress()
+                }
+            }
             ToolButton {
                 id: closeTab
                 text: qsTr("Close panel")
@@ -245,14 +280,6 @@ Pane {
                         visible: backend.connection.failure?.cause === "authorization_required"
                         onClicked: drawer.authorizeTun()
                     }
-                }
-
-                Operations {
-                    id: operationsPane
-                    objectName: "operations"
-                    foreground: drawer.activeWindow
-                    Layout.fillWidth: true
-                    visible: activeOperations.length > 0
                 }
 
                 RowLayout {
@@ -443,5 +470,13 @@ Pane {
                 }
             }
         }
+    }
+
+    Operations {
+        id: operationsPane
+        objectName: "operations"
+        foreground: drawer.activeWindow
+        button: operationsButton
+        width: Math.min(460, drawer.availableWidth)
     }
 }

@@ -16,9 +16,9 @@ Select **Proxy**, **TUN**, or both before connecting. The checkboxes save the ch
 
 Press `/` or use **Filters** to show the per-column fields and focus the Name filter. Escape clears the group selection and closes the fields while keeping filters applied. The toolbar shows the active filter count and provides a clear action while the fields are open.
 
-Measurement colors use fixed display thresholds. Lower connection times and higher measured download rates are greener. Missing measurements stay blank. The active profile's full row shows the last verification outcome. Selection changes the fill strength and keyboard focus emphasizes the profile name.
+Measurement colors use fixed display thresholds. Lower connection times and higher measured download rates are greener. Missing measurements stay blank. The active profile's full row shows the last verification outcome. Selection changes the fill strength. A short mark at the left of the row indicates keyboard focus.
 
-Ctrl+V imports into the selected manual group. Without a selected group it opens the same import flow as **Add → Import from Clipboard**. Application lists scroll by pixels and stop when input stops. Profile table input uses twice the usual distance.
+Ctrl+V imports into the selected manual group. Without a selected group it opens the same import flow as **Add → Import from Clipboard**. Application lists scroll by pixels and stop when input stops. Profile table input uses three times the usual distance.
 
 ## Diagnostics
 

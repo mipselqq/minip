@@ -134,12 +134,21 @@ Dialog {
                             Accessible.name: qsTr("Preferred core")
                             onValueEdited: value => dialog.update("preferred_core", value)
                         }
+                        CheckBox {
+                            objectName: "backgroundBalancing"
+                            Layout.columnSpan: 2
+                            text: qsTr("Background Balancing")
+                            checked: !!dialog.draft.background_balancing
+                            onToggled: dialog.update("background_balancing", checked)
+                            ToolTip.visible: hovered
+                            ToolTip.text: qsTr("Probe servers in Xray pools. When off, use the pool’s configured fallback server. Applying this change reconnects an active pool.")
+                        }
                         Button {
                             Layout.columnSpan: 2
                             Layout.alignment: Qt.AlignLeft
                             text: qsTr("Restore General Defaults")
-                            onClicked: dialog.restore(["autostart", "preferred_core"],
-                                                       {autostart: false, preferred_core: "xray"})
+                            onClicked: dialog.restore(["autostart", "preferred_core", "background_balancing"],
+                                                       {autostart: false, preferred_core: "xray", background_balancing: false})
                         }
                         FormDivider { Layout.columnSpan: 2 }
                         CheckBox {

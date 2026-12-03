@@ -4,10 +4,20 @@
 #include "StatusIcon.h"
 
 #include <QApplication>
+#include <QDeadlineTimer>
 #include <QFile>
+#include <QLocalServer>
+#include <QLocalSocket>
+#include <QLockFile>
 #include <QQmlApplicationEngine>
 #include <QQmlContext>
 #include <QQuickStyle>
+#include <QStandardPaths>
+#include <QThread>
+#include <QTimer>
+
+static constexpr int activationTimeoutMs = 5000;
+static constexpr int maxActivationBytes = 4096;
 
 static void chooseQtPlatform(const QStringList &arguments)
 {
@@ -22,18 +32,64 @@ static void chooseQtPlatform(const QStringList &arguments)
         qputenv("QT_QPA_PLATFORM", "xcb");
 }
 
-int main(int argc, char **argv)
+static bool forwardActivation(const QString &address, const QByteArray &token, QDeadlineTimer deadline)
 {
-    QStringList launchArguments;
-    for (int i = 1; i < argc; ++i)
-        launchArguments.append(QString::fromLocal8Bit(argv[i]));
-    chooseQtPlatform(launchArguments);
-    QApplication app(argc, argv);
-    app.setApplicationName("minip");
-    app.setDesktopFileName("minip");
-    app.setWindowIcon(StatusIcon::tray({}));
-    app.setQuitOnLastWindowClosed(false);
+    QLocalSocket client;
+    client.connectToServer(address);
+    if (!client.waitForConnected(deadline.remainingTime()))
+        return false;
+    const QByteArray request = token.left(maxActivationBytes - 1) + '\n';
+    if (client.write(request) != request.size())
+        return false;
+    while (client.bytesToWrite()) {
+        if (!client.waitForBytesWritten(deadline.remainingTime()))
+            return false;
+    }
+    return (client.bytesAvailable() || client.waitForReadyRead(deadline.remainingTime()))
+        && client.read(1) == "1";
+}
 
+static void receiveActivations(QLocalServer &server, Desktop &desktop, const Backend &backend)
+{
+    const auto accept = [&] {
+        while (auto *client = server.nextPendingConnection()) {
+            if (client->state() != QLocalSocket::ConnectedState) {
+                client->deleteLater();
+                continue;
+            }
+            client->setReadBufferSize(maxActivationBytes);
+            QObject::connect(client, &QLocalSocket::disconnected, client, &QObject::deleteLater);
+            QTimer::singleShot(activationTimeoutMs, client, &QLocalSocket::abort);
+            const auto activate = [client, &desktop, &backend] {
+                if (backend.stopping()) {
+                    client->abort();
+                    return;
+                }
+                if (!client->canReadLine()) {
+                    if (client->bytesAvailable() >= maxActivationBytes)
+                        client->abort();
+                    return;
+                }
+                const QByteArray token = client->readLine().chopped(1);
+                const bool wayland = !token.isEmpty() && QGuiApplication::platformName().startsWith("wayland");
+                if (wayland)
+                    qputenv("XDG_ACTIVATION_TOKEN", token);
+                emit desktop.showWindow();
+                if (wayland)
+                    qunsetenv("XDG_ACTIVATION_TOKEN");
+                client->write("1");
+                client->disconnectFromServer();
+            };
+            QObject::connect(client, &QLocalSocket::readyRead, &desktop, activate);
+            activate();
+        }
+    };
+    QObject::connect(&server, &QLocalServer::newConnection, &desktop, accept);
+    accept();
+}
+
+static int runApplication(QApplication &app, QLocalServer &activation, bool &restartRequested)
+{
     Backend backend;
     Desktop desktop(backend);
     ProfileTable profiles(backend);
@@ -58,21 +114,71 @@ int main(int argc, char **argv)
     engine.rootContext()->setContextProperty("desktop", &desktop);
     engine.rootContext()->setContextProperty("profileTable", &profiles);
     engine.rootContext()->setContextProperty("startInTray", app.arguments().contains("--tray"));
-    QObject::connect(&backend, &Backend::stopped, &app, [&app, &launchArguments](bool restart) {
-        if (restart) {
-            auto args = launchArguments;
-            args.removeAll("--tray");
-            if (!QProcess::startDetached(app.applicationFilePath(), args)) {
-                app.exit(1);
-                return;
-            }
-        }
+    QObject::connect(&backend, &Backend::stopped, &app, [&](bool restart) {
+        restartRequested = restart;
         app.quit();
     });
 
     engine.load(QUrl("qrc:/Main.qml"));
     if (engine.rootObjects().isEmpty())
         return 1;
+    receiveActivations(activation, desktop, backend);
     backend.start();
     return app.exec();
+}
+
+int main(int argc, char **argv)
+{
+    QStringList launchArguments;
+    for (int i = 1; i < argc; ++i)
+        launchArguments.append(QString::fromLocal8Bit(argv[i]));
+    chooseQtPlatform(launchArguments);
+    const QByteArray token = qgetenv("XDG_ACTIVATION_TOKEN");
+    QApplication app(argc, argv);
+    app.setApplicationName("minip");
+    app.setDesktopFileName("minip");
+    app.setWindowIcon(StatusIcon::tray({}));
+    app.setQuitOnLastWindowClosed(false);
+
+    const QString runtime = QStandardPaths::writableLocation(QStandardPaths::RuntimeLocation);
+    if (runtime.isEmpty()) {
+        qCritical("Cannot locate the runtime directory for minip.");
+        return 1;
+    }
+    const QString address = runtime + "/minip.sock";
+    QLockFile lock(runtime + "/minip.lock");
+    lock.setStaleLockTime(0);
+    QDeadlineTimer deadline(activationTimeoutMs);
+    while (!lock.tryLock()) {
+        if (lock.error() != QLockFile::LockFailedError || deadline.hasExpired()) {
+            qCritical("Cannot reach the running instance of minip or acquire its lock.");
+            return 1;
+        }
+        if (launchArguments.contains("--tray") || forwardActivation(address, token, deadline))
+            return 0;
+        QThread::msleep(25);
+    }
+
+    QLocalServer activation;
+    activation.setSocketOptions(QLocalServer::UserAccessOption);
+    // Only the lock holder may remove the socket left by a crashed process.
+    QLocalServer::removeServer(address);
+    if (!activation.listen(address)) {
+        qCritical() << "Cannot listen for minip activation:" << activation.errorString();
+        return 1;
+    }
+
+    bool restart = false;
+    const int result = runApplication(app, activation, restart);
+    if (!restart)
+        return result;
+
+    activation.close();
+    lock.unlock();
+    launchArguments.removeAll("--tray");
+    if (!QProcess::startDetached(app.applicationFilePath(), launchArguments)) {
+        qCritical("Could not restart minip.");
+        return 1;
+    }
+    return result;
 }

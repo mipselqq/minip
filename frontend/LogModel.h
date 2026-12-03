@@ -13,6 +13,7 @@ public:
     Q_INVOKABLE void selectSeverity(const QString &severity);
     Q_INVOKABLE qint64 keyAt(int row) const;
     Q_INVOKABLE int indexOf(qint64 key) const;
+    Q_INVOKABLE QVariantList entriesBetween(qint64 first, qint64 last) const;
 
 };
 
@@ -35,7 +36,7 @@ public:
     qint64 evicted() const { return m_present ? m_evicted : 0; }
     Q_INVOKABLE qint64 keyAt(int row) const;
     Q_INVOKABLE int indexOf(qint64 key) const;
-    void append(const QString &message, const QString &severity = "info");
+    void append(const QString &message, const QString &severity = "info", const QString &debugInfo = {});
     void appendBatch(QList<QVariantMap> entries);
     void setPresent(bool present);
     void noteGap();

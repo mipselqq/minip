@@ -194,12 +194,11 @@ void GuiTest::essentialPaths()
     auto *confirmation = window->findChild<QObject *>("confirmation");
     auto *advanced = window->findChild<QObject *>("advanced");
     auto *editor = window->findChild<QObject *>("routingEditor");
-    auto *rejections = window->findChild<QObject *>("rejectionDialog");
     auto *drawer = window->findChild<QQuickItem *>("connectionDrawer");
     auto *connectionRows = window->findChild<QObject *>("connectionRows");
     auto *coreRows = window->findChild<QObject *>("coreLogRows");
     auto *coreLevel = window->findChild<QObject *>("coreLogLevel");
-    QVERIFY(view && table && sidebar && menu && operations && confirmation && advanced && editor && rejections);
+    QVERIFY(view && table && sidebar && menu && operations && confirmation && advanced && editor);
     QVERIFY(drawer && connectionRows && coreRows && coreLevel);
     backend.start();
     QTRY_COMPARE(profiles.rowCount(), 2500);
@@ -216,12 +215,12 @@ void GuiTest::essentialPaths()
     evaluate(view, "focusTable()");
     const qreal firstOffset = table->property("contentY").toReal();
     wheel(window, table, QPoint(0, -13), QPoint(), Qt::ScrollUpdate);
-    QCOMPARE(table->property("contentY").toReal(), firstOffset + 26);
+    QCOMPARE(table->property("contentY").toReal(), firstOffset + 39);
     wheel(window, table, QPoint(0, -41), QPoint(), Qt::ScrollMomentum);
     QTest::qWait(100);
-    QCOMPARE(table->property("contentY").toReal(), firstOffset + 26);
+    QCOMPARE(table->property("contentY").toReal(), firstOffset + 39);
     wheel(window, table, QPoint(), QPoint(0, -120), Qt::NoScrollPhase);
-    const qreal wheelOffset = firstOffset + 26 + 2 * QApplication::wheelScrollLines()
+    const qreal wheelOffset = firstOffset + 39 + 3 * QApplication::wheelScrollLines()
                               * evaluate(view, "rowHeight").toReal();
     QCOMPARE(table->property("contentY").toReal(), wheelOffset);
     QTest::qWait(100);
@@ -230,7 +229,7 @@ void GuiTest::essentialPaths()
     window->setWidth(900);
     QTRY_VERIFY(table->width() < table->property("contentWidth").toReal());
     wheel(window, table, QPoint(0, -11), QPoint(), Qt::ScrollUpdate, Qt::ShiftModifier);
-    QCOMPARE(table->property("contentX").toReal(), 22);
+    QCOMPARE(table->property("contentX").toReal(), 33);
     QCOMPARE(table->property("contentY").toReal(), wheelOffset);
     wheel(window, table, QPoint(-4000, 0), QPoint(), Qt::ScrollUpdate);
     QCOMPARE(table->property("contentX").toReal(), table->property("contentWidth").toReal() - table->width());
@@ -283,8 +282,14 @@ void GuiTest::essentialPaths()
     QCOMPARE(profiles.keyAt(1), "p3");
     QTest::mouseClick(window, Qt::LeftButton, Qt::NoModifier, latencyHeader);
     QCOMPARE(profiles.sortDirection(), -1);
+    evaluate(window, "saveUi()");
+    QTRY_COMPARE(backend.state().value("ui").toMap().value("sort_direction").toInt(), -1);
+    QCOMPARE(backend.state().value("ui").toMap().value("sort_column").toInt(), 4);
     QTest::mouseClick(window, Qt::LeftButton, Qt::NoModifier, latencyHeader);
     QCOMPARE(profiles.sortDirection(), 0);
+    evaluate(window, "saveUi()");
+    QTRY_COMPARE(backend.state().value("ui").toMap().value("sort_column").toInt(), -1);
+    QCOMPARE(backend.state().value("ui").toMap().value("sort_direction").toInt(), 0);
     QCOMPARE(cells("p1").at(4).toString(), "40.0 ms");
     QCOMPARE(cells("p1").at(5).toString(), "100.00 Mbps");
     profiles.filter(4, "40.0 ms");
@@ -358,11 +363,11 @@ void GuiTest::essentialPaths()
     QVERIFY(window->property("problem").toString().isEmpty());
     evaluate(view, "groupClicked('a'); focusTable()");
     QCOMPARE(view->property("sidebarGroup").toString(), "a");
+    QSignalSpy pasteReplies(&backend, &Backend::reply);
     QTest::keyClick(window, Qt::Key_V, Qt::ControlModifier);
-    QTRY_VERIFY(rejections->property("opened").toBool());
-    QVERIFY(rejections->property("report").toString().contains("Entry 2: Unsupported option"));
-    evaluate(rejections, "close()");
-    QTRY_VERIFY(!rejections->property("visible").toBool());
+    QTRY_VERIFY(std::any_of(pasteReplies.cbegin(), pasteReplies.cend(), [](const auto &reply) {
+        return reply.at(1).toString() == "paste" && reply.at(2).toBool();
+    }));
     evaluate(view, "focusTable()");
     QTest::keyClick(window, Qt::Key_Escape);
     QTRY_VERIFY(view->property("sidebarGroup").toString().isEmpty());
@@ -404,10 +409,10 @@ void GuiTest::essentialPaths()
         QTest::mouseRelease(window, Qt::LeftButton, Qt::NoModifier, end);
     };
     const auto sidebarWidth = sidebar->width();
-    const QPoint sidebarGrab = sidebarSplitter->mapToScene(QPointF(-5, 80)).toPoint();
+    const QPoint sidebarGrab = sidebarSplitter->mapToScene(QPointF(2, 80)).toPoint();
     drag(sidebarGrab, sidebarGrab + QPoint(35, 0));
     QTRY_VERIFY(sidebar->width() > sidebarWidth + 20);
-    const QPoint sidebarReset = sidebarSplitter->mapToScene(QPointF(0, 80)).toPoint();
+    const QPoint sidebarReset = sidebarSplitter->mapToScene(QPointF(sidebarSplitter->width() / 2, 80)).toPoint();
     drag(sidebarReset, sidebarReset - QPoint(qRound(sidebar->width() - sidebarWidth), 0));
     QTRY_COMPARE(sidebar->width(), sidebarWidth);
 
@@ -558,6 +563,10 @@ void GuiTest::essentialPaths()
     QCOMPARE(message->property("text").toString(), "<b>connection refused</b>");
     QVERIFY(evaluate(message, "textFormat === Text.PlainText").toBool());
     QVERIFY(severity->property("color").value<QColor>() != message->property("color").value<QColor>());
+    QTest::mouseClick(window, Qt::LeftButton, Qt::NoModifier,
+                      item->mapToScene(QPointF(8, item->height() / 2)).toPoint());
+    QTest::keyClick(window, Qt::Key_C, Qt::ControlModifier);
+    QTRY_VERIFY(backend.clipboard().contains("<b>connection refused</b>"));
 
     QSignalSpy subscriptions(&backend, &Backend::reply);
     drawer->setProperty("currentTab", 2);
@@ -570,7 +579,31 @@ void GuiTest::essentialPaths()
     for (int i = 0; i < applicationLog->rowCount(); ++i)
         appMessages.append(applicationLog->index(i, 0).data(Qt::UserRole).toMap().value("message").toString());
     const QString activity = appMessages.join('\n');
-    QVERIFY(activity.contains("Verify connection") && activity.contains("Checking connectivity"));
+    QVERIFY(activity.contains("Checking connectivity"));
+    QVERIFY(!activity.contains("Requested:") && !activity.contains("Accepted:"));
+    int rejectionWarnings = 0;
+    for (int i = 0; i < applicationLog->rowCount(); ++i) {
+        const auto entry = applicationLog->index(i, 0).data(Qt::UserRole).toMap();
+        if (entry.value("severity").toString() == "warn"
+                && entry.value("message").toString().contains("Incompatible entries skipped: 1"))
+            ++rejectionWarnings;
+    }
+    QCOMPARE(rejectionWarnings, 1);
+    auto *applicationLevel = window->findChild<QObject *>("applicationLogLevel");
+    auto *applicationRows = window->findChild<QQuickItem *>("applicationLogRows");
+    QVERIFY(applicationLevel && applicationRows);
+    applicationLevel->setProperty("currentIndex", 2);
+    QQuickItem *copyDebug = nullptr;
+    const auto visibleCopy = [&] {
+        for (auto *button : applicationRows->findChildren<QQuickItem *>("copyLogDebugInfo"))
+            if (button->isVisible())
+                return button;
+        return static_cast<QQuickItem *>(nullptr);
+    };
+    QTRY_VERIFY((copyDebug = visibleCopy()));
+    click(copyDebug);
+    QCOMPARE(backend.clipboard(), "Incompatible entries skipped: 1\nEntry 2: vless://example.invalid:443\n  Unsupported option");
+    applicationLevel->setProperty("currentIndex", 1);
     QVERIFY(activity.contains("Connected"));
     QVERIFY(!activity.contains("vless://synthetic") && !activity.contains("https://example.invalid/subscription"));
 
@@ -594,10 +627,10 @@ void GuiTest::essentialPaths()
     QVERIFY(logList);
     const qreal logY = coreRows->property("contentY").toReal();
     wheel(window, logList, QPoint(0, -13), QPoint(), Qt::ScrollUpdate);
-    QCOMPARE(coreRows->property("contentY").toReal(), logY + 13);
+    QCOMPARE(coreRows->property("contentY").toReal(), logY + 19.5);
     wheel(window, logList, QPoint(0, -41), QPoint(), Qt::ScrollMomentum);
     QTest::qWait(100);
-    QCOMPARE(coreRows->property("contentY").toReal(), logY + 13);
+    QCOMPARE(coreRows->property("contentY").toReal(), logY + 19.5);
     const int anchor = evaluate(coreRows, "indexAt(1, contentY + 1)").toInt();
     QVERIFY(anchor > 100 && anchor < 300);
     evaluate(view, "trafficOpen = false");
@@ -692,6 +725,8 @@ void GuiTest::essentialPaths()
     QTRY_VERIFY(confirmation->property("opened").toBool());
     evaluate(confirmation, "accept()");
     QTRY_VERIFY(profiles.grouped());
+    QCOMPARE(profiles.sortColumn(), 6);
+    QCOMPARE(profiles.sortDirection(), -1);
 
     QSignalSpy stopped(&backend, &Backend::stopped);
     backend.shutdown(false);
@@ -932,9 +967,9 @@ void GuiTest::backgroundWindow()
     QTRY_VERIFY(applicationRows->property("atYEnd").toBool());
     const qreal appY = applicationRows->property("contentY").toReal();
     wheel(window, applicationRows, QPoint(0, 13), QPoint(), Qt::ScrollUpdate);
-    QCOMPARE(applicationRows->property("contentY").toReal(), appY - 13);
+    QCOMPARE(applicationRows->property("contentY").toReal(), appY - 19.5);
     wheel(window, applicationRows, QPoint(0, 41), QPoint(), Qt::ScrollMomentum);
-    QCOMPARE(applicationRows->property("contentY").toReal(), appY - 13);
+    QCOMPARE(applicationRows->property("contentY").toReal(), appY - 19.5);
     QSignalSpy stopped(&backend, &Backend::stopped);
     backend.shutdown(false);
     QTRY_COMPARE(stopped.count(), 1);

@@ -5,6 +5,8 @@
 #include <QDateTime>
 #include <QJsonArray>
 #include <QJsonDocument>
+#include <QMap>
+#include <QStringList>
 #include <QUrl>
 #include <cerrno>
 #include <fcntl.h>
@@ -42,14 +44,8 @@ QString activityLabel(const QString &command)
 QString operationPhase(const QString &phase)
 {
     static const QHash<QString, const char *> phases {
-        {"starting_core", QT_TRANSLATE_NOOP("Backend", "Starting VPN core")},
-        {"applying_modes", QT_TRANSLATE_NOOP("Backend", "Applying connection modes")},
         {"authorizing_tun", QT_TRANSLATE_NOOP("Backend", "Requesting TUN authorization")},
         {"verifying", QT_TRANSLATE_NOOP("Backend", "Checking connectivity")},
-        {"fetching", QT_TRANSLATE_NOOP("Backend", "Fetching subscription")},
-        {"scanning", QT_TRANSLATE_NOOP("Backend", "Scanning profiles")},
-        {"reading_archive", QT_TRANSLATE_NOOP("Backend", "Reading application archive")},
-        {"writing_archive", QT_TRANSLATE_NOOP("Backend", "Writing application archive")},
         {"completed", QT_TRANSLATE_NOOP("Backend", "Completed")},
         {"failed", QT_TRANSLATE_NOOP("Backend", "Failed")},
         {"cancelled", QT_TRANSLATE_NOOP("Backend", "Cancelled")}
@@ -115,7 +111,6 @@ void Backend::start()
     m_coreLogProblem.clear();
     m_coreLog.clear();
     emit coreLogStatusChanged();
-    m_applicationLog.append(tr("Starting VPN backend"));
     if (!openOutput()) {
         loseBackend(tr("Could not open the VPN backend communication channel."));
         return;
@@ -137,9 +132,6 @@ int Backend::request(const QString &command, const QVariantMap &fields)
     m_requests.insert(id, command);
     if (command == "apply_routing")
         m_requestedRoutes.insert(id, fields.value("route").toString());
-    const QString activity = activityLabel(command);
-    if (!activity.isEmpty())
-        m_applicationLog.append(tr("Requested: %1").arg(activity));
     m_process.write(QJsonDocument(message).toJson(QJsonDocument::Compact) + '\n');
     return id;
 }
@@ -412,14 +404,15 @@ void Backend::handle(const QJsonObject &message)
             if (ok && !data.toMap().contains("operation"))
                 emit routingApplied(route);
         }
+        const auto result = message.value("data").toObject();
+        const bool rejected = ok && logRejections(result);
         const QString activity = activityLabel(command);
         const auto failure = message.value("failure").toObject().toVariantMap();
         if (!activity.isEmpty()) {
             if (!ok) {
                 m_applicationLog.append(tr("%1 failed · %2").arg(activity, failureText(failure)), "error");
-            } else if (data.toMap().contains("operation") || data.toMap().contains("operations")) {
-                m_applicationLog.append(tr("Accepted: %1").arg(activity));
-            } else {
+            } else if (!rejected && command != "cancel"
+                       && !result.contains("operation") && !result.contains("operations")) {
                 m_applicationLog.append(tr("Completed: %1").arg(activity));
             }
         }
@@ -432,15 +425,12 @@ void Backend::handle(const QJsonObject &message)
         return;
     }
     if (name == "operation") {
-        const auto phase = operationPhase(message.value("phase").toString());
-        if (!phase.isEmpty()) {
-            const auto detail = failureText(message.value("failure").toObject().toVariantMap());
-            m_applicationLog.append(detail.isEmpty()
-                ? tr("Operation %1 · %2").arg(message.value("operation").toInteger()).arg(phase)
-                : tr("Operation %1 · %2 · %3").arg(message.value("operation").toInteger()).arg(phase, detail),
-                message.value("phase").toString() == "failed" ? "error" : "info");
-        }
-        const auto coverage = message.value("data").toObject().value("coverage").toObject();
+        const auto data = message.value("data").toObject();
+        const auto phaseKey = message.value("phase").toString();
+        const QString severity = phaseKey == "failed" ? "error" : "info";
+        const auto detail = failureText(message.value("failure").toObject().toVariantMap());
+        const auto coverage = data.value("coverage").toObject();
+        const bool rejected = logRejections(data);
         if (!coverage.isEmpty()) {
             QString stop = coverage.value("stop").toString();
             const auto skipped = coverage.value("skipped").toInteger();
@@ -448,11 +438,22 @@ void Backend::handle(const QJsonObject &message)
                 stop = tr("%1 skipped by deadline").arg(skipped);
             else
                 stop.replace('_', ' ');
-            m_applicationLog.append(tr("%1 of %2 profiles attempted · %3 confirmed%4")
+            auto summary = tr("%1 of %2 profiles attempted · %3 confirmed%4")
                 .arg(coverage.value("attempted").toInteger())
                 .arg(coverage.value("total").toInteger())
                 .arg(coverage.value("confirmed").toInteger())
-                .arg(stop.isEmpty() ? QString() : QStringLiteral(" · ") + stop));
+                .arg(stop.isEmpty() ? QString() : QStringLiteral(" · ") + stop);
+            if (!detail.isEmpty())
+                summary += QStringLiteral(" · ") + detail;
+            m_applicationLog.append(summary, severity);
+        } else if (!rejected || phaseKey != "completed") {
+            const auto phase = operationPhase(phaseKey);
+            if (!phase.isEmpty()) {
+                auto summary = tr("Operation %1 · %2").arg(message.value("operation").toInteger()).arg(phase);
+                if (!detail.isEmpty())
+                    summary += QStringLiteral(" · ") + detail;
+                m_applicationLog.append(summary, severity);
+            }
         }
     } else if (name == "diagnostic") {
         m_applicationLog.append(failureText(message.value("failure").toObject().toVariantMap()), "error");
@@ -474,6 +475,50 @@ void Backend::handle(const QJsonObject &message)
         if (m_foreground && !m_snapshot && !m_snapshotTimer.isActive())
             m_snapshotTimer.start();
     }
+}
+
+bool Backend::logRejections(const QJsonObject &data)
+{
+    const auto rejected = data.value("rejected").toArray();
+    if (rejected.isEmpty())
+        return false;
+
+    QMap<QString, int> counts;
+    const auto heading = tr("Incompatible entries skipped: %1").arg(rejected.size());
+    QString report = heading;
+    constexpr qsizetype reportLimit = 128 * 1024;
+    qsizetype included = 0;
+    bool reportFull = false;
+    for (const auto &value : rejected) {
+        const auto entry = value.toObject();
+        auto reason = entry.value("reason").toString().simplified();
+        if (reason.isEmpty())
+            reason = tr("Unknown reason");
+        ++counts[reason];
+        if (reportFull)
+            continue;
+        const auto link = entry.value("link").toString();
+        const auto number = entry.value("entry").toInteger();
+        const auto line = link.isEmpty() ? tr("Entry %1: %2").arg(number).arg(reason)
+            : tr("Entry %1: %2\n  %3").arg(number).arg(link, reason);
+        if (report.size() + line.size() + 1 <= reportLimit) {
+            report += u'\n' + line;
+            ++included;
+        } else {
+            reportFull = true;
+        }
+    }
+    if (reportFull)
+        report += u'\n' + tr("Additional entries omitted: %1").arg(rejected.size() - included);
+
+    QStringList details;
+    for (auto it = counts.cbegin(); it != counts.cend() && details.size() < 4; ++it)
+        details.append(tr("%1 × %2").arg(it.value()).arg(it.key().left(300)));
+    if (counts.size() > details.size())
+        details.append(tr("Other reasons: %1").arg(counts.size() - details.size()));
+    m_applicationLog.append(heading + QStringLiteral(" · ") + details.join(QStringLiteral(" · ")),
+                            "warn", report);
+    return true;
 }
 
 QString Backend::proxy() const

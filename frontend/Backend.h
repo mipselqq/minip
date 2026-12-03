@@ -83,6 +83,7 @@ private:
     void loseBackend(const QString &message);
     void requestSnapshot(bool initial = false);
     void receiveCoreLogs(const QJsonObject &batch);
+    bool logRejections(const QJsonObject &data);
 
     LogModel m_applicationLog;
     LogModel m_coreLog;

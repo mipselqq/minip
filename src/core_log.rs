@@ -1,11 +1,14 @@
-use crate::{adapter::Core, state::Id};
+use crate::{
+    adapter::Core,
+    redaction::{Redactor, clean_text},
+    state::Id,
+};
 use chrono::{SecondsFormat, Utc};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
-    borrow::Cow,
-    collections::{BTreeSet, VecDeque},
+    collections::VecDeque,
     sync::{
         Arc, LazyLock, Mutex,
         atomic::{AtomicU64, Ordering},
@@ -24,7 +27,6 @@ const HISTORY: usize = 512;
 const BATCH: usize = 32;
 const MAX_LINE: usize = 4096;
 const LINES_PER_SECOND: usize = 128;
-const SECRET_INPUT_BUDGET: usize = 8192;
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, Eq, PartialEq)]
 #[serde(rename_all = "snake_case")]
@@ -227,7 +229,7 @@ impl LogHub {
         self.0.changed.notified().await;
     }
 
-    pub fn capture(
+    fn capture(
         &self,
         input: impl AsyncRead + Unpin + Send + 'static,
         origin: Origin,
@@ -413,7 +415,7 @@ impl LineFilter {
             }
             return Err(());
         }
-        Ok(redactor.message(&clean))
+        Ok(message(redactor, &clean))
     }
 }
 
@@ -430,7 +432,7 @@ pub struct Output {
 }
 
 impl Output {
-    pub fn capture(
+    pub(crate) fn capture(
         child: &mut tokio::process::Child,
         hub: &LogHub,
         origin: Origin,
@@ -468,8 +470,6 @@ fn regex(expression: &str) -> Regex {
     Regex::new(expression).expect("valid core log pattern")
 }
 
-static ESCAPE: LazyLock<Regex> =
-    LazyLock::new(|| regex(r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|[@-_])"));
 static PREFIX: LazyLock<Regex> = LazyLock::new(|| {
     regex(
         r"(?i)^(?:(?:[+-]\d{4} )?\d{4}[-/]\d{2}[-/]\d{2} \d{2}:\d{2}:\d{2}(?:\.\d+)? +)?(?:\[?(trace|debug|info|information|warn|warning|error|fatal|panic)\]?)(?:\[\d+\])?(?:[: ]+|$)",
@@ -477,226 +477,22 @@ static PREFIX: LazyLock<Regex> = LazyLock::new(|| {
 });
 static LOGRUS: LazyLock<Regex> =
     LazyLock::new(|| regex(r#"^(?:time="[^"]+" )?level=(\w+) msg=("(?:[^"\\]|\\.)*"|\S+)(?: |$)"#));
-static URL: LazyLock<Regex> = LazyLock::new(|| {
-    regex(
-        r#"(?i)\b[a-z][a-z0-9+.-]*://[^\s<>"']+|\b(?:[a-z0-9-]+\.)+[a-z]{2,}(?::[0-9]+)?/[^\s<>"']+"#,
-    )
-});
-static SENSITIVE_FIELD: LazyLock<Regex> = LazyLock::new(|| {
-    regex(
-        r#"(?ix)
-    \b(?:pass(?:word|phrase|wd)?|user(?:[_. -]?(?:name|id))?|auth(?:orization)?|proxy[_. -]?authorization|bearer|
-      (?:access[_. -]?|refresh[_. -]?|subscription[_. -]?|api[_. -]?)token|credentials?|secrets?|
-      (?:private|public|pre[_. -]?shared|api|access|client|server|wireguard|preshared)[_. -]?key|
-      uuid|short[_. -]?id|pbk|sid|psk|hwid|x-hwid|cookie|set-cookie|cert(?:ificate)?|client[_. -]?id)
-      ["']?\s*(?:[:=]|\s+(?:is|was)\b) |
-    \b(?:authorization\s+|bearer\s+|basic\s+)[a-z0-9._~+/-]{4,}
-    "#,
-    )
-});
-static CONFIG: LazyLock<Regex> = LazyLock::new(|| {
-    regex(
-        r#"(?ix)[{] | ^\s*[}\[\]]\s*[,]?\s*$ |
-    ^\s*["'][\w-]+["']\s*: | ^\s*-\s*[\w-]+\s*: |
-    (?:^|\s)(?:outbounds?|inbounds?|proxies|proxy-groups|server_port|serverPort|streamSettings|realitySettings|settings|routing)\s*:
-    "#,
-    )
-});
-static OPAQUE: LazyLock<Regex> = LazyLock::new(|| {
-    regex(
-        r#"(?ix)\b[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}\b |
-    [\w+/.-]{24,}={0,2} | [^\s"'<>]+[?&\x23][a-z_][\w.-]*=[^\s"'<>]* |
-    \b[^\s:@]+:[^\s@]+@[^\s"'<>]+
-    "#,
-    )
-});
-
-#[derive(Default)]
-pub struct Redactor {
-    values: Option<Regex>,
-}
-
-impl Redactor {
-    pub fn config(config: &Value) -> Self {
-        fn sensitive(key: &str) -> bool {
-            let key = key.to_ascii_lowercase();
-            [
-                "password",
-                "passwd",
-                "username",
-                "secret",
-                "key",
-                "token",
-                "auth",
-                "credential",
-                "uuid",
-                "reality",
-                "obfs",
-                "cookie",
-                "cert",
-                "header",
-                "path",
-                "servername",
-                "server_name",
-                "fingerprint",
-                "encryption",
-            ]
-            .iter()
-            .any(|fragment| key.contains(fragment))
-                || matches!(
-                    key.as_str(),
-                    "user"
-                        | "pass"
-                        | "id"
-                        | "sid"
-                        | "pbk"
-                        | "psk"
-                        | "shortid"
-                        | "short-id"
-                        | "short_id"
-                        | "hwid"
-                        | "server"
-                        | "address"
-                        | "host"
-                        | "domain"
-                        | "domain_keyword"
-                )
-        }
-        fn collect(
-            value: &Value,
-            redact: bool,
-            candidates: &mut BTreeSet<String>,
-            left: &mut usize,
-        ) -> Option<()> {
-            match value {
-                Value::Object(object) => {
-                    for (key, value) in object {
-                        collect(value, redact || sensitive(key), candidates, left)?;
-                    }
-                }
-                Value::Array(values) => {
-                    for value in values {
-                        collect(value, redact, candidates, left)?;
-                    }
-                }
-                Value::String(value) if redact && !value.is_empty() => {
-                    *left = left.checked_sub(value.len())?;
-                    candidates.insert(value.clone());
-                    let escaped = serde_json::to_string(value).expect("string serializable");
-                    candidates.insert(escaped[1..escaped.len() - 1].to_owned());
-                    let encoded = percent_encoding::utf8_percent_encode(
-                        value,
-                        percent_encoding::NON_ALPHANUMERIC,
-                    )
-                    .to_string();
-                    if encoded.contains('%') {
-                        let mut lower = encoded.clone().into_bytes();
-                        for i in 0..lower.len() {
-                            if lower[i] == b'%' {
-                                lower[i + 1..i + 3].make_ascii_lowercase();
-                            }
-                        }
-                        candidates.insert(String::from_utf8(lower).expect("percent-encoded ASCII"));
-                    }
-                    candidates.insert(encoded);
-                }
-                _ => {}
-            }
-            Some(())
-        }
-        let mut candidates = BTreeSet::new();
-        let mut left = SECRET_INPUT_BUDGET;
-        if collect(config, false, &mut candidates, &mut left).is_none() {
-            return Self {
-                values: Some(regex(r".+")),
-            };
-        }
-        Self::from_values(candidates)
+fn message(redactor: &Redactor, line: &str) -> Option<(Severity, String)> {
+    let line = line.trim();
+    if line.is_empty() {
+        return None;
     }
-
-    fn from_values(values: BTreeSet<String>) -> Self {
-        let mut values: Vec<_> = values.into_iter().collect();
-        values.sort_by_key(|value| std::cmp::Reverse(value.len()));
-        // In unusually large native configs, suppress output if the expression cannot be
-        // compiled. There must never be a fallback which drops only the known-secret check.
-        let values = if values.iter().map(String::len).sum::<usize>() > 16_384 {
-            Some(regex(r".+"))
-        } else if values.is_empty() {
-            None
-        } else {
-            let pattern = values
-                .iter()
-                .map(|value| regex::escape(value))
-                .collect::<Vec<_>>()
-                .join("|");
-            Some(Regex::new(&pattern).unwrap_or_else(|_| regex(r".+")))
-        };
-        Self { values }
+    let (severity, message) = classify(line);
+    let mut message = redactor.text(message).into_owned();
+    if message.len() > MAX_LINE {
+        let end = (0..=MAX_LINE - 3)
+            .rev()
+            .find(|&index| message.is_char_boundary(index))
+            .unwrap_or(0);
+        message.truncate(end);
+        message.push('…');
     }
-
-    fn message(&self, line: &str) -> Option<(Severity, String)> {
-        let line = line.trim();
-        if line.is_empty() {
-            return None;
-        }
-        let (severity, message) = classify(line);
-        let message = if SENSITIVE_FIELD.is_match(message)
-            || CONFIG.is_match(message)
-            || message.contains("-----BEGIN ")
-            || message.contains("-----END ")
-        {
-            Cow::Borrowed("[redacted sensitive core output]")
-        } else {
-            redact_fragments(message, self.values.as_ref())
-        };
-        let mut message = message.into_owned();
-        if message.len() > MAX_LINE {
-            let end = (0..=MAX_LINE - 3)
-                .rev()
-                .find(|&index| message.is_char_boundary(index))
-                .unwrap_or(0);
-            message.truncate(end);
-            message.push('…');
-        }
-        Some((severity, message))
-    }
-}
-
-fn redact_fragments<'a>(message: &'a str, values: Option<&Regex>) -> Cow<'a, str> {
-    let patterns = [&*URL, &*OPAQUE].into_iter().chain(values);
-    let mut spans: Vec<_> = patterns
-        .flat_map(|pattern| pattern.find_iter(message).map(|piece| piece.range()))
-        .collect();
-    if spans.is_empty() {
-        return Cow::Borrowed(message);
-    }
-    spans.sort_unstable_by_key(|span| span.start);
-    let mut result = String::new();
-    let mut end = 0;
-    for span in spans {
-        if span.start >= end {
-            result.push_str(&message[end..span.start]);
-            result.push_str("[redacted]");
-        }
-        end = end.max(span.end);
-    }
-    result.push_str(&message[end..]);
-    Cow::Owned(result)
-}
-
-fn safe_character(ch: char) -> bool {
-    !ch.is_control()
-        && !matches!(ch,
-        '\u{00ad}' | '\u{061c}' | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{feff}')
-}
-
-fn clean_text(line: &str) -> Cow<'_, str> {
-    let stripped = ESCAPE.replace_all(line, "");
-    if stripped.chars().all(safe_character) {
-        stripped
-    } else {
-        Cow::Owned(stripped.chars().filter(|&ch| safe_character(ch)).collect())
-    }
+    Some((severity, message))
 }
 
 fn classify(line: &str) -> (Severity, &str) {
@@ -791,7 +587,7 @@ mod tests {
         ];
         for (line, severity, message) in cases {
             assert_eq!(
-                Redactor::default().message(&clean_text(line)),
+                super::message(&Redactor::default(), &clean_text(line)),
                 Some((severity, message.into()))
             );
         }
@@ -852,7 +648,7 @@ mod tests {
             ),
         ];
         for (line, expected) in tests {
-            let (_, message) = redactor.message(&clean_text(line)).unwrap();
+            let (_, message) = message(&redactor, &clean_text(line)).unwrap();
             assert_eq!(message, expected);
         }
     }
