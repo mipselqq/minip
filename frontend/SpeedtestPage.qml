@@ -1,6 +1,7 @@
 import QtQuick
 import QtQuick.Controls
 import QtQuick.Layouts
+import "MeasurementColors.js" as Colors
 
 ColumnLayout {
     id: page
@@ -24,7 +25,7 @@ ColumnLayout {
     readonly property var presented: foreground && visible && !pendingRequest ? status : null
     readonly property int settled: presented ? presented.confirmed + presented.failed : 0
     readonly property real minimumContentHeight: titleRow.implicitHeight
-        + (engaged ? coverageBar.implicitHeight + 4 * lineMetrics.height + 3 * spacing : 0)
+        + (engaged ? 4 * lineMetrics.height + 2 * spacing : 0)
 
     onOperationChanged: if (metricsView) metricsView.contentY = 0
 
@@ -168,9 +169,15 @@ ColumnLayout {
     }
 
     component Section: GroupBox {
+        id: section
         default property alias metrics: fields.data
         Layout.fillWidth: true
         Layout.alignment: Qt.AlignTop
+        background: Rectangle {
+            radius: 4
+            color: "transparent"
+            border.color: Colors.blend(section.palette.window, section.palette.windowText, 0.20)
+        }
         contentItem: ColumnLayout {
             id: fields
             spacing: 2
@@ -198,16 +205,6 @@ ColumnLayout {
             enabled: backend.ready && !page.cancelling
             onClicked: page.cancel()
         }
-    }
-
-    ProgressBar {
-        id: coverageBar
-        Layout.fillWidth: true
-        visible: page.engaged && page.foreground
-        indeterminate: visible && (!page.presented || page.total <= 0)
-        to: page.total || 1
-        value: page.settled
-        Accessible.name: qsTr("Profiles confirmed or failed")
     }
 
     DetailLabel {
