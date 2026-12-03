@@ -37,6 +37,9 @@ ApplicationWindow {
     property string menuGroup: ""
     property var importPreview: ({})
     property string problem: ""
+    property string notice: ""
+    property string removingSource: ""
+    property int removalRequest: 0
     readonly property alias operations: profiles.operations
     readonly property bool foreground: visible && visibility !== Window.Minimized && visibility !== Window.Hidden
     readonly property bool canUseTableShortcut: !(Overlay.overlay && Overlay.overlay.visible) && !archive.visible
@@ -94,12 +97,13 @@ ApplicationWindow {
         if (!loadedUi || !backend.ready) return
         const previous = backend.state.ui || {}
         const value = Object.assign({}, previous, {grouped: profileTable.grouped})
+        if (profiles.diagnosticsHeight > 0) value.diagnostics_height = profiles.diagnosticsHeight
         if (visibility === Window.Windowed || visibility === Window.Hidden || visibility === Window.Minimized) {
             value.width = width
             value.height = height
         }
         if (value.width !== previous.width || value.height !== previous.height
-                || value.grouped !== previous.grouped)
+                || value.grouped !== previous.grouped || value.diagnostics_height !== previous.diagnostics_height)
             backend.request("set_ui", {value: value})
     }
 
@@ -113,6 +117,28 @@ ApplicationWindow {
         return (backend.state.groups || []).find(item => item.id === id)
     }
 
+    function currentSource(id) {
+        return (backend.state.sources || []).find(item => item.id === id)
+    }
+
+    function confirmRemoval(id, label) {
+        const source = id ? currentSource(id) : null
+        if (!backend.ready || removingSource || !source) return
+        const group = currentGroup(source.group)
+        if (!group) return
+        removeDialog.sourceId = id
+        removeDialog.groupName = group.name
+        removeDialog.sourceName = label || source.label || ""
+        removeDialog.managed = group.managed_by === id
+        removeDialog.open()
+    }
+
+    function showNotice(message) {
+        backend.logNotice(message)
+        notice = message
+        noticeTimeout.restart()
+    }
+
     function paste(group) {
         if (!backend.ready) return
         const text = backend.clipboard()
@@ -123,7 +149,7 @@ ApplicationWindow {
         }
         const item = currentGroup(group)
         if (!item || item.managed_by) {
-            problem = qsTr("Select a manual group before pasting profiles or subscription URLs.")
+            showNotice(qsTr("Select a manual group before pasting profiles or subscription URLs."))
             return
         }
         backend.request("paste", {group: group, text: text})
@@ -186,6 +212,12 @@ ApplicationWindow {
         onTriggered: window.saveUi()
     }
 
+    Timer {
+        id: noticeTimeout
+        interval: 4000
+        onTriggered: window.notice = ""
+    }
+
     Connections {
         target: profileTable
         function onGroupedChanged() { if (window.loadedUi && window.foreground) rememberLayout.restart() }
@@ -209,12 +241,17 @@ ApplicationWindow {
         target: backend
         function onStateChanged() {
             window.acceptedSettings = null
+            if (window.removingSource && !window.currentSource(window.removingSource)) {
+                window.removingSource = ""
+                profiles.discardRemovedProfiles()
+            }
             if (window.loadedUi) return
             const ui = backend.state.ui || {}
             if (ui.width >= window.minimumWidth && ui.width <= Screen.width)
                 window.width = ui.width
             if (ui.height >= window.minimumHeight && ui.height <= Screen.height)
                 window.height = ui.height
+            profiles.diagnosticsHeight = ui.diagnostics_height > 0 ? ui.diagnostics_height : 0
             profileTable.grouped = !!ui.grouped
             profiles.restoreSelection(window.intent.selected)
             window.loadedUi = true
@@ -224,10 +261,16 @@ ApplicationWindow {
             window.settingsRequest = 0
             window.pendingSettings = null
             window.modeRequests = ({})
+            window.removalRequest = 0
+            window.removingSource = ""
             clipboardDialog.unavailable(message)
             operations.lost()
         }
         function onReply(id, command, ok, data, failure) {
+            if (id === window.removalRequest) {
+                window.removalRequest = 0
+                if (!ok) window.removingSource = ""
+            }
             if (command === "set_modes") {
                 for (const key of ["proxy", "tun"]) {
                     if (window.modeRequests[key]?.id === id) {
@@ -258,8 +301,8 @@ ApplicationWindow {
                                   : data.profile_links || (data.manual_profiles || []).filter(item => typeof item === "string")
                     if (entries && entries.length) {
                         backend.copy(entries.join("\n"))
-                        operations.recent = window.shareObject === "subscriptions"
-                            ? qsTr("Subscription URLs copied") : qsTr("Profile links copied")
+                        window.showNotice(window.shareObject === "subscriptions"
+                            ? qsTr("Subscription URLs copied") : qsTr("Profile links copied"))
                     } else {
                         window.problem = window.shareObject === "subscriptions"
                             ? qsTr("This group has no subscription URLs.")
@@ -281,10 +324,8 @@ ApplicationWindow {
                     desktop.notify(qsTr("Routing policy could not be applied"), window.problem)
                 return
             }
-            if (command === "import") {
+            if (command === "import")
                 window.loadedUi = false
-                operations.recent = qsTr("Application state imported")
-            }
             if (command === "select" || command === "set_ui" || command === "snapshot") return
             operations.acknowledged(command, data)
         }
@@ -439,9 +480,12 @@ ApplicationWindow {
                     profiles.trafficOpen = !profiles.trafficOpen
                     checked = Qt.binding(() => profiles.trafficOpen)
                 }
-                ToolTip.visible: hovered && (compact || attention || running > 0)
-                ToolTip.text: [label, window.problem || (attention ? desktop.status : "")]
-                              .filter(Boolean).join(" · ")
+                ToolTip.visible: hovered
+                ToolTip.text: [label, desktop.healthTip, desktop.explain(backend.connection.failure || {}),
+                               window.problem, window.notice,
+                               backend.connection.cleanup ? qsTr("Releasing previous sessions (%1)")
+                                   .arg(backend.connection.cleanup) : ""]
+                              .filter((text, index, list) => text && list.indexOf(text) === index).join("\n")
             }
             ToolbarAction {
                 objectName: "verifyButton"
@@ -568,8 +612,7 @@ ApplicationWindow {
         id: profiles
         objectName: "profiles"
         foreground: window.foreground
-        diagnostic: window.problem
-        onDismissDiagnostic: window.problem = ""
+        onDiagnosticsHeightChanged: if (window.loadedUi && window.foreground) rememberLayout.restart()
         onAuthorizeTun: backend.request("authorize_tun")
         anchors.fill: parent
         onActivation: profile => window.activate(profile)
@@ -585,6 +628,10 @@ ApplicationWindow {
         onGroupMenu: function(group) {
             window.menuGroup = group
             groupMenu.popup()
+        }
+        onRemoveGroupSubscription: function(group) {
+            if (window.canUseTableShortcut)
+                window.confirmRemoval(window.currentGroup(group)?.managed_by, "")
         }
     }
 
@@ -634,7 +681,7 @@ ApplicationWindow {
             text: qsTr("Subscription Sources…")
             visible: groupMenu.sources.length > 0
             enabled: backend.ready && visible
-            onTriggered: sourcesDialog.open()
+            onTriggered: sourcesDialog.edit(window.menuGroup)
         }
         MenuItem {
             text: groupMenu.sources.length === 1 ? qsTr("Copy Subscription URL") : qsTr("Copy Subscription URLs")
@@ -664,6 +711,13 @@ ApplicationWindow {
             text: qsTr("Create Manual Group…")
             enabled: backend.ready
             onTriggered: groupDialog.edit()
+        }
+        MenuItem {
+            text: qsTr("Remove Subscription…")
+            icon.name: "edit-delete"
+            visible: !!groupMenu.group?.managed_by
+            enabled: backend.ready && !window.removingSource
+            onTriggered: window.confirmRemoval(groupMenu.group?.managed_by, "")
         }
     }
 
@@ -821,19 +875,26 @@ ApplicationWindow {
 
     Dialog {
         id: sourcesDialog
+        objectName: "subscriptionSources"
         width: Math.min(520, window.width - 30)
         height: Math.min(360, implicitHeight, window.height - 30)
         anchors.centerIn: parent
         title: qsTr("Subscription Sources")
         modal: true
+        property string group: ""
+        function edit(id) {
+            group = id
+            open()
+        }
         standardButtons: Dialog.Close
         contentItem: PixelListView {
             id: sourceList
             implicitHeight: contentHeight
             readonly property int scrollbarGutter: contentHeight > height ? Math.ceil(sourceScroll.implicitWidth) : 0
             wheelStep: count ? contentHeight / count : 24
-            model: groupMenu.sources
+            model: (backend.state.sources || []).filter(source => source.group === sourcesDialog.group)
             clip: true
+            onCountChanged: if (!count && sourcesDialog.opened) sourcesDialog.close()
             ScrollBar.vertical: ScrollBar {
                 id: sourceScroll
                 policy: ScrollBar.AsNeeded
@@ -853,6 +914,7 @@ ApplicationWindow {
                         Layout.fillWidth: true
                         spacing: 2
                         Label {
+                            id: sourceTitle
                             Layout.fillWidth: true
                             textFormat: Text.PlainText
                             text: source.modelData.label || qsTr("Source %1").arg(source.index + 1)
@@ -875,6 +937,14 @@ ApplicationWindow {
                         text: qsTr("Refresh")
                         onClicked: backend.request("refresh", {source: source.modelData.id})
                     }
+                    Button {
+                        objectName: "removeSource"
+                        text: qsTr("Remove…")
+                        icon.name: "edit-delete"
+                        enabled: backend.ready && !window.removingSource
+                        visible: !window.currentGroup(sourcesDialog.group)?.managed_by
+                        onClicked: window.confirmRemoval(source.modelData.id, sourceTitle.text)
+                    }
                 }
                 ToolSeparator {
                     orientation: Qt.Horizontal
@@ -883,6 +953,51 @@ ApplicationWindow {
                     width: parent.width
                     visible: source.index + 1 < sourceList.count
                 }
+            }
+        }
+    }
+
+    Dialog {
+        id: removeDialog
+        objectName: "removeSubscription"
+        title: qsTr("Remove Subscription?")
+        width: Math.min(510, window.width - 30)
+        anchors.centerIn: parent
+        modal: true
+        standardButtons: Dialog.Cancel
+        property string sourceId: ""
+        property string groupName: ""
+        property string sourceName: ""
+        property bool managed: false
+        onClosed: sourceId = ""
+
+        function submit() {
+            if (!backend.ready || window.removingSource || !window.currentSource(sourceId)) return
+            window.removalRequest = backend.request("remove_source", {source: sourceId})
+            if (window.removalRequest) {
+                window.removingSource = sourceId
+                close()
+            }
+        }
+
+        contentItem: Label {
+            wrapMode: Text.Wrap
+            textFormat: Text.PlainText
+            text: (removeDialog.managed
+                ? qsTr("Remove “%1” and its profiles?").arg(removeDialog.groupName)
+                : qsTr("Remove “%1” and its profiles from “%2”? The manual group will be kept.")
+                    .arg(removeDialog.sourceName).arg(removeDialog.groupName))
+                + "\n\n" + qsTr("If a profile from this subscription is active, it will disconnect.")
+        }
+        footer: DialogButtonBox {
+            standardButtons: Dialog.Cancel
+            onRejected: removeDialog.close()
+            Button {
+                text: qsTr("Remove")
+                icon.name: "edit-delete"
+                DialogButtonBox.buttonRole: DialogButtonBox.DestructiveRole
+                enabled: backend.ready && !window.removingSource && !!window.currentSource(removeDialog.sourceId)
+                onClicked: removeDialog.submit()
             }
         }
     }

@@ -34,7 +34,8 @@ settings = dict(preferred_core="xray", deep_scan=False, autostart=False, auto_re
     identity=dict(preset="happ_linux", device_headers=True, model="Desktop", os="Linux", os_version="Linux",
     hwid="mock", http="auto", tls="auto"), speed_endpoint="https://example.invalid/test")
 profiles = [dict(id=f"p{i}", group="a" if i % 2 else "b", name=f"Sample {i}", protocol="vless",
-    adapter=dict(core="xray", reason="Configured preference"), rx=i*10, tx=i*50, missing=i%17==0) for i in range(int(os.environ.get("TEST_PROFILE_COUNT", "2500")))]
+    source=None if i % 2 else "src", adapter=dict(core="xray", reason="Configured preference"),
+    rx=i*10, tx=i*50, missing=i%17==0) for i in range(int(os.environ.get("TEST_PROFILE_COUNT", "2500")))]
 state = dict(revision=1, connection=conn, groups=groups, profiles=profiles,
     sources=[dict(id="src", group="b", automatic=True)], settings=settings,
     routing="proxy_all", rules=[dict(id="custom", name="Custom route", text="default direct\n")],
@@ -236,6 +237,27 @@ for line in sys.stdin:
         assert msg["groups"] == ["b", "a"]
         state["groups"] = sorted(groups, key=lambda group: msg["groups"].index(group["id"]))
         changed("groups")
+        reply(msg)
+    elif cmd == "test_manual_sources":
+        state["sources"] += [dict(id="manual-1", group="a", automatic=True),
+                             dict(id="manual-2", group="a", automatic=False)]
+        next(item for item in profiles if item["id"] == "p3")["source"] = "manual-1"
+        next(item for item in profiles if item["id"] == "p5")["source"] = "manual-2"
+        changed("sources")
+        reply(msg)
+    elif cmd == "remove_source":
+        source_id = msg["source"]
+        source = next(item for item in state["sources"] if item["id"] == source_id)
+        removed = {item["id"] for item in profiles if item["source"] == source_id}
+        profiles[:] = [item for item in profiles if item["id"] not in removed]
+        state["sources"].remove(source)
+        state["groups"] = [group for group in state["groups"] if group.get("managed_by") != source_id]
+        if conn.get("active", {}).get("profile") in removed:
+            disconnect()
+        if conn["intent"]["selected"] in removed:
+            conn["intent"]["selected"] = None
+        event("connection", connection=conn)
+        changed("sources")
         reply(msg)
     elif cmd == "preview_import":
         op(30, "reading_archive")

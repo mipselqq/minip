@@ -15,11 +15,9 @@ ColumnLayout {
     }
     property var finished: ({})
     property var cancelRequests: ({})
-    property string recent: ""
     property var rejections: []
     signal previewReady(var data)
     signal problem(string text)
-    signal settled(var operation)
 
     onForegroundChanged: if (foreground && rejections.length) rejectionDialog.open()
 
@@ -54,6 +52,7 @@ ColumnLayout {
         case "apply_routing": return qsTr("Change routing policy")
         case "refresh": return qsTr("Refresh subscription")
         case "add_subscription": return qsTr("Add subscription")
+        case "remove_source": return qsTr("Remove subscription")
         case "paste": return qsTr("Paste")
         case "preview_import": return qsTr("Preview archive")
         case "export": return qsTr("Export application state")
@@ -75,31 +74,17 @@ ColumnLayout {
             finished = done
             delete next[update.operation]
             running = next
-            const coverage = update.data && update.data.coverage
-            if (coverage) {
-                recent = qsTr("%1 of %2 profiles attempted · %3 confirmed%4")
-                     .arg(coverage.attempted).arg(coverage.total).arg(coverage.confirmed)
-                     .arg(coverage.stop ? " · " + phaseText(coverage.stop) : "")
-            }
             // The connection's live health already reports verification results.
             // A durable operation message would outlive the session's next check.
-            if (previous.phase === "verifying" || update.command === "verify") {
-                settled(update)
+            if (previous.phase === "verifying" || update.command === "verify")
                 return
-            }
             if (update.phase === "failed") {
-                if (!coverage) recent = ""
                 problem(qsTr("%1 · %2").arg(update.label || phaseText(previous.phase))
                       .arg(desktop.explain(update.failure || {}) || qsTr("Operation failed")))
             } else if (update.phase === "completed") {
                 if (update.data && update.data.token) previewReady(update.data)
                 reportRejections(update.data)
-                if (!coverage)
-                    recent = qsTr("%1 · Completed").arg(update.label || phaseText(previous.phase))
-            } else {
-                recent = qsTr("%1 · Cancelled").arg(update.label || phaseText(previous.phase))
             }
-            settled(update)
         } else {
             next[update.operation] = update
             running = next
@@ -141,19 +126,10 @@ ColumnLayout {
 
     function lost() {
         running = ({})
-        recent = ""
         cancelRequests = ({})
     }
 
     spacing: 0
-
-    Label {
-        Layout.fillWidth: true
-        text: pane.recent
-        textFormat: Text.PlainText
-        elide: Text.ElideRight
-        visible: text.length > 0
-    }
 
     ToolButton {
         id: cancelSize

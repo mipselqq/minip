@@ -10,8 +10,11 @@ Item {
     property alias trafficOpen: traffic.visible
     property alias trafficTab: traffic.currentTab
     property alias operations: traffic.operations
-    property alias diagnostic: traffic.diagnostic
-    signal dismissDiagnostic()
+    property int diagnosticsHeight: 0
+    readonly property real maximumDiagnosticsHeight: Math.max(0, height - headerStrip.height
+        - (filtersVisible ? filterStrip.height : 0) - diagnosticHandle.implicitHeight - 3 * rowHeight)
+    readonly property real minimumDiagnosticsHeight: Math.min(maximumDiagnosticsHeight,
+        Math.max(132, traffic.minimumContentHeight))
     signal authorizeTun()
     property string sidebarGroup: ""
     property string focusedGroup: ""
@@ -27,9 +30,9 @@ Item {
     readonly property int nameColumn: 3
     readonly property int cellPadding: 7
     readonly property var columns: [qsTr("No."), qsTr("Type"), qsTr("Core"), qsTr("Name"),
-                                    qsTr("Rx speed"), qsTr("Connection time"), qsTr("Site Rank"),
+                                    qsTr("Connection time"), qsTr("Rx speed"), qsTr("Site Rank"),
                                     qsTr("Rx traffic"), qsTr("Tx traffic")]
-    readonly property var widths: [56, 88, 85, 235, 105, 145, 86, 100, 100]
+    readonly property var widths: [56, 88, 85, 235, 145, 105, 86, 100, 100]
     readonly property int baseWidth: widths.reduce((total, width) => total + width, 0)
     readonly property int scrollbarGutter: table.contentHeight > table.height
                                              ? Math.ceil(tableScroll.implicitWidth) : 0
@@ -37,8 +40,20 @@ Item {
 
     signal rowMenu(string profile, var ids)
     signal groupMenu(string group)
+    signal removeGroupSubscription(string group)
     signal activation(string profile)
     signal focusedProfileChanged(string profile)
+
+    onGroupsChanged: {
+        if (sidebarGroup && !groups.some(group => group.id === sidebarGroup))
+            sidebarGroup = ""
+        if (focusedGroup && !groups.some(group => group.id === focusedGroup))
+            focusedGroup = ""
+    }
+
+    function clampDiagnosticsHeight(value) {
+        return Math.max(minimumDiagnosticsHeight, Math.min(maximumDiagnosticsHeight, value))
+    }
 
     function cellWidth(column) {
         return widths[column] + (column === 3 ? Math.max(0, table.width - scrollbarGutter - baseWidth) : 0)
@@ -79,6 +94,13 @@ Item {
         for (const id of ids)
             next[id] = true
         selected = next
+    }
+
+    function discardRemovedProfiles() {
+        const remaining = id => !!profileTable.profile(id).id
+        choose(Object.keys(selected).filter(remaining))
+        if (currentId && !remaining(currentId)) currentId = ""
+        if (rangeAnchor && !remaining(rangeAnchor)) rangeAnchor = ""
     }
 
     function focusProfile(id, group) {
@@ -188,18 +210,33 @@ Item {
 
     component GroupPointer: MouseArea {
         id: pointer
+        objectName: "groupDragArea"
         anchors.fill: parent
         acceptedButtons: Qt.LeftButton
         preventStealing: true
         required property string group
+        property Item focusTarget
         property point pressedAt
-        onPressed: mouse => { pressedAt = Qt.point(mouse.x, mouse.y) }
+        property bool draggingGroup: false
+        cursorShape: draggingGroup ? Qt.ClosedHandCursor : Qt.ArrowCursor
+        onPressed: mouse => {
+            pressedAt = Qt.point(mouse.x, mouse.y)
+            draggingGroup = false
+        }
+        onPositionChanged: mouse => {
+            if (pressed && Math.abs(mouse.y - pressedAt.y) > 8)
+                draggingGroup = true
+        }
         onReleased: mouse => {
+            draggingGroup = false
             if (Math.abs(mouse.y - pressedAt.y) > 8)
                 view.dropGroup(group, pointer, Qt.point(mouse.x, mouse.y))
-            else if (containsMouse)
+            else if (containsMouse) {
+                if (focusTarget) focusTarget.forceActiveFocus(Qt.MouseFocusReason)
                 view.groupClicked(group)
+            }
         }
+        onCanceled: draggingGroup = false
     }
 
     FontMetrics { id: tableMetrics; font: prototype.font }
@@ -230,7 +267,21 @@ Item {
     }
 
     SplitView {
+        id: panes
         anchors.fill: parent
+
+        handle: Rectangle {
+            id: sidebarHandle
+            objectName: "sidebarSplitter"
+            implicitWidth: 1
+            implicitHeight: panes.height
+            color: Colors.blend(prototype.palette.window, prototype.palette.windowText, 0.20)
+            containmentMask: Item {
+                x: -7
+                width: sidebarHandle.width + 14
+                height: sidebarHandle.height
+            }
+        }
 
         PixelListView {
             id: sidebar
@@ -253,6 +304,7 @@ Item {
                 id: groupItem
                 required property int index
                 required property var modelData
+                objectName: "sidebarGroupItem"
                 width: sidebar.width - sidebar.scrollbarGutter
                 height: sidebar.rowHeight
                 bottomPadding: topPadding
@@ -262,6 +314,10 @@ Item {
                 icon.name: modelData.managed_by ? "folder-download" : "folder"
                 onClicked: view.groupClicked(modelData.id)
                 Keys.onMenuPressed: view.groupMenu(modelData.id)
+                Keys.onDeletePressed: event => {
+                    if (!event.isAutoRepeat && event.modifiers === Qt.NoModifier && modelData.managed_by)
+                        view.removeGroupSubscription(modelData.id)
+                }
                 ToolTip.visible: hovered && groupLabel.truncated
                 ToolTip.text: text
                 contentItem: Label {
@@ -280,21 +336,25 @@ Item {
                     value: 0.24
                     when: !!groupItem.background && groupItem.highlighted && !groupItem.visualFocus
                 }
-                ToolSeparator {
-                    orientation: Qt.Horizontal
+                Rectangle {
+                    anchors.top: parent.top
                     anchors.bottom: parent.bottom
                     anchors.left: parent.left
                     anchors.right: parent.right
-                    anchors.leftMargin: groupItem.leftPadding
-                    anchors.rightMargin: groupItem.rightPadding
-                    verticalPadding: 0
-                    visible: groupItem.index + 1 < sidebar.count
+                    anchors.leftMargin: Math.max(2, groupItem.leftInset - 2)
+                    anchors.rightMargin: Math.max(2, groupItem.rightInset - 2)
+                    anchors.topMargin: Math.max(2, groupItem.topInset)
+                    anchors.bottomMargin: Math.max(2, groupItem.bottomInset)
+                    radius: Math.max(0, groupItem.leftInset - 2)
+                    color: "transparent"
+                    border.width: 1
+                    border.color: Colors.blend(groupItem.palette.window, groupItem.palette.windowText, 0.15)
                 }
                 TapHandler {
                     acceptedButtons: Qt.RightButton
                     onTapped: view.groupMenu(groupItem.modelData.id)
                 }
-                GroupPointer { group: groupItem.modelData.id }
+                GroupPointer { group: groupItem.modelData.id; focusTarget: groupItem }
             }
 
             TapHandler {
@@ -393,6 +453,7 @@ Item {
             }
 
             Rectangle {
+                id: filterStrip
                 objectName: "filterStrip"
                 Layout.fillWidth: true
                 visible: view.filtersVisible
@@ -594,8 +655,8 @@ Item {
                                          ? " · " + qsTr("Missing") : "")
                                     textFormat: Text.PlainText
                                     color: (row.highlighted && !row.hasTint) || (index !== 4 && index !== 5) ? row.foreground
-                                        : Colors.measurement(index === 4 ? row.rateValue : row.headersValue,
-                                                             index === 5, row.foreground, row.surface)
+                                        : Colors.measurement(index === 4 ? row.headersValue : row.rateValue,
+                                                             index === 4, row.foreground, row.surface)
                                     elide: Text.ElideRight
                                     verticalAlignment: Text.AlignVCenter
                                     horizontalAlignment: index === 0 || index >= 4 ? Text.AlignRight : Text.AlignLeft
@@ -611,13 +672,54 @@ Item {
                     text: qsTr("No matching profiles")
                 }
             }
+            MouseArea {
+                id: diagnosticHandle
+                objectName: "diagnosticsSplitter"
+                visible: traffic.visible
+                implicitHeight: 12
+                Layout.fillWidth: true
+                Layout.preferredHeight: implicitHeight
+                hoverEnabled: true
+                activeFocusOnTab: true
+                cursorShape: Qt.SizeVerCursor
+                Accessible.name: qsTr("Resize diagnostics")
+                property real pressY
+                property real startHeight
+                Keys.onUpPressed: view.diagnosticsHeight = Math.round(
+                    view.clampDiagnosticsHeight(traffic.height + view.rowHeight))
+                Keys.onDownPressed: view.diagnosticsHeight = Math.round(
+                    view.clampDiagnosticsHeight(traffic.height - view.rowHeight))
+                onPressed: mouse => {
+                    pressY = mapToItem(view, mouse.x, mouse.y).y
+                    startHeight = traffic.height
+                }
+                onPositionChanged: mouse => {
+                    if (pressed)
+                        view.diagnosticsHeight = Math.round(view.clampDiagnosticsHeight(
+                            startHeight + pressY - mapToItem(view, mouse.x, mouse.y).y))
+                }
+                Rectangle {
+                    anchors.verticalCenter: parent.verticalCenter
+                    width: parent.width
+                    height: 1
+                    color: Colors.blend(prototype.palette.window, prototype.palette.windowText, 0.20)
+                }
+                Rectangle {
+                    anchors.centerIn: parent
+                    width: 30
+                    height: 3
+                    radius: height / 2
+                    color: Colors.blend(prototype.palette.window, prototype.palette.windowText,
+                                         parent.containsMouse || parent.pressed || parent.activeFocus ? 0.45 : 0.28)
+                }
+            }
             ConnectionDrawer {
                 id: traffic
                 visible: false
                 Layout.fillWidth: true
-                Layout.preferredHeight: Math.min(290, Math.max(148, view.height * 0.43, minimumLogHeight))
+                Layout.preferredHeight: view.clampDiagnosticsHeight(view.diagnosticsHeight
+                    || Math.min(290, Math.max(148, view.height * 0.43)))
                 activeWindow: view.foreground
-                onDismissDiagnostic: view.dismissDiagnostic()
                 onAuthorizeTun: view.authorizeTun()
             }
         }

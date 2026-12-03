@@ -7,8 +7,6 @@ Pane {
     objectName: "connectionDrawer"
     property bool activeWindow: false
     property alias operations: operationsPane
-    property string diagnostic: ""
-    signal dismissDiagnostic()
     signal authorizeTun()
     readonly property var active: backend.connection.active || ({})
     readonly property var session: active.session
@@ -25,9 +23,11 @@ Pane {
     property var sample: ({})
     property string problem: ""
     readonly property bool wide: width >= 640
-    readonly property real minimumLogHeight: currentTab === 0 ? 0
-        : topPadding + bottomPadding + drawerLayout.spacing + tabRow.implicitHeight
-          + (currentTab === 1 ? coreEntries.implicitHeight : applicationEntries.implicitHeight)
+    readonly property real minimumContentHeight: topPadding + bottomPadding + drawerLayout.spacing
+        + tabRow.implicitHeight + (currentTab === 0
+            ? operationsPane.implicitHeight + 2 * connectionPage.spacing + connectionActions.implicitHeight
+                + connectionHeader.implicitHeight + 24
+            : currentTab === 1 ? coreEntries.implicitHeight : applicationEntries.implicitHeight)
 
     ListModel { id: connectionModel }
 
@@ -159,14 +159,7 @@ Pane {
     }
 
     padding: 5
-    background: Rectangle {
-        color: drawer.palette.window
-        ToolSeparator {
-            orientation: Qt.Horizontal
-            verticalPadding: 0
-            width: parent.width
-        }
-    }
+    background: Rectangle { color: drawer.palette.window }
 
     ColumnLayout {
         id: drawerLayout
@@ -202,33 +195,15 @@ Pane {
             currentIndex: tabs.currentIndex
 
             ColumnLayout {
+                id: connectionPage
                 spacing: 4
 
                 RowLayout {
+                    id: connectionActions
                     Layout.fillWidth: true
-                    Label {
-                        objectName: "connectionStatus"
-                        Layout.fillWidth: true
-                        text: {
-                            const cleanup = backend.connection.cleanup
-                            const failure = backend.connection.failure
-                            const detail = failure && backend.connection.phase === "active"
-                                ? desktop.explain(failure) : ""
-                            return desktop.status + (detail ? " · " + detail : "") + (cleanup
-                                ? qsTr(" · Releasing previous sessions (%1)").arg(cleanup) : "")
-                        }
-                        textFormat: Text.PlainText
-                        elide: Text.ElideRight
-                        ToolTip.visible: statusHover.hovered
-                        ToolTip.delay: 450
-                        ToolTip.text: {
-                            const actual = backend.connection.failure
-                            return actual && backend.connection.phase === "active"
-                                ? [desktop.healthTip, desktop.explain(actual)].filter(Boolean).join("\n")
-                                : desktop.healthTip
-                        }
-                        HoverHandler { id: statusHover }
-                    }
+                    visible: (backend.ready && backend.proxy !== "")
+                        || backend.connection.failure?.cause === "authorization_required"
+                    Item { Layout.fillWidth: true }
                     Label {
                         objectName: "listenerAddress"
                         visible: backend.ready && backend.proxy !== ""
@@ -243,32 +218,12 @@ Pane {
                     }
                 }
 
-                RowLayout {
-                    Layout.fillWidth: true
-                    visible: drawer.diagnostic !== ""
-                    Label {
-                        objectName: "connectionDiagnostic"
-                        Layout.fillWidth: true
-                        text: drawer.diagnostic
-                        textFormat: Text.PlainText
-                        wrapMode: Text.Wrap
-                        maximumLineCount: 2
-                        elide: Text.ElideRight
-                        ToolTip.visible: truncated && diagnosticHover.hovered
-                        ToolTip.text: text
-                        HoverHandler { id: diagnosticHover }
-                    }
-                    ToolButton {
-                        text: qsTr("Dismiss")
-                        onClicked: drawer.dismissDiagnostic()
-                    }
-                }
-
                 Operations {
                     id: operationsPane
                     objectName: "operations"
                     foreground: drawer.activeWindow
                     Layout.fillWidth: true
+                    visible: activeOperations.length > 0
                 }
 
                 RowLayout {

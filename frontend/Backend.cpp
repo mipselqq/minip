@@ -24,6 +24,7 @@ QString activityLabel(const QString &command)
         {"reorder_groups", QT_TRANSLATE_NOOP("Backend", "Reorder groups")},
         {"paste", QT_TRANSLATE_NOOP("Backend", "Import profiles and subscriptions")},
         {"add_subscription", QT_TRANSLATE_NOOP("Backend", "Add subscription")},
+        {"remove_source", QT_TRANSLATE_NOOP("Backend", "Remove subscription")},
         {"refresh", QT_TRANSLATE_NOOP("Backend", "Refresh subscription")},
         {"apply_routing", QT_TRANSLATE_NOOP("Backend", "Apply routing policy")},
         {"save_routing", QT_TRANSLATE_NOOP("Backend", "Save routing policy")},
@@ -436,6 +437,16 @@ void Backend::handle(const QJsonObject &message)
                 ? tr("Operation %1 · %2").arg(message.value("operation").toInteger()).arg(phase)
                 : tr("Operation %1 · %2 · %3").arg(message.value("operation").toInteger()).arg(phase, detail),
                 message.value("phase").toString() == "failed" ? "error" : "info");
+        }
+        const auto coverage = message.value("data").toObject().value("coverage").toObject();
+        if (!coverage.isEmpty()) {
+            QString stop = coverage.value("stop").toString();
+            stop.replace('_', ' ');
+            m_applicationLog.append(tr("%1 of %2 profiles attempted · %3 confirmed%4")
+                .arg(coverage.value("attempted").toInteger())
+                .arg(coverage.value("total").toInteger())
+                .arg(coverage.value("confirmed").toInteger())
+                .arg(stop.isEmpty() ? QString() : QStringLiteral(" · ") + stop));
         }
     } else if (name == "diagnostic") {
         m_applicationLog.append(failureText(message.value("failure").toObject().toVariantMap()), "error");

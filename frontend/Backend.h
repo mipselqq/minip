@@ -44,6 +44,7 @@ public:
     QString coreLogProblem() const { return m_coreLogProblem; }
     Q_INVOKABLE void setCoreLogsEnabled(bool enabled);
     Q_INVOKABLE void setApplicationLogVisible(bool visible) { m_applicationLog.setPresent(visible); }
+    Q_INVOKABLE void logNotice(const QString &text) { m_applicationLog.append(text); }
 
     Q_INVOKABLE int request(const QString &command, const QVariantMap &fields = {});
     Q_INVOKABLE void shutdown(bool restart);

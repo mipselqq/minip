@@ -47,7 +47,7 @@ signals:
     void scanProgress(qint64 operation, int reported, int total);
 
 private:
-    enum Column { Number, Type, Core, Name, Rate, Headers, Rank, Rx, Tx, ColumnCount };
+    enum Column { Number, Type, Core, Name, Headers, Rate, Rank, Rx, Tx, ColumnCount };
     struct Row {
         bool header = false;
         QString id;

@@ -42,6 +42,7 @@ private slots:
     void stdoutClosure();
     void backgroundWindow();
     void connectionModes();
+    void subscriptionRemoval();
     void benchmark();
 };
 
@@ -156,7 +157,7 @@ void GuiTest::essentialPaths()
     auto *advanced = window->findChild<QObject *>("advanced");
     auto *editor = window->findChild<QObject *>("routingEditor");
     auto *rejections = window->findChild<QObject *>("rejectionDialog");
-    auto *drawer = window->findChild<QObject *>("connectionDrawer");
+    auto *drawer = window->findChild<QQuickItem *>("connectionDrawer");
     auto *connectionRows = window->findChild<QObject *>("connectionRows");
     auto *coreRows = window->findChild<QObject *>("coreLogRows");
     auto *coreLevel = window->findChild<QObject *>("coreLogLevel");
@@ -234,16 +235,24 @@ void GuiTest::essentialPaths()
 
     auto *header = window->findChild<QQuickItem *>("headerStrip");
     QVERIFY(header);
-    const int latencyX = evaluate(view, "widths.slice(0, 5).reduce((x, _, column) => x + cellWidth(column), 0)")
+    const int latencyX = evaluate(view, "widths.slice(0, 4).reduce((x, _, column) => x + cellWidth(column), 0)")
         .toInt() + 10;
     const auto latencyHeader = header->mapToScene(QPointF(latencyX, header->height() / 2)).toPoint();
     QTest::mouseClick(window, Qt::LeftButton, Qt::NoModifier, latencyHeader);
-    QCOMPARE(profiles.sortColumn(), 5);
+    QCOMPARE(profiles.sortColumn(), 4);
     QCOMPARE(profiles.sortDirection(), 1);
+    QCOMPARE(profiles.keyAt(0), "p1");
+    QCOMPARE(profiles.keyAt(1), "p3");
     QTest::mouseClick(window, Qt::LeftButton, Qt::NoModifier, latencyHeader);
     QCOMPARE(profiles.sortDirection(), -1);
     QTest::mouseClick(window, Qt::LeftButton, Qt::NoModifier, latencyHeader);
     QCOMPARE(profiles.sortDirection(), 0);
+    QCOMPARE(cells("p1").at(4).toString(), "40.0 ms");
+    QCOMPARE(cells("p1").at(5).toString(), "100.00 Mbps");
+    profiles.filter(4, "40.0 ms");
+    profiles.filter(5, "100.00 Mbps");
+    QCOMPARE(profiles.matching(), QVariantList{"p1"});
+    profiles.clearFilters();
 
     for (const int column : {7, 8}) {
         QVERIFY(cells("p0").at(column).toString().isEmpty());
@@ -307,7 +316,8 @@ void GuiTest::essentialPaths()
 
     backend.copy("synthetic paste");
     evaluate(window, "paste('b')");
-    QVERIFY(window->property("problem").toString().contains("manual group"));
+    QVERIFY(window->property("notice").toString().contains("manual group"));
+    QVERIFY(window->property("problem").toString().isEmpty());
     evaluate(view, "groupClicked('a'); focusTable()");
     QCOMPARE(view->property("sidebarGroup").toString(), "a");
     QTest::keyClick(window, Qt::Key_V, Qt::ControlModifier);
@@ -338,15 +348,58 @@ void GuiTest::essentialPaths()
     auto *toolbar = window->findChild<QQuickItem *>("mainToolbar");
     auto *diagnostics = window->findChild<QQuickItem *>("diagnosticsButton");
     auto *verify = window->findChild<QQuickItem *>("verifyButton");
-    auto *status = window->findChild<QQuickItem *>("connectionStatus");
     auto *listener = window->findChild<QQuickItem *>("listenerAddress");
     auto *progress = window->findChild<QObject *>("operationProgress");
-    QVERIFY(toolbar && diagnostics && verify && status && listener && progress);
+    QVERIFY(toolbar && diagnostics && verify && listener && progress);
     const auto toolbarHeight = toolbar->height();
     auto click = [&](QQuickItem *button) {
         QTest::mouseClick(window, Qt::LeftButton, Qt::NoModifier, button->mapToScene(
             QPointF(button->width() / 2, button->height() / 2)).toPoint());
     };
+
+    auto *sidebarSplitter = window->findChild<QQuickItem *>("sidebarSplitter");
+    QVERIFY(sidebarSplitter);
+    auto drag = [&](const QPoint &start, const QPoint &end) {
+        QTest::mouseMove(window, start);
+        QTest::mousePress(window, Qt::LeftButton, Qt::NoModifier, start);
+        QTest::mouseMove(window, end);
+        QTest::mouseRelease(window, Qt::LeftButton, Qt::NoModifier, end);
+    };
+    const auto sidebarWidth = sidebar->width();
+    const QPoint sidebarGrab = sidebarSplitter->mapToScene(QPointF(-5, 80)).toPoint();
+    drag(sidebarGrab, sidebarGrab + QPoint(35, 0));
+    QTRY_VERIFY(sidebar->width() > sidebarWidth + 20);
+    const QPoint sidebarReset = sidebarSplitter->mapToScene(QPointF(0, 80)).toPoint();
+    drag(sidebarReset, sidebarReset - QPoint(qRound(sidebar->width() - sidebarWidth), 0));
+    QTRY_COMPARE(sidebar->width(), sidebarWidth);
+
+    click(diagnostics);
+    auto *splitter = window->findChild<QQuickItem *>("diagnosticsSplitter");
+    QVERIFY(splitter);
+    QTRY_VERIFY(splitter->isVisible());
+    QTRY_VERIFY(splitter->width() > 200 && splitter->y() > header->height());
+    const auto splitterStart = [&] { return splitter->mapToScene(QPointF(splitter->width() / 2, 2)).toPoint(); };
+    drag(splitterStart(), QPoint(splitterStart().x(), 25));
+    QTRY_VERIFY(qAbs(drawer->height() - view->property("maximumDiagnosticsHeight").toReal()) <= 1);
+    QVERIFY(table->height() >= evaluate(view, "3 * rowHeight").toReal() - 1);
+    const auto chosenHeight = view->property("diagnosticsHeight").toInt();
+    QVERIFY(chosenHeight > 0);
+    click(diagnostics);
+    QTRY_VERIFY(!splitter->isVisible());
+    click(diagnostics);
+    const int fullHeight = window->height();
+    window->setHeight(420);
+    QTRY_VERIFY(drawer->height() < chosenHeight);
+    QCOMPARE(view->property("diagnosticsHeight").toInt(), chosenHeight);
+    window->setHeight(fullHeight);
+    QTRY_VERIFY(qAbs(drawer->height() - chosenHeight) <= 1);
+    drag(splitterStart(), QPoint(splitterStart().x(), fullHeight - 4));
+    QTRY_VERIFY(qAbs(drawer->height() - view->property("minimumDiagnosticsHeight").toReal()) <= 1);
+    evaluate(window, "saveUi()");
+    QTRY_COMPARE(backend.state().value("ui").toMap().value("diagnostics_height").toInt(),
+                 view->property("diagnosticsHeight").toInt());
+    click(diagnostics);
+    evaluate(view, "diagnosticsHeight = 0");
 
     evaluate(table, "positionViewAtBeginning()");
     auto rowItem = [&](const QString &id) {
@@ -369,9 +422,8 @@ void GuiTest::essentialPaths()
     QCOMPARE(toolbar->height(), toolbarHeight);
     QTRY_COMPARE(cells("p1").at(2).toString(), "sing-box");
     // An unrelated user-facing error survives a failed check and its recovery.
-    evaluate(window, "paste('b')");
+    evaluate(window, "problem = 'Controlled unrelated operation error'");
     const auto unrelated = window->property("problem").toString();
-    QVERIFY(unrelated.contains("manual group"));
     backend.request("test_verified");
     QTRY_COMPARE(desktop.marker(), "connected");
     QTRY_VERIFY(verify->isEnabled());
@@ -420,8 +472,8 @@ void GuiTest::essentialPaths()
     QVERIFY(!drawer->property("visible").toBool());
     click(diagnostics);
     QTRY_COMPARE(connectionRows->property("count").toInt(), 2);
-    QVERIFY(status->isVisible());
-    QCOMPARE(status->property("text").toString(), "Connected");
+    QVERIFY(!drawer->findChild<QQuickItem *>("connectionStatus"));
+    QVERIFY(evaluate(diagnostics, "ToolTip.text").toString().contains("Connected"));
     QCOMPARE(listener->property("text").toString(), "Local proxy 127.0.0.1:10808");
     auto *proxyStats = drawer->findChild<QObject *>("proxySessionStats");
     QVERIFY(proxyStats);
@@ -521,11 +573,11 @@ void GuiTest::essentialPaths()
     QCOMPARE(window->property("problem").toString(), unrelated);
 
     profiles.setGrouped(true);
-    profiles.cycleSort(4);
+    profiles.cycleSort(5);
     evaluate(window, "menuProfiles = ['p1', 'p2']; requestScan(true)");
     QTRY_COMPARE(evaluate(operations, "running[25] && running[25].reported").toInt(), 1);
-    QCOMPARE(cells("p1").at(4).toString(), "100.00 Mbps");
-    QVERIFY(cells("p2").at(4).toString().startsWith("~"));
+    QCOMPARE(cells("p1").at(5).toString(), "100.00 Mbps");
+    QVERIFY(cells("p2").at(5).toString().startsWith("~"));
     QCOMPARE(profiles.keyAt(profiles.groupIndex("b") + 1), "p2");
     QVERIFY(!drawer->property("visible").toBool());
     QCOMPARE(diagnostics->property("running").toInt(), 1);
@@ -549,13 +601,24 @@ void GuiTest::essentialPaths()
     QTRY_COMPARE(evaluate(operations, "Object.keys(running).length").toInt(), 0);
     QCOMPARE(toolbar->height(), toolbarHeight);
     click(diagnostics);
-    QTRY_VERIFY(cells("p2").at(4).toString().isEmpty());
+    QTRY_VERIFY(cells("p2").at(5).toString().isEmpty());
     QCOMPARE(profiles.keyAt(profiles.groupIndex("b") + 1), "p0");
     profiles.setGrouped(false);
     backend.request("test_scan_failure");
     QTRY_VERIFY(window->property("problem").toString().contains("VPN core is missing"));
-    QVERIFY(cells("p2").at(4).toString().isEmpty());
-    QCOMPARE(cells("p1").at(4).toString(), "100.00 Mbps");
+    QVERIFY(cells("p2").at(5).toString().isEmpty());
+    QCOMPARE(cells("p1").at(5).toString(), "100.00 Mbps");
+    drawer->setProperty("currentTab", 2);
+    evaluate(view, "trafficOpen = true");
+    QTRY_VERIFY([&] {
+        for (int i = 0; i < backend.applicationLog()->rowCount(); ++i) {
+            const auto entry = backend.applicationLog()->index(i, 0).data(Qt::UserRole).toMap();
+            if (entry.value("message").toString().contains("0 of 2 profiles attempted · 0 confirmed"))
+                return true;
+        }
+        return false;
+    }());
+    evaluate(view, "trafficOpen = false");
 
     evaluate(window, "editSettings()");
     QTRY_VERIFY(advanced->property("opened").toBool());
@@ -603,6 +666,88 @@ void GuiTest::stdoutClosure()
     QTRY_COMPARE(backend.coreLog()->rowCount(), 2);
     backend.request("test_eof");
     QTRY_VERIFY_WITH_TIMEOUT(!backend.ready(), 500);
+}
+
+void GuiTest::subscriptionRemoval()
+{
+    Backend backend;
+    Desktop desktop(backend);
+    ProfileTable profiles(backend);
+    QQmlApplicationEngine engine;
+    engine.addImageProvider("status", new StatusIcon);
+    engine.rootContext()->setContextProperty("backend", &backend);
+    engine.rootContext()->setContextProperty("desktop", &desktop);
+    engine.rootContext()->setContextProperty("profileTable", &profiles);
+    engine.rootContext()->setContextProperty("startInTray", false);
+    engine.load(QUrl::fromLocalFile(QStringLiteral(APP_DIR "/Main.qml")));
+    auto *window = qobject_cast<QQuickWindow *>(engine.rootObjects().value(0));
+    QVERIFY(window);
+    auto *view = window->findChild<QObject *>("profiles");
+    auto *sidebar = window->findChild<QQuickItem *>("sidebar");
+    auto *dialog = window->findChild<QObject *>("removeSubscription");
+    auto *sources = window->findChild<QObject *>("subscriptionSources");
+    QVERIFY(view && sidebar && dialog && sources);
+    backend.start();
+    QTRY_COMPARE(sidebar->property("count").toInt(), 2);
+    QVERIFY(QTest::qWaitForWindowActive(window));
+    backend.request("connect", {{"profile", "p2"}, {"mode", "proxy"}});
+    QTRY_COMPARE(desktop.marker(), "checking");
+    evaluate(view, "restoreSelection('p1')");
+
+    auto center = [](QQuickItem *item) {
+        return item->mapToScene(QPointF(item->width() / 2, item->height() / 2)).toPoint();
+    };
+    auto *imported = qvariant_cast<QQuickItem *>(evaluate(sidebar, "itemAtIndex(1)"));
+    QVERIFY(imported);
+    QTest::mouseClick(window, Qt::LeftButton, Qt::NoModifier, center(imported));
+    QTRY_VERIFY(imported->hasActiveFocus());
+    QCOMPARE(view->property("sidebarGroup").toString(), "b");
+    evaluate(window, "menuGroup = 'a'");
+
+    evaluate(view, "showFilters()");
+    QTest::keyClick(window, Qt::Key_Delete);
+    QVERIFY(!dialog->property("visible").toBool());
+    evaluate(view, "hideFilters()");
+    imported->forceActiveFocus();
+    QTest::keyClick(window, Qt::Key_Delete);
+    QTRY_VERIFY(dialog->property("opened").toBool());
+    QCOMPARE(dialog->property("sourceId").toString(), "src");
+    QTest::keyClick(window, Qt::Key_Escape);
+    QTRY_VERIFY(!dialog->property("visible").toBool());
+    QCOMPARE(sidebar->property("count").toInt(), 2);
+    imported->forceActiveFocus();
+    QTest::keyClick(window, Qt::Key_Delete);
+    QTRY_VERIFY(dialog->property("opened").toBool());
+    evaluate(dialog, "submit()");
+    QTRY_COMPARE(sidebar->property("count").toInt(), 1);
+    QTRY_VERIFY(view->property("sidebarGroup").toString().isEmpty());
+    QCOMPARE(view->property("currentId").toString(), "p1");
+    QVERIFY(profiles.profile("p2").isEmpty());
+    QCOMPARE(backend.connection().value("phase").toString(), "disconnected");
+
+    backend.request("test_manual_sources");
+    QTRY_COMPARE(backend.state().value("sources").toList().size(), 2);
+    evaluate(sources, "edit('a')");
+    QTRY_VERIFY(sources->property("opened").toBool());
+    QQuickItem *source = nullptr;
+    QTRY_VERIFY((source = qvariant_cast<QQuickItem *>(evaluate(sources, "contentItem.itemAtIndex(0)"))));
+    auto *remove = source->findChild<QQuickItem *>("removeSource");
+    QVERIFY(remove && remove->isVisible());
+    QTRY_VERIFY(remove->width() > 0 && source->width() > 200
+                && center(remove).x() < window->width());
+    QTest::mouseClick(window, Qt::LeftButton, Qt::NoModifier, center(remove));
+    QTRY_VERIFY(dialog->property("opened").toBool());
+    QCOMPARE(dialog->property("sourceId").toString(), "manual-1");
+    evaluate(dialog, "submit()");
+    QTRY_COMPARE(backend.state().value("sources").toList().size(), 1);
+    QCOMPARE(sidebar->property("count").toInt(), 1);
+    QTRY_VERIFY(profiles.profile("p3").isEmpty());
+    QVERIFY(!profiles.profile("p5").isEmpty());
+    QCOMPARE(evaluate(sources, "contentItem.count").toInt(), 1);
+
+    QSignalSpy stopped(&backend, &Backend::stopped);
+    backend.shutdown(false);
+    QTRY_COMPARE(stopped.count(), 1);
 }
 
 
@@ -747,7 +892,7 @@ void GuiTest::benchmark()
     panel = window->screen();
     backend.start();
     QTRY_COMPARE(profiles.rowCount(), qEnvironmentVariableIntValue("TEST_PROFILE_COUNT"));
-    profiles.cycleSort(4);
+    profiles.cycleSort(5);
     QTest::qWait(500);
 
     using Clock = std::chrono::steady_clock;

@@ -395,7 +395,7 @@ ProfileTable::Row ProfileTable::makeRow(const QVariantMap &item, int number) con
     if (row.measurementTip.isEmpty() && rate.isNull() && headers.isNull())
         row.measurementTip = tr("No measurement on this network");
     row.values = {number, item.value("protocol"), coreName(core), item.value("name"),
-                  rate, headers, place, item.value("rx"), item.value("tx")};
+                  headers, rate, place, item.value("rx"), item.value("tx")};
     if (running) {
         row.values[Rx] = addTraffic(row.values[Rx], active.value("rx"));
         row.values[Tx] = addTraffic(row.values[Tx], active.value("tx"));
@@ -403,8 +403,8 @@ ProfileTable::Row ProfileTable::makeRow(const QVariantMap &item, int number) con
     const bool provisional = outcome == "screening" && !progress.isEmpty() && rank.isEmpty();
     const QString prefix = provisional && !rate.isNull() ? "~" : "";
     row.cells = {QString::number(number), row.values[Type], row.values[Core], row.values[Name],
-                 prefix + displayNumber(rate, 2, tr(" Mbps")),
                  prefix + displayNumber(headers, 1, tr(" ms")),
+                 prefix + displayNumber(rate, 2, tr(" Mbps")),
                  displayRank(place), displayBytes(row.values[Rx], true), displayBytes(row.values[Tx], true)};
     if (!estimate.isNull())
         row.estimate = tr("Estimated page load: %1 ms").arg(displayNumber(estimate, 0));
