@@ -4,23 +4,30 @@ use crate::{
     failure::{Cause, Failure, Scope, Stage},
     http,
     profile::Profile,
-    runtime::{LISTENER_CHECK_LIMIT, LISTENER_READINESS_LIMIT, Runner, Session},
+    runtime::{LISTENER_CHECK_LIMIT, LISTENER_READINESS_LIMIT, ProbeSession, Runner, Session},
     state::{Id, Measurement, ScanCoverage, https_url},
 };
 use serde::Serialize;
 use std::{
     cmp::Ordering,
-    collections::{HashMap, HashSet, VecDeque},
+    collections::{BTreeMap, HashMap, HashSet, VecDeque},
     sync::{
         Arc, Mutex,
         atomic::{AtomicU64, Ordering::Relaxed},
     },
     time::Duration,
 };
-use tokio::{sync::mpsc, time::Instant};
+use tokio::{
+    sync::{OwnedMutexGuard, mpsc, watch},
+    task::JoinSet,
+    time::Instant,
+};
 
 const HEADER_BUDGET: Duration = Duration::from_secs(8);
 const FAST_HEADER_BUDGET: Duration = Duration::from_millis(1500);
+const PROBE_BYTES: u64 = 1;
+const PROBE_BODY_LIMIT: Duration = Duration::from_secs(2);
+const MAX_PROBE_WINDOW: usize = 512;
 const FAST_HEADER_FLOOR: Duration = Duration::from_millis(650);
 const FAST_BODY_FLOOR: Duration = Duration::from_secs(2);
 const HEADER_MARGIN_US: u64 = 250_000;
@@ -91,6 +98,7 @@ pub struct Plan {
     pub interface: Option<String>,
     pub endpoint: String,
     pub with_deadlines: bool,
+    pub metered: bool,
     pub telemetry: Arc<ScanTelemetry>,
 }
 
@@ -154,6 +162,11 @@ pub struct ScanCounters {
     pub confirmed: usize,
     pub failed: usize,
     pub fall_short_skipped: usize,
+    pub probe_window: usize,
+    pub probe_peak: usize,
+    pub probe_started: usize,
+    pub probe_finished: usize,
+    pub probe_valid: usize,
     pub download_requests: u64,
     pub retries: u64,
     pub payload_bytes: u64,
@@ -167,14 +180,38 @@ pub struct ScanCounters {
 pub struct ScanTelemetry {
     counters: Mutex<ScanCounters>,
     payload_bytes: AtomicU64,
-    header_ms: AtomicU64,
+    active_header_limits: Mutex<BTreeMap<u64, usize>>,
+    fast_headers: watch::Sender<Duration>,
 }
 
-struct HeaderLimit<'a>(&'a AtomicU64);
+struct HeaderLimit<'a> {
+    limits: &'a Mutex<BTreeMap<u64, usize>>,
+    ms: u64,
+}
+
+impl HeaderLimit<'_> {
+    fn remove(limits: &mut BTreeMap<u64, usize>, ms: u64) {
+        let count = limits.get_mut(&ms).expect("registered header limit");
+        *count -= 1;
+        if *count == 0 {
+            limits.remove(&ms);
+        }
+    }
+
+    fn set(&mut self, budget: Duration) {
+        let ms = budget.as_millis() as u64;
+        if ms != self.ms {
+            let mut limits = self.limits.lock().unwrap();
+            Self::remove(&mut limits, self.ms);
+            *limits.entry(ms).or_default() += 1;
+            self.ms = ms;
+        }
+    }
+}
 
 impl Drop for HeaderLimit<'_> {
     fn drop(&mut self) {
-        self.0.store(0, Relaxed);
+        Self::remove(&mut self.limits.lock().unwrap(), self.ms);
     }
 }
 
@@ -188,6 +225,11 @@ impl ScanTelemetry {
                 confirmed: 0,
                 failed: 0,
                 fall_short_skipped: 0,
+                probe_window: 0,
+                probe_peak: 0,
+                probe_started: 0,
+                probe_finished: 0,
+                probe_valid: 0,
                 download_requests: 0,
                 retries: 0,
                 payload_bytes: 0,
@@ -198,7 +240,8 @@ impl ScanTelemetry {
                 max_header_ms: None,
             }),
             payload_bytes: AtomicU64::default(),
-            header_ms: AtomicU64::default(),
+            active_header_limits: Mutex::default(),
+            fast_headers: watch::Sender::new(FAST_HEADER_BUDGET),
         })
     }
 
@@ -208,16 +251,155 @@ impl ScanTelemetry {
 
     pub fn counters(&self) -> ScanCounters {
         let mut counters = *self.counters.lock().unwrap();
-        let header_ms = self.header_ms.load(Relaxed);
-        counters.min_header_ms = (header_ms != 0).then_some(header_ms);
-        counters.max_header_ms = counters.min_header_ms;
+        let limits = self.active_header_limits.lock().unwrap();
+        counters.min_header_ms = limits.first_key_value().map(|(&ms, _)| ms);
+        counters.max_header_ms = limits.last_key_value().map(|(&ms, _)| ms);
         counters.payload_bytes = self.payload_bytes.load(Relaxed);
         counters
     }
 
+    fn note_headers(&self, headers_us: u64) {
+        let limit = Duration::from_micros(
+            headers_us
+                .saturating_mul(4)
+                .saturating_add(HEADER_MARGIN_US),
+        )
+        .clamp(FAST_HEADER_FLOOR, FAST_HEADER_BUDGET);
+        self.fast_headers.send_if_modified(|current| {
+            if limit < *current {
+                *current = limit;
+                true
+            } else {
+                false
+            }
+        });
+    }
+
+    async fn wait_headers<T>(
+        &self,
+        budget: Duration,
+        adaptive: bool,
+        response: impl Future<Output = Result<T, Failure>>,
+    ) -> Result<T, Failure> {
+        let mut reported = self.track_header_limit(budget);
+        if !adaptive {
+            return response.await;
+        }
+        let started = Instant::now();
+        let mut updates = self.fast_headers.subscribe();
+        tokio::pin!(response);
+        loop {
+            let limit = budget.min(*updates.borrow_and_update());
+            reported.set(limit);
+            tokio::select! {
+                biased;
+                _ = tokio::time::sleep_until(started + limit), if limit < budget => {
+                    return Err(Failure::new(Scope::Profile,Stage::GetHeaders,Cause::AdaptiveLimit,"Fall Short header limit expired"));
+                }
+                _ = updates.changed() => {}
+                result = &mut response => return result,
+            }
+        }
+    }
+
     fn track_header_limit(&self, budget: Duration) -> HeaderLimit<'_> {
-        self.header_ms.store(budget.as_millis() as u64, Relaxed);
-        HeaderLimit(&self.header_ms)
+        let ms = budget.as_millis() as u64;
+        *self
+            .active_header_limits
+            .lock()
+            .unwrap()
+            .entry(ms)
+            .or_default() += 1;
+        HeaderLimit {
+            limits: &self.active_header_limits,
+            ms,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct ProbeCapacity {
+    parallel: usize,
+    listeners: usize,
+}
+
+impl ProbeCapacity {
+    fn new(metered: bool) -> Self {
+        use nix::sys::resource::{Resource, getrlimit};
+
+        let available = getrlimit(Resource::RLIMIT_NOFILE)
+            .map_or(1024, |(soft, _)| soft.saturating_sub(64))
+            .min(3072) as usize;
+        let parallel = (if metered { 64 } else { MAX_PROBE_WINDOW }).min((available / 4).max(1));
+        // The core with the most candidates needs one listener per profile,
+        // plus two TCP sockets per in-flight probe.
+        let listeners =
+            (if metered { 256 } else { 2048 }).min(available.saturating_sub(2 * parallel).max(1));
+        Self {
+            parallel,
+            listeners,
+        }
+    }
+}
+
+struct ProbeWindow {
+    width: usize,
+    floor: usize,
+    cap: usize,
+    previous: Option<(usize, f64)>,
+    best_headers: Option<u64>,
+    hold: usize,
+}
+
+impl ProbeWindow {
+    fn new(metered: bool, cap: usize) -> Self {
+        let floor = (if metered { 8 } else { 32 }).min(cap);
+        Self {
+            width: floor,
+            floor,
+            cap,
+            previous: None,
+            best_headers: None,
+            hold: 0,
+        }
+    }
+
+    fn observe(&mut self, completed: usize, valid: usize, elapsed: Duration) {
+        if completed < self.width {
+            return;
+        }
+        if self.hold != 0 {
+            self.hold -= 1;
+            return;
+        }
+        let rate = valid as f64 / elapsed.as_secs_f64().max(0.001);
+        if let Some((previous_width, previous_rate)) = self.previous
+            && previous_rate > 0.0
+            && rate
+                < previous_rate
+                    * if self.width > previous_width {
+                        1.10
+                    } else {
+                        0.70
+                    }
+        {
+            self.width = if self.width > previous_width {
+                previous_width
+            } else {
+                (self.width / 2).max(self.floor)
+            };
+            self.previous = None;
+            self.hold = 2;
+        } else {
+            self.previous = Some((self.width, rate));
+            let growth_limit = self.best_headers.map_or(self.cap, |headers| {
+                // Add work at the observed completion rate to limit queueing
+                // on a slow link while leaving space for long round trips.
+                let horizon = (2.0 * headers as f64 / 1e6).max(0.30);
+                ((rate * horizon).ceil() as usize).max(self.width)
+            });
+            self.width = (4 * self.width).min(growth_limit).min(self.cap);
+        }
     }
 }
 
@@ -271,49 +453,105 @@ impl RequestLimits {
 }
 
 trait ProbeIo: Clone + Send + Sync + 'static {
-    type Session: Send + Sync;
+    type Probes: Send + Sync + 'static;
 
     fn require(&self, _: &Plan, _: Core) -> Result<(), Failure> {
         Ok(())
     }
 
-    fn start(
+    fn start_probes(
         &self,
         plan: &Plan,
-        candidate: &Candidate,
-    ) -> impl Future<Output = Result<Self::Session, Failure>> + Send;
+        core: Core,
+        candidates: &[Candidate],
+    ) -> impl Future<Output = Result<Self::Probes, Failure>> + Send;
+
+    fn probe(
+        &self,
+        plan: &Plan,
+        group: &Self::Probes,
+        index: usize,
+        limits: RequestLimits,
+    ) -> impl Future<Output = Result<u64, Failure>> + Send;
 
     fn request(
         &self,
         plan: &Plan,
-        session: &Self::Session,
+        group: &Self::Probes,
+        index: usize,
         bytes: u64,
         limits: RequestLimits,
     ) -> impl Future<Output = Result<(Duration, Duration), Failure>> + Send;
 }
 
-#[derive(Clone, Copy)]
-struct NetworkIo;
+#[derive(Clone)]
+struct NetworkIo {
+    lease: Arc<OwnedMutexGuard<()>>,
+}
 
 impl ProbeIo for NetworkIo {
-    type Session = Session;
+    type Probes = ProbeSession;
 
     fn require(&self, plan: &Plan, core: Core) -> Result<(), Failure> {
         plan.runner.require(core).map(|_| ())
     }
 
-    async fn start(&self, plan: &Plan, candidate: &Candidate) -> Result<Session, Failure> {
-        start_test(plan, candidate).await
+    async fn start_probes(
+        &self,
+        plan: &Plan,
+        core: Core,
+        candidates: &[Candidate],
+    ) -> Result<ProbeSession, Failure> {
+        let profiles: Vec<_> = candidates
+            .iter()
+            .map(|candidate| &candidate.profile)
+            .collect();
+        plan.runner
+            .start_probes(
+                core,
+                &profiles,
+                plan.interface.as_deref(),
+                core_log::Context {
+                    source: Source::Test,
+                    session: None,
+                    operation: Some(plan.operation),
+                    profile: candidates
+                        .first()
+                        .filter(|_| candidates.len() == 1)
+                        .map(|candidate| candidate.id.clone()),
+                },
+                self.lease.clone(),
+            )
+            .await
+    }
+
+    async fn probe(
+        &self,
+        plan: &Plan,
+        group: &ProbeSession,
+        index: usize,
+        limits: RequestLimits,
+    ) -> Result<u64, Failure> {
+        let (headers, _) = request(
+            plan,
+            &group.session,
+            group.gateways[index],
+            PROBE_BYTES,
+            limits,
+        )
+        .await?;
+        Ok(http::micros(headers))
     }
 
     async fn request(
         &self,
         plan: &Plan,
-        session: &Session,
+        group: &ProbeSession,
+        index: usize,
         bytes: u64,
         limits: RequestLimits,
     ) -> Result<(Duration, Duration), Failure> {
-        request(plan, session, bytes, limits).await
+        request(plan, &group.session, group.gateways[index], bytes, limits).await
     }
 }
 
@@ -322,7 +560,8 @@ pub async fn scan(
     candidates: Vec<Candidate>,
     progress: mpsc::Sender<Progress>,
 ) -> ResultSet {
-    scan_with(plan, candidates, progress, NetworkIo).await
+    let lease = plan.runner.test_lease().await;
+    scan_with(plan, candidates, progress, NetworkIo { lease }).await
 }
 
 async fn scan_with<I: ProbeIo>(
@@ -339,7 +578,6 @@ async fn scan_with<I: ProbeIo>(
         samples: Vec::new(),
         finalists: HashMap::new(),
         attempted: HashSet::new(),
-        best_headers_us: None,
         best_body_us_per_mb: None,
         fall_short_skipped: 0,
     };
@@ -392,7 +630,6 @@ struct Run<I> {
     samples: Vec<Measurement>,
     finalists: HashMap<Id, Candidate>,
     attempted: HashSet<Id>,
-    best_headers_us: Option<u64>,
     best_body_us_per_mb: Option<u64>,
     fall_short_skipped: usize,
 }
@@ -437,34 +674,179 @@ impl<I: ProbeIo> Run<I> {
     }
 
     async fn execute(&mut self, queue: VecDeque<Candidate>) -> Result<(), Failure> {
-        if self.plan.with_deadlines {
-            self.best_headers_us = queue
+        if self.plan.with_deadlines
+            && let Some(headers) = queue
                 .iter()
                 .filter_map(|candidate| candidate.history.as_ref().map(|sample| sample.headers_us))
-                .filter(|&headers| headers != 0)
-                .min();
-            for candidate in queue {
-                self.fall_short_download(&candidate).await?;
+                .filter(|&value| value != 0)
+                .min()
+        {
+            self.plan.telemetry.note_headers(headers);
+        }
+        let capacity = ProbeCapacity::new(self.plan.metered);
+        let (mut downloads, pool) = self.discover(queue, capacity).await?;
+        self.plan
+            .telemetry
+            .update(|counts| counts.phase = "download");
+        while !downloads.is_empty() {
+            let count = capacity.listeners.min(downloads.len());
+            let batch: Vec<_> = downloads.drain(..count).collect();
+            let staged;
+            let routes = if let Some(pool) = &pool {
+                pool
+            } else {
+                staged = self
+                    .stage_probe_pool(batch.iter().cloned())
+                    .await?
+                    .into_iter()
+                    .map(PendingProbe::into_route)
+                    .collect();
+                &staged
+            };
+            for candidate in batch {
+                let route = &routes[&candidate.id];
+                if self.plan.with_deadlines {
+                    self.fall_short_download(&candidate, route).await?;
+                } else {
+                    self.measure_profile(candidate, route).await?;
+                }
             }
-        } else {
-            for candidate in queue {
-                self.measure_profile(candidate).await?;
-            }
-            self.repeat_close_finalists().await?;
+        }
+        if !self.plan.with_deadlines {
+            self.repeat_close_finalists(pool.as_ref()).await?;
         }
         Ok(())
     }
 
-    fn header_limit(&self) -> Duration {
-        self.best_headers_us.map_or(FAST_HEADER_BUDGET, |best| {
-            Duration::from_micros(best.saturating_mul(4).saturating_add(HEADER_MARGIN_US))
-                .clamp(FAST_HEADER_FLOOR, FAST_HEADER_BUDGET)
-        })
+    async fn discover(
+        &mut self,
+        mut pending: VecDeque<Candidate>,
+        capacity: ProbeCapacity,
+    ) -> Result<(VecDeque<Candidate>, Option<ProbeRoutes<I::Probes>>), Failure> {
+        let mut window = ProbeWindow::new(self.plan.metered, capacity.parallel);
+        let mut ready = Vec::new();
+        let mut fallback = Vec::new();
+        let keep_pool = pending.len() <= capacity.listeners;
+        let mut routes = None;
+        let mut sequence = 0;
+        while !pending.is_empty() {
+            let count = capacity.listeners.min(pending.len());
+            self.plan.telemetry.update(|counts| {
+                counts.phase = "probing";
+                counts.body_ms = PROBE_BODY_LIMIT.as_millis() as u64;
+                counts.probe_window = window.width;
+            });
+            let work = self.stage_probe_pool(pending.drain(..count)).await?;
+            if keep_pool {
+                routes = Some(
+                    work.iter()
+                        .map(|probe| (probe.candidate.id.clone(), probe.route.clone()))
+                        .collect(),
+                );
+            }
+            let mut work = work.into_iter();
+            let mut tasks = JoinSet::new();
+            let mut started = Instant::now();
+            let (mut completed, mut valid) = (0, 0);
+            loop {
+                while tasks.len() < window.width
+                    && let Some(probe) = work.next()
+                {
+                    self.attempted.insert(probe.candidate.id.clone());
+                    self.plan.telemetry.update(|counts| {
+                        counts.probe_started += 1;
+                        counts.probe_peak = counts.probe_peak.max(tasks.len() + 1);
+                        counts.attempted = self.attempted.len();
+                    });
+                    tasks.spawn(probe.run(self.plan.clone(), self.io.clone()));
+                }
+                let Some(result) = tasks.join_next().await else {
+                    break;
+                };
+                let (ordinal, candidate, result) = result.map_err(|_| probe_worker_failure())?;
+                let ordinal = ordinal + sequence;
+                completed += 1;
+                self.plan
+                    .telemetry
+                    .update(|counts| counts.probe_finished += 1);
+                match result {
+                    Ok(headers) => {
+                        valid += 1;
+                        window.best_headers = min_measurement(window.best_headers, headers);
+                        self.plan.telemetry.update(|counts| counts.probe_valid += 1);
+                        ready.push((headers, ordinal, candidate));
+                    }
+                    Err(failure) if failure.scope == Scope::Profile => {
+                        if self.plan.with_deadlines && failure.cause == Cause::AdaptiveLimit {
+                            self.skip_fall_short(&candidate, failure.stage).await;
+                        } else {
+                            fallback.push((ordinal, candidate));
+                        }
+                    }
+                    Err(failure) => return Err(failure),
+                }
+                if completed >= window.width {
+                    window.observe(completed, valid, started.elapsed());
+                    self.plan
+                        .telemetry
+                        .update(|counts| counts.probe_window = window.width);
+                    started = Instant::now();
+                    (completed, valid) = (0, 0);
+                }
+            }
+            sequence += count;
+        }
+        ready.sort_unstable_by_key(|(headers, ordinal, _)| (*headers, *ordinal));
+        fallback.sort_unstable_by_key(|(ordinal, _)| *ordinal);
+        let downloads = ready
+            .into_iter()
+            .map(|(_, _, candidate)| candidate)
+            .chain(fallback.into_iter().map(|(_, candidate)| candidate))
+            .collect();
+        Ok((downloads, routes))
     }
 
-    async fn fall_short_download(&mut self, candidate: &Candidate) -> Result<(), Failure> {
+    async fn stage_probe_pool(
+        &self,
+        candidates: impl IntoIterator<Item = Candidate>,
+    ) -> Result<Vec<PendingProbe<I::Probes>>, Failure> {
+        let mut groups = HashMap::<_, Vec<_>>::new();
+        for (ordinal, candidate) in candidates.into_iter().enumerate() {
+            groups
+                .entry(candidate.core)
+                .or_default()
+                .push((ordinal, candidate));
+        }
+        let mut probes = Vec::new();
+        // Wait for the core to bind its listeners before reserving another
+        // group's ports so concurrent launches cannot claim the same port.
+        for core in Core::ALL {
+            if let Some(group) = groups.remove(&core) {
+                let (ordinals, candidates): (Vec<_>, Vec<_>) = group.into_iter().unzip();
+                let session = Arc::new(self.io.start_probes(&self.plan, core, &candidates).await?);
+                probes.extend(ordinals.into_iter().zip(candidates).enumerate().map(
+                    |(index, (ordinal, candidate))| PendingProbe {
+                        ordinal,
+                        candidate,
+                        route: ProbeRoute {
+                            index,
+                            session: session.clone(),
+                        },
+                    },
+                ));
+            }
+        }
+        probes.sort_unstable_by_key(|probe| probe.ordinal);
+        Ok(probes)
+    }
+
+    async fn fall_short_download(
+        &mut self,
+        candidate: &Candidate,
+        route: &ProbeRoute<I::Probes>,
+    ) -> Result<(), Failure> {
         self.begin_download(candidate);
-        match self.download(candidate, None).await {
+        match self.download(candidate, route, None).await {
             Ok(measurement) => {
                 let body_us_per_mb = (1_000_000 * u128::from(measurement.body_us))
                     .div_ceil(u128::from(measurement.bytes));
@@ -485,16 +867,20 @@ impl<I: ProbeIo> Run<I> {
         Ok(())
     }
 
-    async fn measure_profile(&mut self, candidate: Candidate) -> Result<(), Failure> {
+    async fn measure_profile(
+        &mut self,
+        candidate: Candidate,
+        route: &ProbeRoute<I::Probes>,
+    ) -> Result<(), Failure> {
         self.begin_download(&candidate);
-        let mut result = self.download(&candidate, None).await;
+        let mut result = self.download(&candidate, route, None).await;
         if let Err(failure) = &result
             && ambiguous_failure(failure)
         {
             self.plan.telemetry.update(|counts| counts.retries += 1);
             let reduce_payload = failure.stage == Stage::GetBody && failure.cause == Cause::Timeout;
             result = self
-                .download(&candidate, reduce_payload.then_some(16_000))
+                .download(&candidate, route, reduce_payload.then_some(16_000))
                 .await;
         }
         match result {
@@ -532,7 +918,10 @@ impl<I: ProbeIo> Run<I> {
             .update(|counts| counts.confirmed = self.samples.len());
     }
 
-    async fn repeat_close_finalists(&mut self) -> Result<(), Failure> {
+    async fn repeat_close_finalists(
+        &mut self,
+        pool: Option<&ProbeRoutes<I::Probes>>,
+    ) -> Result<(), Failure> {
         let leading = leaders(&self.samples);
         let Some(&(_, best)) = leading.first() else {
             return Ok(());
@@ -545,6 +934,22 @@ impl<I: ProbeIo> Run<I> {
         if close.len() < 2 {
             return Ok(());
         }
+        let staged;
+        let routes = if let Some(pool) = pool {
+            pool
+        } else {
+            staged = self
+                .stage_probe_pool(
+                    close
+                        .iter()
+                        .map(|&index| self.finalists[&self.samples[index].profile].clone()),
+                )
+                .await?
+                .into_iter()
+                .map(PendingProbe::into_route)
+                .collect();
+            &staged
+        };
         let bytes = |index: usize| self.samples[index].bytes;
         self.plan
             .telemetry
@@ -553,7 +958,15 @@ impl<I: ProbeIo> Run<I> {
         // Alternate the order so a change in network capacity does not consistently favor one finalist.
         for index in close.iter().rev().chain(&close).copied() {
             let candidate = &self.finalists[&self.samples[index].profile];
-            match self.measure_once(candidate, bytes(index)).await {
+            match self
+                .download_sample(
+                    candidate,
+                    &routes[&candidate.id],
+                    bytes(index),
+                    RequestLimits::FULL,
+                )
+                .await
+            {
                 Ok(measurement) => confirmations.entry(index).or_default().push(measurement),
                 Err(failure) if failure.scope == Scope::Profile => {}
                 Err(failure) => return Err(failure),
@@ -581,9 +994,9 @@ impl<I: ProbeIo> Run<I> {
     async fn download(
         &mut self,
         candidate: &Candidate,
+        route: &ProbeRoute<I::Probes>,
         initial: Option<u64>,
     ) -> Result<Measurement, Failure> {
-        let session = self.io.start(&self.plan, candidate).await?;
         let mut bytes = initial.unwrap_or_else(|| {
             candidate
                 .history
@@ -601,15 +1014,15 @@ impl<I: ProbeIo> Run<I> {
                 RequestLimits::FULL
             } else {
                 RequestLimits {
-                    headers: self.header_limit(),
+                    headers: FAST_HEADER_BUDGET,
                     body: self.body_limit(bytes),
                 }
             };
             let sample = self
-                .download_sample(candidate, &session, bytes, limits)
+                .download_sample(candidate, route, bytes, limits)
                 .await?;
             if self.plan.with_deadlines {
-                self.best_headers_us = min_measurement(self.best_headers_us, sample.headers_us);
+                self.plan.telemetry.note_headers(sample.headers_us);
             }
             if sample.body_us >= MIN_SAMPLE_US || bytes == cap {
                 return Ok(sample);
@@ -633,19 +1046,10 @@ impl<I: ProbeIo> Run<I> {
         }
     }
 
-    async fn measure_once(
-        &self,
-        candidate: &Candidate,
-        bytes: u64,
-    ) -> Result<Measurement, Failure> {
-        let session = self.io.start(&self.plan, candidate).await?;
-        self.download_sample(candidate, &session, bytes, RequestLimits::FULL)
-            .await
-    }
     async fn download_sample(
         &self,
         candidate: &Candidate,
-        session: &I::Session,
+        route: &ProbeRoute<I::Probes>,
         bytes: u64,
         limits: RequestLimits,
     ) -> Result<Measurement, Failure> {
@@ -655,7 +1059,7 @@ impl<I: ProbeIo> Run<I> {
         });
         let (headers, body) = self
             .io
-            .request(&self.plan, session, bytes, limits)
+            .request(&self.plan, &route.session, route.index, bytes, limits)
             .await
             .map_err(|failure| limits.classify(failure))?;
         let headers_us = http::micros(headers);
@@ -670,6 +1074,65 @@ impl<I: ProbeIo> Run<I> {
             bytes,
         })
     }
+}
+
+type ProbeRoutes<P> = HashMap<Id, ProbeRoute<P>>;
+
+struct ProbeRoute<P> {
+    index: usize,
+    session: Arc<P>,
+}
+
+impl<P> Clone for ProbeRoute<P> {
+    fn clone(&self) -> Self {
+        Self {
+            index: self.index,
+            session: self.session.clone(),
+        }
+    }
+}
+
+struct PendingProbe<P> {
+    ordinal: usize,
+    candidate: Candidate,
+    route: ProbeRoute<P>,
+}
+
+impl<P> PendingProbe<P> {
+    fn into_route(self) -> (Id, ProbeRoute<P>) {
+        (self.candidate.id, self.route)
+    }
+}
+
+impl<P: Send + Sync> PendingProbe<P> {
+    async fn run(
+        self,
+        plan: Plan,
+        io: impl ProbeIo<Probes = P>,
+    ) -> (usize, Candidate, Result<u64, Failure>) {
+        let limits = RequestLimits {
+            headers: FAST_HEADER_BUDGET,
+            body: PROBE_BODY_LIMIT,
+        };
+        let result = io
+            .probe(&plan, &self.route.session, self.route.index, limits)
+            .await;
+        if plan.with_deadlines
+            && let Ok(headers) = result.as_ref()
+        {
+            plan.telemetry.note_headers(*headers);
+        }
+        (self.ordinal, self.candidate, result)
+    }
+}
+
+fn probe_worker_failure() -> Failure {
+    Failure::new(
+        Scope::Client,
+        Stage::CoreProcess,
+        Cause::ProcessExited,
+        "speedtest probe worker stopped unexpectedly",
+    )
 }
 
 fn min_measurement(previous: Option<u64>, value: u64) -> Option<u64> {
@@ -701,30 +1164,15 @@ fn ambiguous_failure(failure: &Failure) -> bool {
         )
 }
 
-async fn start_test(plan: &Plan, candidate: &Candidate) -> Result<Session, Failure> {
-    plan.runner
-        .start_test(
-            &candidate.profile,
-            candidate.core,
-            plan.interface.as_deref(),
-            core_log::Context {
-                source: Source::Test,
-                session: None,
-                operation: Some(plan.operation),
-                profile: Some(candidate.id.clone()),
-            },
-        )
-        .await
-}
-
 async fn request(
     plan: &Plan,
     session: &Session,
+    gateway: std::net::SocketAddr,
     requested: u64,
     limits: RequestLimits,
 ) -> Result<(Duration, Duration), Failure> {
     let request = async {
-        let client = http::speedtest_client(session.gateway)?;
+        let client = http::speedtest_client(gateway)?;
         let mut url = https_url(&plan.endpoint).map_err(|_| {
             Failure::new(
                 Scope::Client,
@@ -739,10 +1187,14 @@ async fn request(
             .get(url)
             .header("accept-encoding", "identity")
             .header("cache-control", "no-cache");
-        let (mut response, headers) = {
-            let _limit = plan.telemetry.track_header_limit(limits.headers);
-            http::headers(request, limits.headers, Scope::Profile).await?
-        };
+        let (mut response, headers) = plan
+            .telemetry
+            .wait_headers(
+                limits.headers,
+                plan.with_deadlines,
+                http::headers(request, limits.headers, Scope::Profile),
+            )
+            .await?;
         if response.status() == reqwest::StatusCode::SERVICE_UNAVAILABLE {
             return Err(Failure::new(
                 Scope::Service,
@@ -812,6 +1264,41 @@ async fn request(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn first_valid_probe_shortens_99_in_flight_requests_from_their_own_starts() {
+        let telemetry = ScanTelemetry::new(100);
+        let mut probes = JoinSet::new();
+        let mut expected = Vec::new();
+        for lag in 0..99 {
+            let lag = Duration::from_millis(lag / 5);
+            let telemetry = telemetry.clone();
+            probes.spawn(async move {
+                tokio::time::sleep(lag).await;
+                let started = Instant::now();
+                let failure = telemetry
+                    .wait_headers(
+                        FAST_HEADER_BUDGET,
+                        true,
+                        std::future::pending::<Result<(), Failure>>(),
+                    )
+                    .await
+                    .unwrap_err();
+                assert_eq!(failure.cause, Cause::AdaptiveLimit);
+                assert_eq!(started.elapsed(), FAST_HEADER_FLOOR);
+                lag
+            });
+            expected.push(lag);
+        }
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        telemetry.note_headers(40_000);
+        let mut completed = Vec::new();
+        while let Some(probe) = probes.join_next().await {
+            completed.push(probe.unwrap());
+        }
+        completed.sort_unstable();
+        assert_eq!(completed, expected);
+    }
 
     #[test]
     fn a_shortened_phase_is_skipped_independently_of_the_other_phase() {

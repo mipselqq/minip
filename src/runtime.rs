@@ -1,5 +1,5 @@
 use crate::{
-    adapter::{Core, Listeners, render},
+    adapter::{Core, Listeners, render, render_probes},
     connections::{Connections, Direction, Ingress, Observer, RELAY_LIMIT},
     core_log::{self, LogHub, Origin, Redactor},
     failure::{Cause, Failure, Scope, Stage},
@@ -26,7 +26,7 @@ use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpStream},
     process::Command,
-    sync::{Mutex as AsyncMutex, Semaphore, watch},
+    sync::{Mutex as AsyncMutex, OwnedMutexGuard, Semaphore, watch},
     time::{Instant, sleep, timeout},
 };
 use tokio_util::sync::CancellationToken;
@@ -91,31 +91,82 @@ impl Runner {
         interface: Option<&str>,
         log_context: core_log::Context,
     ) -> Result<Session, Failure> {
-        self.start_guarded(profile, core, policy, interface, log_context, ())
-            .await
+        let reserved = reserve_ports(self.proxy_port)?;
+        let [traffic, gateway] = [local_port(&reserved[0])?, local_port(&reserved[1])?];
+        let mut config =
+            render(profile, core, policy, Listeners { traffic, gateway }).map_err(|message| {
+                Failure::new(Scope::Profile, Stage::Setup, Cause::InvalidInput, message)
+            })?;
+        if let Some(interface) = interface {
+            bind_outbounds(&mut config, core, interface);
+        }
+        if interface.is_some() && !policy.rules.is_empty() {
+            sniff_captured_traffic(&mut config, core);
+        }
+        self.launch_core(
+            core,
+            config,
+            [traffic, gateway],
+            log_context,
+            (),
+            Vec::from(reserved),
+        )
+        .await
     }
 
-    pub async fn start_test(
+    pub(crate) async fn test_lease(&self) -> Arc<OwnedMutexGuard<()>> {
+        Arc::new(self.test_traffic.clone().lock_owned().await)
+    }
+
+    pub(crate) async fn start_probes(
         &self,
-        profile: &Profile,
         core: Core,
+        profiles: &[&Profile],
         interface: Option<&str>,
         log_context: core_log::Context,
-    ) -> Result<Session, Failure> {
-        let policy = Policy::parse(crate::routing::PROXY).expect("built-in routing policy");
-        let guard = self.test_traffic.clone().lock_owned().await;
-        self.start_guarded(profile, core, &policy, interface, log_context, guard)
-            .await
+        lease: Arc<OwnedMutexGuard<()>>,
+    ) -> Result<ProbeSession, Failure> {
+        let reserved = (0..profiles.len())
+            .map(|_| loopback_listener(self.proxy_port))
+            .collect::<io::Result<Vec<_>>>()
+            .map_err(|_| startup("could not reserve probe listeners"))?;
+        let ports = reserved
+            .iter()
+            .map(|listener| listener.local_addr().map(|addr| addr.port()))
+            .collect::<io::Result<Vec<_>>>()
+            .map_err(|_| startup("could not read probe ports"))?;
+        let ends = [
+            *ports.first().ok_or_else(|| startup("empty probe group"))?,
+            *ports.last().expect("nonempty ports"),
+        ];
+        let bindings: Vec<_> = profiles
+            .iter()
+            .copied()
+            .zip(ports.iter().copied())
+            .collect();
+        let mut config = render_probes(core, &bindings).map_err(|message| {
+            Failure::new(Scope::Client, Stage::Setup, Cause::InvalidInput, message)
+        })?;
+        if let Some(interface) = interface {
+            bind_outbounds(&mut config, core, interface);
+        }
+        let session = self
+            .launch_core(core, config, ends, log_context, lease, reserved)
+            .await?;
+        Ok(ProbeSession {
+            session,
+            gateways: ports.into_iter().map(addr).collect(),
+        })
     }
 
-    async fn start_guarded(
+    async fn launch_core(
         &self,
-        profile: &Profile,
         core: Core,
-        policy: &Policy,
-        interface: Option<&str>,
+        mut config: serde_json::Value,
+        [traffic, gateway]: [u16; 2],
         log_context: core_log::Context,
         guard: impl Send + 'static,
+        reserved: Vec<StdListener>,
     ) -> Result<Session, Failure> {
         let binary = self.require(core)?;
         let _slot = self
@@ -124,19 +175,8 @@ impl Runner {
             .acquire_owned()
             .await
             .map_err(|_| startup("core runner is unavailable"))?;
-        let (traffic, gateway) = reserve_ports(self.proxy_port)?;
-        let mut config =
-            render(profile, core, policy, Listeners { traffic, gateway }).map_err(|message| {
-                Failure::new(Scope::Profile, Stage::Setup, Cause::InvalidInput, message)
-            })?;
         core_log::enable(core, &mut config);
         let redactor = Arc::new(Redactor::config(&config));
-        if let Some(interface) = interface {
-            bind_outbounds(&mut config, core, interface);
-        }
-        if interface.is_some() && !policy.rules.is_empty() {
-            sniff_captured_traffic(&mut config, core);
-        }
         let directory = self
             .runtime
             .as_ref()
@@ -144,6 +184,7 @@ impl Runner {
             .map_err(|_| startup("could not create a private core directory"))?;
         write_config(directory.path(), &config)
             .map_err(|_| startup("could not write core configuration"))?;
+        drop(reserved);
         let mut child = owned_command(&binary)
             .current_dir(directory.path())
             .args(core.arguments(false))
@@ -256,19 +297,18 @@ fn bind_outbounds(config: &mut serde_json::Value, core: Core, interface: &str) {
     }
 }
 
-fn reserve_ports(proxy_port: u16) -> Result<(u16, u16), Failure> {
+fn reserve_ports(proxy_port: u16) -> Result<[StdListener; 2], Failure> {
     let bind = || {
         loopback_listener(proxy_port).map_err(|_| startup("could not allocate local SOCKS ports"))
     };
-    let first = bind()?;
-    let second = bind()?;
-    let port = |listener: &StdListener| {
-        listener
-            .local_addr()
-            .map(|addr| addr.port())
-            .map_err(|_| startup("could not read local SOCKS port"))
-    };
-    Ok((port(&first)?, port(&second)?))
+    Ok([bind()?, bind()?])
+}
+
+fn local_port(listener: &StdListener) -> Result<u16, Failure> {
+    listener
+        .local_addr()
+        .map(|addr| addr.port())
+        .map_err(|_| startup("could not read local SOCKS port"))
 }
 
 fn loopback_listener(exclude_port: u16) -> io::Result<StdListener> {
@@ -329,6 +369,11 @@ async fn socks_ready(address: SocketAddr) -> bool {
     }
     .await
     .unwrap_or(false)
+}
+
+pub(crate) struct ProbeSession {
+    pub session: Session,
+    pub gateways: Vec<SocketAddr>,
 }
 
 pub struct Session {
@@ -485,6 +530,88 @@ async fn counted(
             }
             forwarded(&remaining[..sent]);
             remaining = &remaining[sent..];
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{core_log::Source, http, profile::parse_link};
+
+    async fn probe_upstream(reply: u8) -> (SocketAddr, tokio::task::JoinHandle<io::Result<()>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let task = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await?;
+            assert_eq!(socket.read_u8().await?, 5);
+            let methods = socket.read_u8().await? as usize;
+            socket.read_exact(&mut vec![0; methods]).await?;
+            socket.write_all(&[5, 0]).await?;
+            let mut request = [0; 10];
+            socket.read_exact(&mut request).await?;
+            assert_eq!(request[..4], [5, 1, 0, 1]);
+            assert_eq!(request[4..8], [192, 0, 2, 1]);
+            socket.write_all(&[5, 0, 0, 1, 127, 0, 0, 1, 0, 0]).await?;
+            let mut headers = Vec::new();
+            while !headers.ends_with(b"\r\n\r\n") {
+                headers.push(socket.read_u8().await?);
+            }
+            assert!(headers.starts_with(b"GET "));
+            socket
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 1\r\nConnection: close\r\n\r\n")
+                .await?;
+            socket.write_u8(reply).await
+        });
+        (address, task)
+    }
+
+    #[tokio::test]
+    async fn shared_test_cores_route_concurrent_gets_to_the_selected_outbounds() {
+        let Some(dir) = std::env::var_os("MINIP_TEST_CORE_DIR") else {
+            return;
+        };
+        let runner = Runner::new(std::fs::canonicalize(dir).unwrap());
+        for core in Core::ALL {
+            let (left, left_upstream) = probe_upstream(b'a').await;
+            let (right, right_upstream) = probe_upstream(b'b').await;
+            let left = parse_link(&format!("socks5://{left}")).unwrap();
+            let right = parse_link(&format!("socks5://{right}")).unwrap();
+            let lease = runner.test_lease().await;
+            let pool = runner
+                .start_probes(
+                    core,
+                    &[&left, &right],
+                    None,
+                    core_log::Context {
+                        source: Source::Test,
+                        session: None,
+                        operation: Some(1),
+                        profile: None,
+                    },
+                    lease,
+                )
+                .await
+                .unwrap();
+            let get = |gateway| async move {
+                let client = http::client(Some(gateway), None).unwrap();
+                client
+                    .get("http://192.0.2.1/")
+                    .send()
+                    .await
+                    .unwrap()
+                    .text()
+                    .await
+                    .unwrap()
+            };
+            let (first, second) = timeout(Duration::from_secs(3), async {
+                tokio::join!(get(pool.gateways[0]), get(pool.gateways[1]))
+            })
+            .await
+            .unwrap();
+            assert_eq!((first.as_str(), second.as_str()), ("a", "b"), "{core:?}");
+            left_upstream.await.unwrap().unwrap();
+            right_upstream.await.unwrap().unwrap();
         }
     }
 }

@@ -682,6 +682,52 @@ pub fn render(
     Ok(config)
 }
 
+pub(crate) fn render_probes(
+    core: Core,
+    profiles: &[(&Profile, u16)],
+) -> Result<Value, &'static str> {
+    let mut listeners = Vec::new();
+    let mut outbounds = Vec::new();
+    let mut rules = Vec::new();
+    for (index, &(profile, port)) in profiles.iter().enumerate() {
+        let inbound = format!("probe-in-{index}");
+        let target = format!("probe-out-{index}");
+        let mut proxy = outbound(profile, core)?;
+        let key = if core == Core::Mihomo { "name" } else { "tag" };
+        proxy[key] = json!(target);
+        outbounds.push(proxy);
+        match core {
+            Core::Xray => {
+                listeners.push(xray_inbound(port, &inbound));
+                rules.push(json!({"type":"field","inboundTag":[inbound],"outboundTag":target}));
+            }
+            Core::SingBox => {
+                listeners.push(sing_inbound(port, &inbound));
+                rules.push(json!({"inbound":[inbound],"action":"route","outbound":target}));
+            }
+            Core::Mihomo => {
+                listeners.push(mihomo_inbound(port, &inbound));
+                rules.push(json!(format!("IN-NAME,{inbound},{target}")));
+            }
+        }
+    }
+    Ok(match core {
+        Core::Xray => {
+            outbounds.insert(0, json!({"protocol":"blackhole","tag":"reject"}));
+            json!({"inbounds":listeners,"outbounds":outbounds,"routing":{"domainStrategy":"AsIs","rules":rules}})
+        }
+        Core::SingBox => {
+            rules.push(json!({"action":"reject"}));
+            json!({"inbounds":listeners,"outbounds":outbounds,"dns":{"servers":[{"type":"local","tag":"host"}],"final":"host"},
+                "route":{"rules":rules,"default_domain_resolver":"host"}})
+        }
+        Core::Mihomo => {
+            rules.push(json!("MATCH,REJECT"));
+            json!({"allow-lan":false,"mode":"rule","ipv6":true,"listeners":listeners,"proxies":outbounds,"rules":rules})
+        }
+    })
+}
+
 fn xray_inbound(port: u16, tag: &str) -> Value {
     json!({"listen":"127.0.0.1","port":port,"protocol":"socks","tag":tag,"settings":{"udp":tag == "traffic"}})
 }

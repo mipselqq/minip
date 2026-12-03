@@ -1,8 +1,72 @@
-# Current commands
+# Speedtest benchmarks
 
-The current Speedtest and Speedtest With Deadlines both use direct downloads with no separate connection-time prechecks. The runs below are historical and describe the earlier two scheduling strategies. Their results are not timings for the current commands.
+## Two-phase scheduler
 
-# Earlier scheduler benchmarks
+Both commands first send bounded parallel one-byte HTTPS GETs through the selected profiles. After probing settles, they measure throughput for one profile at a time through the same prepared core processes. The command with deadlines updates each outstanding probe timer from validated results. See the [speed testing decision](../decisions/0002-speed-testing.md) for the phase limits and window.
+
+### Shared-link probing
+
+The deterministic test models 2,048 routes with 50 ms baseline header time and 8 KiB transmitted per probe. It fills the modeled 10 and 300 Mbps links after ramp-up in both modes. All probes return valid responses. The observed windows peak at 46 and 512 respectively.
+
+A separate real Xray run used two Linux network namespaces connected by a veth pair. A token bucket limited the fixture's outgoing packets to 10 or 300 Mbps. Each profile authenticated to the controlled SOCKS proxy with a distinct username. The local ECDSA HTTPS fixture returned an 8 KiB response header and a one-byte probe body. Interface RX counters were sampled every 25 ms and compared across rolling windows of about 100 ms. The analyzed windows end while the backend still reports probing. At 300 Mbps, the table pools windows from three runs per command. The 10 Mbps result comes from one run. A short window can exceed the nominal limit by drawing from the token bucket's burst allowance.
+
+| Link | Command | Valid probes | Peak outstanding | Median RX Mbps | Peak RX Mbps |
+|---|---|---:|---:|---:|---:|
+| 300 Mbps | Speedtest | 6,138 of 6,144 | 512 | 260.64 | 294.96 |
+| 300 Mbps | Speedtest With Deadlines | 6,144 of 6,144 | 512 | 242.18 | 292.22 |
+| 10 Mbps | Speedtest With Deadlines | 1,024 of 1,024 | 37 | 9.79 | 10.27 |
+
+On the shaped 300 Mbps path, uptake reached at least 95% of the limit in 22 of 51 windows for Speedtest and 18 of 60 for With Deadlines. Probe throughput depends on response sizes, round trips, parallel profiles and how much work the cores and endpoint can process. A separate local TLS regression tests the sequential throughput measurement at 1, 10, 30, 100 and 300 Mbps. The real-core routing regression also verifies parallel GETs select different configured outbounds under Xray, sing-box and Mihomo.
+
+### Paired scheduler replay
+
+The previous implementation is `f491333`. Both versions used the same seeded 1,000-profile sets. Steady runs cover all four capacities from the [method below](#method-and-acceptance), with 720 runs per command and version. The tether trace repeats 35, 300, 10 and 100 Mbps in four-second intervals, and can change bandwidth within a download. It uses the otherwise 300 Mbps scenarios, with 180 runs per command and version. Seeds are 100–119. Each reference path gets an uncontended 1 MB transfer starting at the beginning of that trace, plus its own header delay. The shared-link probe bottleneck is covered separately above.
+
+| Trace | Command | Scheduler | First confirmation p95 s | First top-three p50 / p95 s | Payload to top-three p50 / p95 MB | Best confirmed / reference p95 |
+|---|---|---|---:|---:|---:|---:|
+| Steady | Speedtest | Direct | 102.77 | 292.97 / 4392.16 | 31.69 / 435.03 | 1.00× |
+| Steady | Speedtest With Deadlines | Direct | 12.37 | 65.33 / 472.78 | 19.17 / 202.41 | 1.00× |
+| Steady | Speedtest | Two phases | 37.28 | 35.86 / 338.27 | 8.26 / 77.68 | 1.00× |
+| Steady | Speedtest With Deadlines | Two phases | 18.75 | 18.94 / 337.65 | 4.19 / 74.88 | 1.00× |
+| Tether | Speedtest | Direct | 102.77 | 180.54 / 3880.68 | 31.26 / 354.05 | 1.02× |
+| Tether | Speedtest With Deadlines | Direct | 12.43 | 53.14 / 443.10 | 16.65 / 159.90 | 1.01× |
+| Tether | Speedtest | Two phases | 37.20 | 34.10 / 345.22 | 7.03 / 78.69 | 1.02× |
+| Tether | Speedtest With Deadlines | Two phases | 18.75 | 18.50 / 345.40 | 2.90 / 78.69 | 1.01× |
+
+Each run found at least one member of its reference top three. The new phase barrier increases the wait for any result in some scans with deadlines. It reduces time to the first reference top-three candidate in both commands. A ratio below 1 is possible on the tether trace because a measured profile can download during a faster interval than the reference.
+
+```sh
+MINIP_REPLAY_OFFSET=100 MINIP_REPLAY_SEEDS=20 \
+  cargo test --release strategy_replay -- --ignored --nocapture
+MINIP_REPLAY_TETHER=1 MINIP_REPLAY_OFFSET=100 MINIP_REPLAY_SEEDS=20 \
+  cargo test --release strategy_replay -- --ignored --nocapture
+```
+
+## Previous direct-download scheduler
+
+Speedtest and Speedtest With Deadlines both use direct downloads with no separate connection-time prechecks. Each mode ran on the same 1,000-profile sets across 720 scripted scans. The 10 Mbps subset contains 180 runs per command. Both modes considered the complete selection. Timings use a simulated clock.
+
+| Link model | Command | First result p95 | Full scan median | Payload median | Three top-quartile results by 30 s |
+|---|---|---:|---:|---:|---:|
+| All steady paths | Speedtest | 102.77 s | 89:31 | 402.2 MB | 39.2% |
+| All steady paths | Speedtest With Deadlines | 12.37 s | 12:57 | 266.9 MB | 82.5% |
+| 10 Mbps | Speedtest | 99.39 s | 89:40 | 225.7 MB | 40.0% |
+| 10 Mbps | Speedtest With Deadlines | 12.37 s | 13:11 | 163.7 MB | 82.2% |
+
+Removing preliminary probes exposes the first result to the delays of unreachable candidates in a serial scan. Deadlines shorten that delay and can exclude slower paths. The median confirmed count across all scenarios was 600 with Speedtest and 491.5 with Speedtest With Deadlines.
+
+### Live subscription
+
+The same 574 freshly imported profiles were offered to both commands in separate, empty application states on the same connection. Each run was stopped at 60 seconds. The windows are one observation per command, exclude the import time, and do not establish full-scan completion times or rank stability.
+
+| Command | First confirmation | Attempted | Confirmed | Adaptive skips | Hard failures | Payload |
+|---|---:|---:|---:|---:|---:|---:|
+| Speedtest | 1.40 s | 17 | 13 | 0 | 3 | 58.9 MB |
+| Speedtest With Deadlines | 1.34 s | 55 | 29 | 25 | 0 | 41.2 MB |
+
+One candidate in each run was in progress at cancellation. The run did not use profiles read from the offline parser fixture.
+
+## Earlier scheduler benchmarks
 
 The normal scan prioritizes promising profiles and continues through the full selection. Deep Scan also retries ambiguous downloads and verifies close leaders. Both modes use one sequential slot for all throughput samples.
 

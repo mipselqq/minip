@@ -1891,6 +1891,7 @@ impl Control {
                 .then(|| self.network.interface.clone())
                 .flatten(),
             with_deadlines,
+            metered: self.network.metered,
             telemetry: telemetry.clone(),
         };
         self.stop_scan(Failure::cancelled()).await;

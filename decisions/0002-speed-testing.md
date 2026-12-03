@@ -2,19 +2,17 @@
 
 Both speedtest commands consider the entire selection unless interrupted. **Speedtest** uses full phase limits, retries ambiguous downloads and confirms close leaders. **Speedtest With Deadlines** applies Fall Short and can skip candidates that exceed a narrowed deadline. A scan leaves the active VPN session and chosen profile alone.
 
-Each scan uses isolated test sessions. The core dials the candidate server using the host's network path, including when the active session uses TUN. Send the measurement GET through the candidate's tunnel. Keep the active session available to user traffic throughout setup, testing and cleanup.
+Each scan uses test cores isolated from the active session. The core dials the candidate server using the host's network path, including when the active session uses TUN. Send measurement GETs through the candidate's tunnel. Keep the active session available to user traffic throughout setup, testing and cleanup.
 
-## Candidate order
+## Candidate order and measurement
 
-Both commands start directly with a download. Favor profiles with the best comparable saved Site Rank and interleave unexplored candidates from across the selection. Use history for the initial payload size and to seed the adaptive header limit. Scope measurements to the profile revision, core, test endpoint and network. After a network change, discard old in-flight results and start estimating capacity again. Reuse an isolated test-core instance for resized requests to the same candidate.
+1. Probe the entire selection first. Favor profiles with the best comparable saved Site Rank and interleave unexplored profiles from across the selection. Each probe issues a separate HTTPS GET for one byte and validates the response. A probe starts with up to 1.5 s for response headers and then has up to 2 s for its body. The backend refills the probe window as individual requests finish. It sizes the window using the observed rate of validated probes and backs off when widening fails to improve it. Cap the window at 512, or 64 when the host marks its connection as metered. The host's descriptor limit can lower these caps.
+2. Start the download phase after all probes have finished. Try validated profiles in order of fresh time to headers. Speedtest puts inconclusive probes at the end for a full download attempt. Speedtest With Deadlines also retries inconclusive probes at the end, except those already excluded by an adaptive deadline. Use comparable history to seed the adaptive header limit and choose an initial payload size.
+3. Allow only one download measurement at a time across cores and successive operations. Capture time to valid HTTP headers and sustained body rate from the same validated GET. Time to headers includes connection setup and the server's wait before responding. Give core startup its own allowance and start the body deadline when headers arrive. A header measurement can tighten the header budget. Body limits use body measurements.
+4. Start unfamiliar paths with a small download. Increase the requested size when the body arrives too quickly for a sustained estimate, up to 2 MB per transfer in Speedtest With Deadlines and 8 MB in Speedtest. Speedtest retries ambiguous downloads once, with a smaller first payload for body timeouts, and repeats close leaders in alternating order. Keep the result from a complete, validated GET. Use the median of successful repetitions as specified below.
+5. Publish each confirmed result as its measurement completes. Keep measuring until every candidate has an outcome, the user cancels, or a shared prerequisite fails. Preserve prior measurements for adaptive skips and report actual coverage. Scope measurements to the profile revision, core, endpoint and network.
 
-## Measurement
-
-1. Measure core startup, time to valid HTTP headers, and body transfer separately. Give startup its own allowance. Give the body a fresh time budget when headers arrive. A fast header response from any profile must never shorten another profile's body budget.
-2. Use comparable, bounded HTTPS payloads through the candidate's outbound. Validate the response status and requested size. Start with a small download on an unfamiliar path. Increase the requested size when the body arrives too quickly for a sustained estimate, up to 2 MB per transfer in Speedtest With Deadlines and 8 MB in Speedtest. Keep the result from a complete, validated GET. Speedtest retries body timeouts with a smaller first payload.
-3. Allow only one speed measurement at a time, including short samples, across all cores and successive operations. Read both timings from the same GET. The header time includes the connection handshake and time until the response headers arrive.
-4. Speedtest retries other ambiguous downloads once and repeats close leaders in a different order. Use the median of the successful confirmations as specified below.
-5. Publish the first confirmed result immediately. Keep measuring until every candidate has an outcome, the user cancels, or a shared prerequisite fails. Preserve prior measurements for candidates skipped by an adaptive deadline. Report actual coverage.
+Use a shared test process per core for a bounded group of profiles. Each profile has a separate loopback SOCKS port pinned to its outbound. Use the prepared processes for both phases when the selection fits the group and provision larger selections in groups. A network change withdraws in-flight results and invalidates their scheduling feedback.
 
 ## Site Rank
 
@@ -37,7 +35,7 @@ Reference cases:
 
 ## Fall Short deadlines
 
-Speedtest With Deadlines uses two independent, adaptive budgets. For response headers, use four times the best comparable header result plus 250 ms, between 650 ms and 1.5 s. Start that budget with the request. For the response body, use three times the projected complete transfer time at the best fresh confirmed download rate, between 2 s and 12 s. Start that budget when headers arrive. Recompute the applicable limits from each validated result before the next request. The header result can tighten the next header deadline only. These budgets are independent of link classification. A timeout caused by a shortened limit is an adaptive skip.
+Speedtest With Deadlines uses two independent, adaptive budgets. For response headers, use four times the best comparable header result plus 250 ms, between 650 ms and 1.5 s. Start that budget with the request. For the response body, use three times the projected complete transfer time at the best fresh confirmed download rate, between 2 s and 12 s. Start that budget when headers arrive. Each validated probe broadcasts any shorter header limit immediately. Apply it to each outstanding request from that request’s own start time. Update sequential download deadlines after each usable result. These budgets are independent of link classification. A timeout caused by a shortened limit is an adaptive skip.
 
 ## Publication and tuning
 
@@ -62,7 +60,7 @@ Use a controlled endpoint or scripted adapter, a controllable clock, and a fixed
 | A previous probe returned headers in 40 ms. The next candidate takes 100 ms for headers and another 80 ms for its body. Both phases fit their own budgets. | The sample completes at 180 ms. Crossing 160 ms from request start cannot cancel the transfer. The payload can be increased if the sample was short. |
 | The endpoint sends a 503 with a full body, or a 200 with a truncated body | Neither response yields a confirmed Mbps value or a place among the leaders. |
 | Several candidates are ready to download or a scan is replaced during a body transfer. | Every speed sample uses the exclusive slot, including resizing requests and tests from the replacement scan. No other test traffic overlaps it. |
-| Three clear leaders appear early and several responders exceed a Fall Short deadline. | Publish the leaders immediately, report adaptive skips separately and consider the rest of the selection. A subsequent cancellation leaves unstarted profiles untested. |
+| The first valid GET shortens the deadline while probes are still waiting for headers. | Apply the new budget to each outstanding probe immediately. Begin speed measurements after probing ends and report adaptive skips separately. |
 | Cancel A, start B immediately, then deliver A's result and cleanup events. Separately, change networks halfway through a probe. | B can start before A finishes cleanup. Late events cannot publish into B, release B's resources, or overwrite the last committed scan. Old-network samples cannot rank candidates on the new network. The selected VPN profile and connection intent survive both cases. |
 
 ### Performance baseline
