@@ -296,6 +296,13 @@ Item {
             reuseItems: true
             cacheBuffer: 80
 
+            readonly property Rectangle surface: Rectangle {
+                parent: sidebar
+                anchors.fill: parent
+                z: -1
+                color: sidebarMetrics.palette.base
+            }
+
             ScrollBar.vertical: ScrollBar {
                 id: sidebarScroll
                 policy: ScrollBar.AsNeeded
@@ -310,7 +317,7 @@ Item {
                 bottomPadding: topPadding
                 text: modelData.name
                 highlighted: view.sidebarGroup === modelData.id
-                palette.base: sidebarMetrics.palette.window
+                palette.base: sidebar.surface.color
                 icon.name: modelData.managed_by ? "folder-download" : "folder"
                 onClicked: view.groupClicked(modelData.id)
                 Keys.onMenuPressed: view.groupMenu(modelData.id)
