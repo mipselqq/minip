@@ -522,9 +522,6 @@ ProfileTable::Row ProfileTable::makeRow(const QVariantMap &item, int number) con
         if (health.value("state").toString() == "connected" && !verified.isNull())
             headers = verified.toDouble() / 1000.0;
     }
-    const bool confirmedInScan = outcome == "confirmed" && !progress.isEmpty();
-    if (!confirmedInScan && row.measurementTip.isEmpty() && rate.isNull() && headers.isNull())
-        row.measurementTip = tr("No measurement on this network");
     row.values = {number, item.value("protocol"), coreName(core), item.value("name"),
                   headers, rate, place, item.value("rx"), item.value("tx")};
     if (running) {
