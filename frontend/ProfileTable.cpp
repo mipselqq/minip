@@ -362,9 +362,7 @@ ProfileTable::Row ProfileTable::makeRow(const QVariantMap &item, int number) con
         headers = rank.value("headers_us").toDouble() / 1000.0;
     const auto place = rank.value("place");
     const auto estimate = rank.value("estimated_ms");
-    if (outcome == "confirmed" && !progress.isEmpty()) {
-        row.measurementTip = tr("Confirmed in the current scan");
-    } else if (outcome == "connection_time") {
+    if (outcome == "connection_time") {
         if (headers.isNull())
             headers = result.value("headers_us").toDouble() / 1000.0;
     } else if (outcome == "screening" && !progress.isEmpty()) {
@@ -387,7 +385,8 @@ ProfileTable::Row ProfileTable::makeRow(const QVariantMap &item, int number) con
         if (health.value("state").toString() == "connected" && !verified.isNull())
             headers = verified.toDouble() / 1000.0;
     }
-    if (row.measurementTip.isEmpty() && rate.isNull() && headers.isNull())
+    const bool confirmedInScan = outcome == "confirmed" && !progress.isEmpty();
+    if (!confirmedInScan && row.measurementTip.isEmpty() && rate.isNull() && headers.isNull())
         row.measurementTip = tr("No measurement on this network");
     row.values = {number, item.value("protocol"), coreName(core), item.value("name"),
                   headers, rate, place, item.value("rx"), item.value("tx")};
