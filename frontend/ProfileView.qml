@@ -566,8 +566,11 @@ Item {
                     Accessible.name: groupHeader ? groupName : cells[3] || ""
                     Accessible.description: [healthDescription, missingDescription].filter(Boolean).join("\n")
                     HoverHandler { id: rowHover }
+                    property bool pooled: false
+                    ListView.onPooled: pooled = true
+                    ListView.onReused: pooled = false
                     readonly property string tip: {
-                        if (groupHeader || !rowHover.hovered) return ""
+                        if (pooled || groupHeader || !rowHover.hovered) return ""
                         let x = rowHover.point.position.x
                         let detail = ""
                         for (let column = 0; column < view.columns.length; ++column) {
@@ -585,9 +588,17 @@ Item {
                         }
                         return [healthDescription, detail].filter(Boolean).join("\n")
                     }
-                    ToolTip.visible: tip.length > 0
+                    // Control the shared tooltip explicitly so its delay starts with the current text.
+                    ToolTip.visible: false
                     ToolTip.delay: 450
-                    ToolTip.text: tip
+                    onTipChanged: {
+                        if (tip.trim().length) {
+                            ToolTip.text = tip
+                            ToolTip.show(tip)
+                        } else {
+                            ToolTip.hide()
+                        }
+                    }
                     // Pointer handlers keep the modifiers available for range and toggle selection.
                     TapHandler {
                         id: selectionTap
