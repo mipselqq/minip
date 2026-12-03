@@ -13,6 +13,10 @@ GitHub Actions must build and publish a Linux archive for each pushed commit on 
 
 Include an executable `install-linux.sh`, the GUI, the three bundled cores, the application icon and required application resources. The installer copies them to persistent install locations and registers a desktop entry for the current user. System installation also installs the privileged TUN helper and its PolicyKit action. Reinstalling updates the application while preserving user state. The desktop entry, autostart and core lookup must work independently of the download or extraction directory.
 
+A user-local reinstall also refreshes existing system TUN components when the bundle includes them and their files differ. Request administrator authorization only for that system update. A first user-local install leaves TUN provisioning to the explicit system install.
+
+Use the same `install-linux.sh` in the source checkout. When a complete bundle is unavailable, build minip and prepare all required files before installing. Reuse Cargo and CMake build outputs for the same checkout and verify cached core archives against the latest stable release checksums before reuse.
+
 CI acceptance check: install the produced archive under a clean user account, remove both the archive and extracted directory, then launch through the installed desktop entry. Verify the GUI starts, the icon resolves and each installed core can run. Publish the tested archive.
 
 ## Connection lifecycle

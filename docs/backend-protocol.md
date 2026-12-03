@@ -153,6 +153,12 @@ Logging tests use synthetic credentials and fixtures based on output from the th
 
 ## Linux installation paths
 
+Run `./install-linux.sh` from an extracted Linux bundle or a source checkout. The installer uses a complete bundle when present. From source it builds the Rust and Qt applications and downloads the latest stable x86-64 core binaries from the public GitHub release pages, verifying the SHA-256 digest listed for each asset. Source builds require Rust with Cargo, CMake 3.21 or newer, a C++17 toolchain and the [Qt development and runtime modules](../frontend/README.md). Core downloads require curl, awk, grep, sha256sum, unzip, tar and gzip. Set `MINIP_CORE_DIR` to a directory with executable `xray`, `sing-box` and `mihomo` files to use local cores.
+
+Source installs reuse Cargo and CMake outputs and verified core archives under `${XDG_CACHE_HOME:-$HOME/.cache}/minip/install`. The installer checks the latest release metadata on each automatic core install and reuses an archive when its digest matches. Source installs use `flock` and `sha256sum` to coordinate and identify cached builds.
+
+Run `./install-linux.sh --system` to install the application and TUN components system-wide. If needed, the script requests `sudo` for the final copy and desktop registration. The default installation places the launcher in `~/.local/bin` and registers a desktop entry for the current user. If a system TUN helper is already installed, the default installation also copies the bundled helper, capture core and PolicyKit action with administrator authorization when they differ.
+
 Build with `cargo build --locked --release`. It produces `minip-backend` and `minip-tun-helper`. The backend expects core executables named `xray`, `sing-box` and `mihomo` in a `cores` directory adjacent to the executable. For development, `--core-dir /absolute/path`, `--state-dir /absolute/path` and `--proxy 127.0.0.1:0` override defaults. The Proxy SOCKS5 listener defaults to `127.0.0.1:10808` and binds only while Proxy is applied. A port of zero requests a dynamically allocated port. Read the bound address from `connection.active.proxy`. TUN uses a separate ephemeral IPv4 loopback endpoint regardless of the Proxy address.
 
 State defaults to `$XDG_STATE_HOME/minip` or `$HOME/.local/state/minip`. It contains a single private `state.json` revision, an ownership lock and a runtime directory. The backend discards stale per-session configuration directories after obtaining the lock. The user autostart entry is `$XDG_CONFIG_HOME/autostart/minip.desktop` or `$HOME/.config/autostart/minip.desktop`. Installation puts the Qt launcher `minip` on the desktop session's PATH.
@@ -161,7 +167,7 @@ TUN uses a root-owned `/usr/libexec/minip/minip-tun-helper`, its fixed root-owne
 
 An unsuccessful PolicyKit invocation surfaces `authorization_required` and waits for an explicit retry. The failure message distinguishes a dismissed dialog from a refusal or launcher error. Updated helpers report fixed diagnostics for capture-binary, interface, route-ownership, capture-startup, route-installation and authorization-registration failures. A helper that exits without identifying a setup failure reports that it exited before the interface was ready.
 
-The helper configures IPv4 capture on every launch. It adds the IPv6 address and capture routes when Linux enables IPv6 for new interfaces. A user-local application update leaves the root-owned helper on its existing version.
+The helper configures IPv4 capture on every launch. It adds the IPv6 address and capture routes when Linux enables IPv6 for new interfaces.
 
 ## Verification and coverage
 
