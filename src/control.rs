@@ -1901,7 +1901,7 @@ impl Control {
         let handle = tokio::spawn(async move {
             let (progress, mut lines) = mpsc::channel(16);
             let result = speed::scan(plan, candidates, progress);
-            let mut last = metrics.counters();
+            let mut last = None;
             let mut ticker = tokio::time::interval(Duration::from_millis(250));
             ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             tokio::pin!(result);
@@ -1912,9 +1912,9 @@ impl Control {
                     }
                     _ = ticker.tick() => {
                         let current = metrics.counters();
-                        if current != last {
+                        if Some(current) != last {
                             if tx.send(Completion::ScanMetrics(id,generation,current)).await.is_err() { return; }
-                            last = current;
+                            last = Some(current);
                         }
                     }
                     result = &mut result => {

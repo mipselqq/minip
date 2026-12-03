@@ -173,8 +173,10 @@ pub struct ScanCounters {
     pub listener_readiness_ms: u64,
     pub listener_check_ms: u64,
     pub body_ms: u64,
-    pub min_header_ms: Option<u64>,
-    pub max_header_ms: Option<u64>,
+    pub min_header_ms: u64,
+    pub max_header_ms: u64,
+    #[serde(skip)]
+    fixed_download_headers_ms: Option<u64>,
 }
 
 pub struct ScanTelemetry {
@@ -235,9 +237,10 @@ impl ScanTelemetry {
                 payload_bytes: 0,
                 listener_readiness_ms: LISTENER_READINESS_LIMIT.as_millis() as u64,
                 listener_check_ms: LISTENER_CHECK_LIMIT.as_millis() as u64,
-                body_ms: BODY_BUDGET.as_millis() as u64,
-                min_header_ms: None,
-                max_header_ms: None,
+                body_ms: PROBE_BODY_LIMIT.as_millis() as u64,
+                min_header_ms: FAST_HEADER_BUDGET.as_millis() as u64,
+                max_header_ms: FAST_HEADER_BUDGET.as_millis() as u64,
+                fixed_download_headers_ms: None,
             }),
             payload_bytes: AtomicU64::default(),
             active_header_limits: Mutex::default(),
@@ -251,11 +254,27 @@ impl ScanTelemetry {
 
     pub fn counters(&self) -> ScanCounters {
         let mut counters = *self.counters.lock().unwrap();
+        let next_header_ms = counters
+            .fixed_download_headers_ms
+            .unwrap_or_else(|| self.fast_headers.borrow().as_millis() as u64);
         let limits = self.active_header_limits.lock().unwrap();
-        counters.min_header_ms = limits.first_key_value().map(|(&ms, _)| ms);
-        counters.max_header_ms = limits.last_key_value().map(|(&ms, _)| ms);
+        counters.min_header_ms = limits
+            .first_key_value()
+            .map_or(next_header_ms, |(&ms, _)| ms);
+        counters.max_header_ms = limits
+            .last_key_value()
+            .map_or(next_header_ms, |(&ms, _)| ms);
         counters.payload_bytes = self.payload_bytes.load(Relaxed);
         counters
+    }
+
+    fn enter_download(&self, with_deadlines: bool) {
+        self.update(|counts| {
+            counts.phase = "download";
+            counts.body_ms = BODY_BUDGET.as_millis() as u64;
+            counts.fixed_download_headers_ms =
+                (!with_deadlines).then_some(HEADER_BUDGET.as_millis() as u64);
+        });
     }
 
     fn note_headers(&self, headers_us: u64) {
@@ -685,9 +704,7 @@ impl<I: ProbeIo> Run<I> {
         }
         let capacity = ProbeCapacity::new(self.plan.metered);
         let (mut downloads, pool) = self.discover(queue, capacity).await?;
-        self.plan
-            .telemetry
-            .update(|counts| counts.phase = "download");
+        self.plan.telemetry.enter_download(self.plan.with_deadlines);
         while !downloads.is_empty() {
             let count = capacity.listeners.min(downloads.len());
             let batch: Vec<_> = downloads.drain(..count).collect();
@@ -733,7 +750,6 @@ impl<I: ProbeIo> Run<I> {
             let count = capacity.listeners.min(pending.len());
             self.plan.telemetry.update(|counts| {
                 counts.phase = "probing";
-                counts.body_ms = PROBE_BODY_LIMIT.as_millis() as u64;
                 counts.probe_window = window.width;
             });
             let work = self.stage_probe_pool(pending.drain(..count)).await?;
@@ -845,7 +861,6 @@ impl<I: ProbeIo> Run<I> {
         candidate: &Candidate,
         route: &ProbeRoute<I::Probes>,
     ) -> Result<(), Failure> {
-        self.begin_download(candidate);
         match self.download(candidate, route, None).await {
             Ok(measurement) => {
                 let body_us_per_mb = (1_000_000 * u128::from(measurement.body_us))
@@ -872,7 +887,6 @@ impl<I: ProbeIo> Run<I> {
         candidate: Candidate,
         route: &ProbeRoute<I::Probes>,
     ) -> Result<(), Failure> {
-        self.begin_download(&candidate);
         let mut result = self.download(&candidate, route, None).await;
         if let Err(failure) = &result
             && ambiguous_failure(failure)
@@ -894,14 +908,6 @@ impl<I: ProbeIo> Run<I> {
             Err(failure) => return Err(failure),
         }
         Ok(())
-    }
-
-    fn begin_download(&mut self, candidate: &Candidate) {
-        self.attempted.insert(candidate.id.clone());
-        self.plan.telemetry.update(|counts| {
-            counts.phase = "download";
-            counts.attempted = self.attempted.len();
-        });
     }
 
     async fn confirm(&mut self, candidate: &Candidate, measurement: Measurement) {
@@ -1264,6 +1270,36 @@ async fn request(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn scan_metrics_keep_the_header_limit_between_requests_and_across_phases() {
+        let limits = |telemetry: &ScanTelemetry| {
+            let counters = telemetry.counters();
+            (
+                counters.min_header_ms,
+                counters.max_header_ms,
+                counters.body_ms,
+            )
+        };
+        let adaptive = ScanTelemetry::new(100);
+        assert_eq!(limits(&adaptive), (1500, 1500, 2000));
+        adaptive.note_headers(200_000);
+        assert_eq!(limits(&adaptive), (1050, 1050, 2000));
+        {
+            let _earlier_probe = adaptive.track_header_limit(Duration::from_millis(1050));
+            let _later_probe = adaptive.track_header_limit(FAST_HEADER_FLOOR);
+            adaptive.note_headers(40_000);
+            assert_eq!(limits(&adaptive), (650, 1050, 2000));
+        }
+        adaptive.enter_download(true);
+        adaptive.note_headers(300_000);
+        assert_eq!(limits(&adaptive), (650, 650, 12000));
+
+        let regular = ScanTelemetry::new(100);
+        assert_eq!(limits(&regular), (1500, 1500, 2000));
+        regular.enter_download(false);
+        assert_eq!(limits(&regular), (8000, 8000, 12000));
+    }
 
     #[tokio::test(start_paused = true)]
     async fn first_valid_probe_shortens_99_in_flight_requests_from_their_own_starts() {
