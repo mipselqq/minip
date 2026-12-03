@@ -41,6 +41,7 @@ ApplicationWindow {
     property string removingSource: ""
     property int removalRequest: 0
     readonly property alias operations: profiles.operations
+    readonly property alias speedtest: profiles.speedtest
     readonly property bool foreground: visible && visibility !== Window.Minimized && visibility !== Window.Hidden
     readonly property bool canUseTableShortcut: !(Overlay.overlay && Overlay.overlay.visible) && !archive.visible
         && (!activeFocusItem || activeFocusItem.cursorPosition === undefined || activeFocusItem.readOnly === true)
@@ -176,7 +177,7 @@ ApplicationWindow {
 
     function requestScan(byConnectionTime) {
         problem = ""
-        backend.request("speedtest", {profiles: menuProfiles, by_connection_time: byConnectionTime})
+        speedtest.start(menuProfiles, byConnectionTime)
     }
 
     function editSettings() {
@@ -226,9 +227,6 @@ ApplicationWindow {
     Connections {
         target: profileTable
         function onGroupedChanged() { if (window.loadedUi && window.foreground) rememberLayout.restart() }
-        function onScanProgress(operation, reported, total) {
-            operations.observe({operation: operation, reported: reported, total: total})
-        }
     }
 
     Connections {
@@ -261,6 +259,7 @@ ApplicationWindow {
             profiles.restoreSelection(window.intent.selected)
             window.loadedUi = true
         }
+        function onReadyChanged() { if (!backend.ready) speedtest.lost() }
         function onUnavailable(message) {
             window.problem = message
             window.settingsRequest = 0
@@ -298,6 +297,7 @@ ApplicationWindow {
             if (command === "session_traffic" || command === "subscribe_core_logs") return
             if (clipboardDialog.handleReply(id, command, ok, data, failure)) return
             operations.cancelReply(id, ok)
+            speedtest.reply(id, ok, data)
             if (id === window.shareRequest) {
                 window.shareRequest = 0
                 if (ok) {
@@ -332,10 +332,12 @@ ApplicationWindow {
             if (command === "import")
                 window.loadedUi = false
             if (command === "select" || command === "set_ui" || command === "snapshot") return
-            operations.acknowledged(command, data)
+            if (command !== "speedtest") operations.acknowledged(command, data)
         }
         function onEventReceived(name, event) {
-            if (name === "operation") operations.observe(event)
+            if (name === "operation") {
+                if (!speedtest.observe(event)) operations.observe(event)
+            } else if (name === "scan_metrics") speedtest.update(event)
             else if (name === "diagnostic") window.problem = desktop.explain(event.failure || {})
             else if (name === "notification" && event.kind === "missing_profile_verification_failed") {
                 const message = event.replacement
@@ -478,7 +480,7 @@ ApplicationWindow {
             ToolSeparator {}
             ToolbarAction {
                 objectName: "diagnosticsButton"
-                readonly property int running: window.operations.activeOperations.length
+                readonly property int running: window.operations.activeOperations.length + (speedtest.engaged ? 1 : 0)
                 readonly property bool attention: window.problem !== "" || !!backend.connection.failure
                     || window.active.health?.state === "verification_failed"
                 label: running ? qsTr("Diagnostics · %1 running").arg(running) : qsTr("Diagnostics")
@@ -489,6 +491,11 @@ ApplicationWindow {
                 checked: profiles.trafficOpen
                 Accessible.description: attention ? qsTr("Connection or operation details need attention") : ""
                 onClicked: {
+                    if (speedtest.engaged) {
+                        speedtest.focusPage()
+                        checked = Qt.binding(() => profiles.trafficOpen)
+                        return
+                    }
                     if (!profiles.trafficOpen && (running || attention))
                         profiles.trafficTab = 0
                     profiles.trafficOpen = !profiles.trafficOpen
@@ -649,12 +656,19 @@ ApplicationWindow {
         }
     }
 
+    function reportOperationProblem(text) {
+        window.problem = text
+        if (!window.foreground) desktop.notify(qsTr("minip"), text)
+    }
+
+    Connections {
+        target: window.speedtest
+        function onProblem(text) { window.reportOperationProblem(text) }
+    }
+
     Connections {
         target: window.operations
-        function onProblem(text) {
-            window.problem = text
-            if (!window.foreground) desktop.notify(qsTr("minip"), text)
-        }
+        function onProblem(text) { window.reportOperationProblem(text) }
         function onPreviewReady(data) {
             window.importPreview = data
             if (window.foreground) confirmation.open()
@@ -670,13 +684,17 @@ ApplicationWindow {
             onTriggered: window.activate(window.menuProfile)
         }
         MenuItem {
-            text: qsTr("Speedtest")
+            text: qsTr("Speedtest: Download first")
             enabled: window.canScan
+            ToolTip.visible: highlighted
+            ToolTip.text: qsTr("Use when most profiles already respond.")
             onTriggered: window.requestScan(false)
         }
         MenuItem {
-            text: qsTr("Speedtest by Connection Time")
+            text: qsTr("Speedtest: Connection Time first")
             enabled: window.canScan
+            ToolTip.visible: highlighted
+            ToolTip.text: qsTr("Use for unfamiliar lists or frequent connection failures.")
             onTriggered: window.requestScan(true)
         }
     }

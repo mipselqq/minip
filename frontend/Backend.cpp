@@ -461,6 +461,7 @@ void Backend::handle(const QJsonObject &message)
         setConnection(next);
     } else if (!name.isEmpty() && !refresh && (m_foreground || name != "scan_progress")) {
         emit eventReceived(name, message.toVariantMap());
+        refresh = name == "scan_progress" && message.value("rank_changed").toBool();
     }
     if (refresh) {
         m_snapshotDirty = true;

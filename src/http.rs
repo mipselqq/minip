@@ -3,7 +3,7 @@ use crate::{
     state::{Expect, HttpVersion, Identity, Probe, TlsVersion, https_url, subscription_url},
 };
 use chrono::{Datelike, FixedOffset, Utc};
-use reqwest::{Client, Response, StatusCode, header};
+use reqwest::{Client, ClientBuilder, Response, StatusCode, header};
 use std::{
     net::{IpAddr, SocketAddr},
     time::{Duration, Instant},
@@ -21,23 +21,7 @@ pub fn happ_day() -> u32 {
 }
 
 pub fn client(gateway: Option<SocketAddr>, identity: Option<&Identity>) -> Result<Client, Failure> {
-    let setup = || {
-        Failure::new(
-            Scope::Client,
-            Stage::Setup,
-            Cause::InvalidInput,
-            "could not configure the HTTP client",
-        )
-    };
-    let mut builder = Client::builder()
-        .no_proxy()
-        .redirect(reqwest::redirect::Policy::none())
-        .connect_timeout(HTTP_TIMEOUT)
-        .pool_max_idle_per_host(0);
-    if let Some(gateway) = gateway {
-        builder = builder
-            .proxy(reqwest::Proxy::all(format!("socks5h://{gateway}")).map_err(|_| setup())?);
-    }
+    let mut builder = client_builder(gateway)?;
     if let Some(identity) = identity {
         builder = builder.user_agent(identity.user_agent(happ_day()));
         builder = match identity.http {
@@ -54,7 +38,40 @@ pub fn client(gateway: Option<SocketAddr>, identity: Option<&Identity>) -> Resul
             builder = builder.min_tls_version(version).max_tls_version(version);
         }
     }
-    builder.build().map_err(|_| setup())
+    builder.build().map_err(|_| client_setup_failure())
+}
+
+pub fn speedtest_client(gateway: SocketAddr) -> Result<Client, Failure> {
+    client_builder(Some(gateway))?
+        .no_gzip()
+        .no_brotli()
+        .no_deflate()
+        .no_zstd()
+        .build()
+        .map_err(|_| client_setup_failure())
+}
+
+fn client_builder(gateway: Option<SocketAddr>) -> Result<ClientBuilder, Failure> {
+    let mut builder = Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .connect_timeout(HTTP_TIMEOUT)
+        .pool_max_idle_per_host(0);
+    if let Some(gateway) = gateway {
+        let proxy = reqwest::Proxy::all(format!("socks5h://{gateway}"))
+            .map_err(|_| client_setup_failure())?;
+        builder = builder.proxy(proxy);
+    }
+    Ok(builder)
+}
+
+fn client_setup_failure() -> Failure {
+    Failure::new(
+        Scope::Client,
+        Stage::Setup,
+        Cause::InvalidInput,
+        "could not configure the HTTP client",
+    )
 }
 
 pub async fn headers(

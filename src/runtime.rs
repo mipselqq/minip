@@ -25,15 +25,19 @@ use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpStream},
     process::Command,
-    sync::{Semaphore, watch},
+    sync::{RwLock, Semaphore, watch},
     time::{Instant, sleep, timeout},
 };
 use tokio_util::sync::CancellationToken;
+
+pub(crate) const LISTENER_READINESS_LIMIT: Duration = Duration::from_secs(8);
+pub(crate) const LISTENER_CHECK_LIMIT: Duration = Duration::from_millis(300);
 
 #[derive(Clone)]
 pub struct Runner {
     dir: PathBuf,
     slots: Arc<Semaphore>,
+    test_traffic: Arc<RwLock<()>>,
     runtime: Option<PathBuf>,
     logs: LogHub,
     proxy_port: u16,
@@ -44,6 +48,7 @@ impl Runner {
         Self {
             dir,
             slots: Arc::new(Semaphore::new(12)),
+            test_traffic: Arc::new(RwLock::new(())),
             runtime: None,
             logs: LogHub::default(),
             proxy_port: 0,
@@ -84,6 +89,39 @@ impl Runner {
         policy: &Policy,
         interface: Option<&str>,
         log_context: core_log::Context,
+    ) -> Result<Session, Failure> {
+        self.start_guarded(profile, core, policy, interface, log_context, ())
+            .await
+    }
+
+    pub async fn start_test(
+        &self,
+        profile: &Profile,
+        core: Core,
+        interface: Option<&str>,
+        log_context: core_log::Context,
+        download: bool,
+    ) -> Result<Session, Failure> {
+        let policy = Policy::parse(crate::routing::PROXY).expect("built-in routing policy");
+        if download {
+            let guard = self.test_traffic.clone().write_owned().await;
+            self.start_guarded(profile, core, &policy, interface, log_context, guard)
+                .await
+        } else {
+            let guard = self.test_traffic.clone().read_owned().await;
+            self.start_guarded(profile, core, &policy, interface, log_context, guard)
+                .await
+        }
+    }
+
+    async fn start_guarded(
+        &self,
+        profile: &Profile,
+        core: Core,
+        policy: &Policy,
+        interface: Option<&str>,
+        log_context: core_log::Context,
+        guard: impl Send + 'static,
     ) -> Result<Session, Failure> {
         let binary = self.require(core)?;
         let _slot = self
@@ -145,6 +183,9 @@ impl Runner {
             };
             done_sender.send_replace(Some(failure));
             process_stop.cancel();
+            // A replacement scan can start immediately, but its traffic must
+            // wait for the cancelled test process to stop using the link.
+            drop(guard);
             drop(directory);
             drop(_slot);
             output.finish().await;
@@ -164,11 +205,11 @@ impl Runner {
             tokio::select! {
                 biased;
                 error = session.ended() => return Err(startup(error.message)),
-                ready = timeout(Duration::from_millis(300), ready) => {
+                ready = timeout(LISTENER_CHECK_LIMIT, ready) => {
                     if ready == Ok(true) { return Ok(session); }
                 }
             }
-            if start.elapsed() >= Duration::from_secs(8) {
+            if start.elapsed() >= LISTENER_READINESS_LIMIT {
                 return Err(startup(format!(
                     "{} did not open its local SOCKS listeners",
                     core.binary()

@@ -44,7 +44,6 @@ signals:
     void sortChanged();
     void orderAboutToChange();
     void orderChanged();
-    void scanProgress(qint64 operation, int reported, int total);
 
 private:
     enum Column { Number, Type, Core, Name, Headers, Rate, Rank, Rx, Tx, ColumnCount };
@@ -77,7 +76,7 @@ private:
     QTimer m_refreshTimer;
     QVariantList m_liveValues;
     qint64 m_scan = 0;
-    int m_scanTotal = 0;
+    qint64 m_latestScan = 0;
     QVariant m_generation;
     bool m_scanPublishing = false;
     bool m_ranksCurrent = false;

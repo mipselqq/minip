@@ -6,8 +6,8 @@ use crate::{
     platform::{self, Network},
     profile::{Import, Rejection, parse},
     runtime::{Proxy, Runner, Session, Traffic},
-    speed::{self, Candidate, Plan, Progress, ResultSet},
-    state::{self, Id, Intent, Mode, Modes, Routing, Settings, State, Store},
+    speed::{self, Candidate, Plan, Progress, ResultSet, ScanCounters, ScanTelemetry, Status},
+    state::{self, Id, Intent, Measurement, Mode, Modes, Routing, Settings, State, Store},
     tun::{Launcher, Tun},
 };
 use anyhow::{Context, Result, ensure};
@@ -197,6 +197,7 @@ enum FetchTarget {
 enum Completion {
     AuthorizingTun(u64),
     ScanProgress(u64, u64, Progress),
+    ScanMetrics(u64, u64, ScanCounters),
     ScanCompleted(u64, u64, ResultSet),
     Started(u64, Result<Prepared, Failure>),
     Exited(u64, Failure),
@@ -215,6 +216,13 @@ enum Completion {
     },
     ArchivePreview(u64, Result<Box<State>>),
     Exported(u64, PathBuf, Result<tempfile::NamedTempFile>),
+}
+
+struct ActiveScan {
+    task: Task,
+    started: Instant,
+    outcomes: BTreeMap<Id, Status>,
+    telemetry: Arc<ScanTelemetry>,
 }
 
 pub struct Control {
@@ -243,7 +251,7 @@ pub struct Control {
     fetches: HashMap<u64, (FetchTarget, Task)>,
     attempted_refresh: HashMap<Id, i64>,
     archive: Option<Task>,
-    scan: Option<(Task, BTreeMap<Id, Value>)>,
+    scan: Option<ActiveScan>,
     preview: Option<(Id, State)>,
     health_by_profile: HashMap<Id, bool>,
     closing: usize,
@@ -450,9 +458,17 @@ impl Control {
             json!({"id":source.id,"group":source.group,"automatic":source.automatic,"last_refresh":source.last_refresh,
                 "advertised_interval_secs":source.advertised_interval_secs})
         }).collect();
+        let scan_ranks = self.scan.as_ref().and_then(|ActiveScan { outcomes, .. }| {
+            outcomes
+                .values()
+                .any(|status| matches!(status, Status::Confirmed { .. } | Status::Failed { .. }))
+                .then(|| self.ranks(Some(outcomes)))
+        });
         json!({"revision":state.revision,"connection":self.connection_json(),"settings":state.settings,"groups":state.groups,"sources":sources,
-            "profiles":profiles,"routing":state.routing,"rules":state.rules,"scan_coverage":state.scan_coverage,"scan_outcomes":state.scan_outcomes,"ranks":self.ranks(),
-            "scan":self.scan.as_ref().map(|(task,_)| task.id),
+            "profiles":profiles,"routing":state.routing,"rules":state.rules,"scan_coverage":state.scan_coverage,"scan_outcomes":state.scan_outcomes,"ranks":self.ranks(None),
+            "scan":self.scan.as_ref().map(|scan| scan.task.id),"scan_ranks":scan_ranks,
+            "scan_metrics":self.scan.as_ref().map(|scan| scan.telemetry.counters()),
+            "scan_elapsed_ms":self.scan.as_ref().map(|scan| scan.started.elapsed().as_millis()),
             "ui":state.ui,"user_agent":state.settings.identity.user_agent(http::happ_day())})
     }
 
@@ -1675,7 +1691,16 @@ impl Control {
                 sample.network == self.network.key
                     && sample.endpoint == state.settings.speed_endpoint
             })
-            .map(|sample| (&sample.profile, sample))
+            .map(|sample| {
+                (
+                    (
+                        sample.profile.as_str(),
+                        sample.core,
+                        sample.revision.as_str(),
+                    ),
+                    sample,
+                )
+            })
             .collect();
         let mut unique = HashSet::new();
         let mut candidates = Vec::new();
@@ -1687,9 +1712,9 @@ impl Control {
             let core = select(&entry.profile, state.settings.preferred_core)
                 .map_err(anyhow::Error::msg)?
                 .core;
+            let revision = entry.profile.revision();
             let history = histories
-                .get(&id)
-                .filter(|sample| sample.core == core && sample.revision == entry.profile.revision())
+                .get(&(id.as_str(), core, revision.as_str()))
                 .map(|sample| (*sample).clone());
             candidates.push(Candidate {
                 id,
@@ -1707,6 +1732,9 @@ impl Control {
                 .transition
                 .as_ref()
                 .is_some_and(|pending| pending.intent.modes.tun);
+        let total = candidates.len();
+        let deep = state.settings.deep_scan;
+        let telemetry = ScanTelemetry::new(total);
         let plan = Plan {
             operation: id,
             runner: self.runner.clone(),
@@ -1716,39 +1744,56 @@ impl Control {
                 .then(|| self.network.interface.clone())
                 .flatten(),
             by_connection_time,
-            deep: state.settings.deep_scan,
+            deep,
             metered: metered || self.network.metered,
+            telemetry: telemetry.clone(),
         };
-        let total = candidates.len();
         self.stop_scan(Failure::cancelled()).await;
         let generation = self.network.generation;
         let tx = self.completed.clone();
+        let metrics = telemetry.clone();
         let handle = tokio::spawn(async move {
             let (progress, mut lines) = mpsc::channel(16);
             let result = speed::scan(plan, candidates, progress);
+            let mut last = metrics.counters();
+            let mut ticker = tokio::time::interval(Duration::from_millis(250));
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             tokio::pin!(result);
             loop {
                 tokio::select! {
                     Some(line) = lines.recv() => {
                         if tx.send(Completion::ScanProgress(id,generation,line)).await.is_err() { return; }
                     }
+                    _ = ticker.tick() => {
+                        let current = metrics.counters();
+                        if current != last {
+                            if tx.send(Completion::ScanMetrics(id,generation,current)).await.is_err() { return; }
+                            last = current;
+                        }
+                    }
                     result = &mut result => {
                         while let Ok(line) = lines.try_recv() {
                             if tx.send(Completion::ScanProgress(id,generation,line)).await.is_err() { return; }
                         }
+                        let _ = tx.send(Completion::ScanMetrics(id,generation,metrics.counters())).await;
                         let _ = tx.send(Completion::ScanCompleted(id,generation,result)).await;
                         break;
                     }
                 }
             }
         });
-        self.scan = Some((Task { id, handle }, BTreeMap::new()));
-        self.emit(json!({"event":"operation","operation":id,"phase":"scanning","total":total,"network_generation":generation})).await;
+        self.scan = Some(ActiveScan {
+            task: Task { id, handle },
+            started: Instant::now(),
+            outcomes: BTreeMap::new(),
+            telemetry,
+        });
+        self.emit(json!({"event":"operation","operation":id,"phase":"scanning","total":total,"network_generation":generation,"by_connection_time":by_connection_time,"deep":deep})).await;
         Ok(id)
     }
 
     async fn stop_scan(&mut self, failure: Failure) {
-        if let Some((task, _)) = self.scan.take() {
+        if let Some(ActiveScan { task, .. }) = self.scan.take() {
             let id = task.id;
             drop(task);
             self.outcome(id, Err(failure)).await;
@@ -1759,28 +1804,34 @@ impl Control {
         &mut self,
         id: u64,
         result: ResultSet,
-        mut outcomes: BTreeMap<Id, Value>,
+        mut outcomes: BTreeMap<Id, Status>,
     ) {
         let mut state = self.store.state.clone();
         let profiles: HashSet<_> = state.profiles.iter().map(|entry| &entry.id).collect();
         outcomes.retain(|profile, _| profiles.contains(profile));
-        for sample in result
+        let samples: HashMap<_, _> = result
             .samples
             .into_iter()
             .filter(|sample| profiles.contains(&sample.profile))
-        {
-            state.measurements.retain(|old| {
-                !(old.profile == sample.profile
-                    && old.revision == sample.revision
-                    && old.core == sample.core
-                    && old.endpoint == sample.endpoint
-                    && old.network == sample.network)
-            });
-            state.measurements.push(sample);
-        }
+            .map(|sample| (sample.profile.clone(), sample))
+            .collect();
+        state.measurements.retain(|old| {
+            !matches!(outcomes.get(&old.profile), Some(Status::Failed { key, .. }) if key.matches(old))
+                && !samples.get(&old.profile).is_some_and(|sample| same_measurement_scope(old, sample))
+        });
+        state.measurements.extend(samples.into_values());
         let data = json!({"coverage":result.coverage});
         state.scan_coverage = Some(result.coverage);
-        state.scan_outcomes = outcomes;
+        state.scan_outcomes = outcomes
+            .into_iter()
+            .map(|(profile, status)| {
+                let value = json!(Progress {
+                    profile: profile.clone(),
+                    status
+                });
+                (profile, value)
+            })
+            .collect();
         let status = match self.store.commit(state) {
             Ok(()) => {
                 self.changed("measurements").await;
@@ -1798,33 +1849,55 @@ impl Control {
         self.outcome(id, status).await;
     }
 
-    fn ranks(&self) -> Vec<Value> {
+    fn ranks(&self, live: Option<&BTreeMap<Id, Status>>) -> Vec<Value> {
         let state = &self.store.state;
         let entries: HashMap<_, _> = state
             .profiles
             .iter()
             .map(|entry| (&entry.id, entry))
             .collect();
-        let mut samples: Vec<_> = state
+        let comparable = |sample: &&Measurement| {
+            sample.network == self.network.key
+                && sample.endpoint == state.settings.speed_endpoint
+                && entries.get(&sample.profile).is_some_and(|entry| {
+                    let actual = self
+                        .active
+                        .as_ref()
+                        .filter(|active| active.profile == entry.id)
+                        .map(|active| active.session.core);
+                    let core = actual.or_else(|| {
+                        select(&entry.profile, state.settings.preferred_core)
+                            .ok()
+                            .map(|choice| choice.core)
+                    });
+                    core == Some(sample.core) && entry.profile.revision() == sample.revision
+                })
+        };
+        let mut current: HashMap<_, _> = state
             .measurements
             .iter()
-            .filter(|sample| {
-                sample.network == self.network.key
-                    && sample.endpoint == state.settings.speed_endpoint
-                    && entries.get(&sample.profile).is_some_and(|entry| {
-                        let actual = self
-                            .active
-                            .as_ref()
-                            .filter(|active| active.profile == entry.id)
-                            .map(|active| active.session.core);
-                        let core = actual.or_else(|| {
-                            select(&entry.profile, state.settings.preferred_core)
-                                .ok()
-                                .map(|choice| choice.core)
-                        });
-                        core == Some(sample.core) && entry.profile.revision() == sample.revision
-                    })
-            })
+            .filter(comparable)
+            .map(|sample| (&sample.profile, sample))
+            .collect();
+        for (profile, status) in live.into_iter().flatten() {
+            match status {
+                Status::Confirmed { measurement } if comparable(&measurement) => {
+                    current.insert(profile, measurement);
+                }
+                Status::Failed { key, .. }
+                    if current
+                        .get(profile)
+                        .is_some_and(|sample| key.matches(sample)) =>
+                {
+                    current.remove(profile);
+                }
+                _ => {}
+            }
+        }
+        let mut samples: Vec<_> = state
+            .profiles
+            .iter()
+            .filter_map(|entry| current.get(&entry.id).copied())
             .map(|sample| (speed::estimate(sample), sample))
             .collect();
         samples.sort_by_key(|(estimate, _)| *estimate);
@@ -1937,7 +2010,7 @@ impl Control {
         } else if self
             .scan
             .as_ref()
-            .is_some_and(|(task, _)| task.id == operation)
+            .is_some_and(|scan| scan.task.id == operation)
         {
             self.stop_scan(Failure::cancelled()).await;
         } else if self.fetches.remove(&operation).is_some() {
@@ -1972,24 +2045,43 @@ impl Control {
                 if generation != self.network.generation {
                     return;
                 }
-                let Some((task, outcomes)) = &mut self.scan else {
+                let Some(ActiveScan { task, outcomes, .. }) = &mut self.scan else {
                     return;
                 };
                 if task.id != id {
                     return;
                 }
-                if let Ok(value) = serde_json::to_value(&progress) {
-                    outcomes.insert(progress.profile, value.clone());
-                    self.emit(json!({"event":"scan_progress","operation":id,"network_generation":generation,"result":value})).await;
+                let rank_changed = match &progress.status {
+                    Status::Confirmed { .. } => true,
+                    Status::Failed { key, .. } => self
+                        .store
+                        .state
+                        .measurements
+                        .iter()
+                        .any(|sample| key.matches(sample)),
+                    _ => false,
+                };
+                let event = json!({"event":"scan_progress","operation":id,"network_generation":generation,"rank_changed":rank_changed,"result":progress});
+                outcomes.insert(progress.profile, progress.status);
+                self.emit(event).await;
+            }
+            Completion::ScanMetrics(id, generation, counters) => {
+                if generation == self.network.generation
+                    && let Some(scan) = &self.scan
+                    && scan.task.id == id
+                {
+                    let elapsed_ms = scan.started.elapsed().as_millis();
+                    self.emit(json!({"event":"scan_metrics","operation":id,"network_generation":generation,
+                        "elapsed_ms":elapsed_ms,"metrics":counters})).await;
                 }
             }
             Completion::ScanCompleted(id, generation, result) => {
                 if generation != self.network.generation
-                    || self.scan.as_ref().is_none_or(|(task, _)| task.id != id)
+                    || self.scan.as_ref().is_none_or(|scan| scan.task.id != id)
                 {
                     return;
                 }
-                let (_, outcomes) = self.scan.take().unwrap();
+                let ActiveScan { outcomes, .. } = self.scan.take().unwrap();
                 self.publish_scan(id, result, outcomes).await;
             }
             Completion::Started(id, result) => {
@@ -2145,6 +2237,14 @@ async fn forward_user_traffic(
     if let Some(active) = active {
         listener.forward(stream, &active.session, active.traffic.clone());
     }
+}
+
+fn same_measurement_scope(left: &Measurement, right: &Measurement) -> bool {
+    left.profile == right.profile
+        && left.revision == right.revision
+        && left.core == right.core
+        && left.endpoint == right.endpoint
+        && left.network == right.network
 }
 
 fn operation_failure(stage: Stage, message: impl Into<String>) -> Failure {

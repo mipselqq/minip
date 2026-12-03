@@ -68,8 +68,6 @@ ProfileTable::ProfileTable(Backend &backend, QObject *parent)
     connect(&m_refreshTimer, &QTimer::timeout, this, [this] {
         if (m_fullRefresh || !updateMeasurements())
             rebuild();
-        if (m_scan && !m_scanPublishing)
-            emit scanProgress(m_scan, m_provisional.size(), m_scanTotal);
     });
     connect(&backend, &Backend::foregroundChanged, this, [this] {
         if (!m_backend.foreground()) {
@@ -91,12 +89,12 @@ ProfileTable::ProfileTable(Backend &backend, QObject *parent)
             clearScan();
         }
         rebuild();
-        if (m_scan && !resumed)
-            emit scanProgress(m_scan, m_provisional.size(), m_scanTotal);
     });
     connect(&backend, &Backend::eventReceived, this, &ProfileTable::processEvent);
     connect(&backend, &Backend::connectionChanged, this, [this] {
         const auto connection = m_backend.connection();
+        if (connection.isEmpty())
+            m_latestScan = 0;
         const auto active = connection.value("active").toMap();
         const QVariant network = connection.value("network");
         const QVariantList values = {network, active.value("profile"), active.value("core"),
@@ -124,10 +122,9 @@ void ProfileTable::scheduleRefresh()
 
 void ProfileTable::clearScan()
 {
-    if (!m_provisional.isEmpty())
+    if (m_scan)
         m_fullRefresh = true;
     m_scan = 0;
-    m_scanTotal = 0;
     m_generation.clear();
     m_scanPublishing = false;
     m_provisional.clear();
@@ -138,12 +135,16 @@ void ProfileTable::processEvent(const QString &name, const QVariantMap &event)
     const qint64 operation = event.value("operation").toLongLong();
     if (name == "operation") {
         const auto phase = event.value("phase").toString();
+        const auto generation = event.value("network_generation");
         if (phase == "scanning") {
+            const auto network = m_backend.connection().value("network").toMap().value("generation");
+            if (operation <= m_latestScan || (network.isValid() && generation != network))
+                return;
             clearScan();
-            m_scan = operation;
-            m_scanTotal = event.value("total").toInt();
-            m_generation = event.value("network_generation");
-        } else if (m_scan && operation == m_scan) {
+            m_latestScan = m_scan = operation;
+            m_generation = generation;
+            scheduleRefresh();
+        } else if (m_scan && operation == m_scan && (!generation.isValid() || generation == m_generation)) {
             const bool publishes = phase == "completed" ||
                 (phase == "failed" && event.value("data").toMap().contains("coverage"));
             if (publishes) {
@@ -151,9 +152,8 @@ void ProfileTable::processEvent(const QString &name, const QVariantMap &event)
             } else if (phase == "cancelled" || phase == "failed") {
                 clearScan();
             }
-        }
-        if (phase == "scanning" || (m_scan && operation == m_scan) || phase == "cancelled" || phase == "failed")
             scheduleRefresh();
+        }
         return;
     }
     if (!m_backend.foreground() || name != "scan_progress" || !m_scan
@@ -360,18 +360,13 @@ ProfileTable::Row ProfileTable::makeRow(const QVariantMap &item, int number) con
     QVariant headers;
     if (!rank.value("headers_us").isNull())
         headers = rank.value("headers_us").toDouble() / 1000.0;
-    QVariant place = rank.value("place");
-    QVariant estimate = rank.value("estimated_ms");
+    const auto place = rank.value("place");
+    const auto estimate = rank.value("estimated_ms");
     if (outcome == "confirmed" && !progress.isEmpty()) {
-        const auto sample = result.value("measurement").toMap();
-        const auto body = sample.value("body_us").toDouble();
-        if (body > 0) {
-            rate = 8.0 * sample.value("bytes").toDouble() / body;
-            headers = sample.value("headers_us").toDouble() / 1000.0;
-            place.clear();
-            estimate.clear();
-            row.measurementTip = tr("Confirmed in the current scan. Site Rank updates when the scan is published.");
-        }
+        row.measurementTip = tr("Confirmed in the current scan");
+    } else if (outcome == "connection_time") {
+        if (headers.isNull())
+            headers = result.value("headers_us").toDouble() / 1000.0;
     } else if (outcome == "screening" && !progress.isEmpty()) {
         const auto body = result.value("body_us").toDouble();
         if (body > 0 && rate.isNull()) {
@@ -527,7 +522,10 @@ void ProfileTable::rebuild()
     const auto profiles = state.value("profiles").toList();
     m_ranks.clear();
     if (m_ranksCurrent) {
-        const auto confirmed = state.value("ranks").toList();
+        const auto live = state.value("scan_ranks");
+        const bool currentScan = m_scan && m_scan == state.value("scan").toLongLong();
+        const auto confirmed = currentScan && live.isValid() && !live.isNull()
+            ? live.toList() : state.value("ranks").toList();
         m_ranks.reserve(confirmed.size());
         for (const auto &item : confirmed) {
             const auto rank = item.toMap();

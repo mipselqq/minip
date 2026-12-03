@@ -221,14 +221,30 @@ for line in sys.stdin:
         reply(msg, {"operation": 26})
     elif cmd == "speedtest":
         assert msg["by_connection_time"] and set(msg["profiles"]) == {"p1", "p2"}
-        op(25, "scanning", total=2, network_generation=1)
+        state["scan"] = 25
+        op(25, "scanning", total=2, network_generation=1, by_connection_time=True, deep=False)
+        event("scan_metrics", operation=25, network_generation=1, elapsed_ms=1200, metrics=dict(
+            phase="download", total=2, attempted=1, confirmed=0, failed=0, deferred_pending=0,
+            connection_window=4, connection_in_flight=0, connection_started=1,
+            connection_succeeded=1, connection_cancelled=0, connection_timeouts=0,
+            download_requests=1, retries=0, payload_bytes=1024, listener_readiness_ms=8000,
+            listener_check_ms=300, body_ms=12000, min_header_ms=1250, max_header_ms=1250))
         event("scan_progress", operation=25, network_generation=0,
             result=dict(profile="p1", outcome="confirmed", measurement=dict(headers_us=1000, body_us=1000, bytes=999999)))
         event("scan_progress", operation=25, network_generation=1,
             result=dict(profile="p2", outcome="screening", headers_us=2500, body_us=3000, bytes=15000))
         reply(msg, {"operation": 25})
+    elif cmd == "test_confirm_rank":
+        state["scan_ranks"] = [dict(profile="p2", place=1, estimated_ms=127.5,
+            headers_us=2500, mbps=66.6667), *[dict(row, place=row["place"] + 1) for row in state["ranks"]]]
+        event("scan_progress", operation=25, network_generation=1, rank_changed=True,
+            result=dict(profile="p2", outcome="confirmed",
+                        measurement=dict(headers_us=2500, body_us=3000, bytes=25000)))
+        reply(msg)
     elif cmd == "cancel":
         assert msg["operation"] == 25
+        state.pop("scan_ranks", None)
+        state["scan"] = None
         op(25, "cancelled")
         event("scan_progress", operation=25, network_generation=1,
             result=dict(profile="p2", outcome="confirmed", measurement=dict(headers_us=1000, body_us=1000, bytes=999999)))

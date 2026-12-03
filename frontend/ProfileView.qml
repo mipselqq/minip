@@ -7,7 +7,8 @@ Item {
     id: view
     property var groups: backend.state.groups || []
     property bool foreground: true
-    property alias trafficOpen: traffic.visible
+    property alias trafficOpen: traffic.opened
+    readonly property alias speedtest: traffic.speedtest
     property alias trafficTab: traffic.currentTab
     property alias operations: traffic.operations
     property int diagnosticsHeight: 0
@@ -241,12 +242,6 @@ Item {
 
     FontMetrics { id: tableMetrics; font: prototype.font }
     Label { id: prototype; visible: false }
-    ItemDelegate {
-        id: sidebarMetrics
-        visible: false
-        text: "M"
-        bottomPadding: topPadding
-    }
 
     Connections {
         target: profileTable
@@ -285,7 +280,7 @@ Item {
 
         PixelListView {
             id: sidebar
-            readonly property int rowHeight: Math.ceil(Math.max(view.rowHeight, sidebarMetrics.implicitHeight))
+            readonly property int rowHeight: view.rowHeight
             readonly property int scrollbarGutter: contentHeight > height ? Math.ceil(sidebarScroll.implicitWidth) : 0
             wheelStep: rowHeight
             objectName: "sidebar"
@@ -300,7 +295,7 @@ Item {
                 parent: sidebar
                 anchors.fill: parent
                 z: -1
-                color: sidebarMetrics.palette.base
+                color: prototype.palette.base
             }
 
             ScrollBar.vertical: ScrollBar {
@@ -314,11 +309,12 @@ Item {
                 objectName: "sidebarGroupItem"
                 width: sidebar.width - sidebar.scrollbarGutter
                 height: sidebar.rowHeight
-                bottomPadding: topPadding
+                padding: 0
                 text: modelData.name
                 highlighted: view.sidebarGroup === modelData.id
-                palette.base: sidebar.surface.color
-                icon.name: modelData.managed_by ? "folder-download" : "folder"
+                readonly property color stripe: index % 2 ? palette.alternateBase : palette.base
+                readonly property color surface: highlighted ? Colors.selectionSurface(stripe, palette.highlight)
+                    : hovered ? Colors.blend(stripe, palette.highlight, 0.10) : stripe
                 onClicked: view.groupClicked(modelData.id)
                 Keys.onMenuPressed: view.groupMenu(modelData.id)
                 Keys.onDeletePressed: event => {
@@ -330,33 +326,17 @@ Item {
                 contentItem: Label {
                     id: groupLabel
                     text: groupItem.text
-                    font: groupItem.font
+                    font: prototype.font
+                    leftPadding: view.cellPadding
+                    rightPadding: view.cellPadding
                     textFormat: Text.PlainText
                     elide: Text.ElideRight
                     verticalAlignment: Text.AlignVCenter
-                    color: groupItem.highlighted && groupItem.visualFocus ? palette.highlightedText : palette.text
+                    font.bold: groupItem.visualFocus
+                    color: groupItem.highlighted
+                        ? Colors.selectionText(palette.text, groupItem.surface, palette.highlightedText) : palette.text
                 }
-                Binding {
-                    // Keep the sidebar selection subdued while retaining the style's shape.
-                    target: groupItem.background
-                    property: "opacity"
-                    value: 0.24
-                    when: !!groupItem.background && groupItem.highlighted && !groupItem.visualFocus
-                }
-                Rectangle {
-                    anchors.top: parent.top
-                    anchors.bottom: parent.bottom
-                    anchors.left: parent.left
-                    anchors.right: parent.right
-                    anchors.leftMargin: Math.max(2, groupItem.leftInset - 2)
-                    anchors.rightMargin: Math.max(2, groupItem.rightInset - 2)
-                    anchors.topMargin: Math.max(2, groupItem.topInset)
-                    anchors.bottomMargin: Math.max(2, groupItem.bottomInset)
-                    radius: Math.max(0, groupItem.leftInset - 2)
-                    color: "transparent"
-                    border.width: 1
-                    border.color: Colors.blend(groupItem.palette.window, groupItem.palette.windowText, 0.15)
-                }
+                background: Rectangle { color: groupItem.surface }
                 TapHandler {
                     acceptedButtons: Qt.RightButton
                     onTapped: view.groupMenu(groupItem.modelData.id)
@@ -722,7 +702,6 @@ Item {
             }
             ConnectionDrawer {
                 id: traffic
-                visible: false
                 Layout.fillWidth: true
                 Layout.preferredHeight: view.clampDiagnosticsHeight(view.diagnosticsHeight
                     || Math.min(290, Math.max(148, view.height * 0.43)))

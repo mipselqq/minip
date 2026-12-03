@@ -98,6 +98,191 @@ async fn disconnected_modes_are_gated_persisted_and_restored_from_archive() {
 }
 
 #[tokio::test]
+async fn speedtest_confirms_on_slow_and_fast_links_and_cancels_live_ranks() {
+    let Some(cores) = std::env::var_os("MINIP_TEST_CORE_DIR") else {
+        return;
+    };
+    let temp = tempfile::tempdir().unwrap();
+    let fixture = Fixture::new(temp.path()).await;
+    let stalled = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let second = format!("socks5://{}#slow-start", stalled.local_addr().unwrap());
+    let (release, released) = tokio::sync::watch::channel(false);
+    let target = fixture.address;
+    tokio::spawn(async move {
+        while let Ok((socket, _)) = stalled.accept().await {
+            let mut released = released.clone();
+            tokio::spawn(async move {
+                if released.wait_for(|ready| *ready).await.is_ok() {
+                    let _ = forward(socket, target).await;
+                }
+            });
+        }
+    });
+
+    let mut wire = Wire::open(temp.path(), &cores).await;
+    let group = wire
+        .command(json!({"command":"create_group","name":"Local"}))
+        .await["group"]
+        .clone();
+    wire.command(
+        json!({"command":"paste","group":group,"text":format!("{}\n{second}", fixture.profile)}),
+    )
+    .await;
+    let initial = wire.command(json!({"command":"snapshot"})).await;
+    let ids: Vec<_> = initial["profiles"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| row["id"].clone())
+        .collect();
+    assert_eq!(ids.len(), 2);
+    let mut settings = initial["settings"].clone();
+    settings["speed_endpoint"] = json!(fixture.url("/download"));
+    settings["deep_scan"] = json!(true);
+    wire.command(json!({"command":"apply_settings","settings":settings}))
+        .await;
+    fixture.download_rate.store(125_000, Ordering::Relaxed);
+
+    let scan = json!({"command":"speedtest","profiles":ids,"by_connection_time":true});
+    let old = wire.command(scan.clone()).await["operation"]
+        .as_u64()
+        .unwrap();
+    let first = tokio::time::timeout(
+        Duration::from_secs(5),
+        wire.wait(|event| event["operation"] == old && event["result"]["outcome"] == "confirmed"),
+    )
+    .await
+    .expect("a pending probe delayed the first confirmation");
+    assert_eq!(first["result"]["profile"], ids[0]);
+    let live = wire.command(json!({"command":"snapshot"})).await;
+    assert_eq!(live["scan"], old);
+    assert_eq!(live["ranks"], json!([]));
+    assert_eq!(live["scan_ranks"][0]["place"], 1.0);
+    wire.command(json!({"command":"cancel","operation":old}))
+        .await;
+    assert_eq!(wire.operation(old).await["phase"], "cancelled");
+    assert_eq!(
+        wire.command(json!({"command":"snapshot"})).await["ranks"],
+        json!([])
+    );
+    release.send_replace(true);
+
+    let interrupted = wire.command(scan.clone()).await["operation"]
+        .as_u64()
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while fixture.active_downloads.load(Ordering::Relaxed) == 0 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
+    wire.command(json!({"command":"cancel","operation":interrupted}))
+        .await;
+
+    for (mbps, tolerance) in [
+        (1.0, 0.15),
+        (10.0, 0.15),
+        (30.0, 0.15),
+        (100.0, 0.15),
+        (300.0, 0.25),
+    ] {
+        let rate = (mbps * 125_000.0) as usize;
+        let (lower, upper) = (mbps * (1.0 - tolerance), mbps * (1.0 + tolerance));
+        fixture.download_rate.store(rate, Ordering::Relaxed);
+        let run = wire.command(scan.clone()).await["operation"]
+            .as_u64()
+            .unwrap();
+        let completed = wire.operation(run).await;
+        assert_eq!(completed["phase"], "completed", "{completed}");
+        assert_eq!(completed["data"]["coverage"]["attempted"], 2);
+        assert_eq!(completed["data"]["coverage"]["confirmed"], 2);
+        let committed = wire.command(json!({"command":"snapshot"})).await;
+        let rank = committed["ranks"].as_array().unwrap();
+        assert_eq!(rank.len(), 2);
+        for row in rank {
+            let mbps = row["mbps"].as_f64().unwrap();
+            assert!(
+                (lower..=upper).contains(&mbps),
+                "{mbps} outside {lower}–{upper} Mbps"
+            );
+        }
+    }
+
+    fixture.download_status.store(503, Ordering::Relaxed);
+    let run = wire.command(scan.clone()).await["operation"]
+        .as_u64()
+        .unwrap();
+    let failed = wire.operation(run).await;
+    assert_eq!(failed["failure"]["scope"], "service");
+    assert_eq!(
+        wire.command(json!({"command":"snapshot"})).await["ranks"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+
+    fixture.download_status.store(404, Ordering::Relaxed);
+    let run = wire.command(scan).await["operation"].as_u64().unwrap();
+    assert_eq!(
+        wire.operation(run).await["data"]["coverage"]["confirmed"],
+        0
+    );
+    assert_eq!(
+        wire.command(json!({"command":"snapshot"})).await["ranks"],
+        json!([])
+    );
+
+    fixture.download_status.store(200, Ordering::Relaxed);
+    let mut additional = Vec::new();
+    for index in 0..5 {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        additional.push(format!(
+            "socks5://{}#profile-{index}",
+            listener.local_addr().unwrap()
+        ));
+        tokio::spawn(async move {
+            while let Ok((socket, _)) = listener.accept().await {
+                tokio::spawn(forward(socket, target));
+            }
+        });
+    }
+    wire.command(json!({"command":"paste","group":group,"text":additional.join("\n")}))
+        .await;
+    settings["deep_scan"] = json!(false);
+    wire.command(json!({"command":"apply_settings","settings":settings}))
+        .await;
+    let state = wire.command(json!({"command":"snapshot"})).await;
+    let profiles: Vec<_> = state["profiles"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| row["id"].clone())
+        .collect();
+    let fast = wire
+        .command(json!({"command":"speedtest","profiles":profiles}))
+        .await["operation"]
+        .as_u64()
+        .unwrap();
+    assert_eq!(
+        wire.operation(fast).await["data"]["coverage"],
+        json!({"attempted":7,"confirmed":7,"stop":"exhausted","total":7})
+    );
+    let metrics = wire
+        .pending
+        .iter()
+        .rev()
+        .find(|event| event["event"] == "scan_metrics" && event["operation"] == fast)
+        .unwrap();
+    assert_eq!(metrics["metrics"]["confirmed"], 7);
+    assert_eq!(metrics["metrics"]["attempted"], 7);
+    assert!(metrics["metrics"]["download_requests"].as_u64().unwrap() >= 7);
+    assert!(metrics["metrics"]["payload_bytes"].as_u64().unwrap() > 0);
+    assert_eq!(fixture.peak_downloads.load(Ordering::Relaxed), 1);
+}
+
+#[tokio::test]
 async fn frontend_protocol_with_real_core_and_local_https() {
     let Some(cores) = std::env::var_os("MINIP_TEST_CORE_DIR") else {
         return;
@@ -439,6 +624,10 @@ struct Fixture {
     delay_list: Arc<AtomicBool>,
     empty_list: Arc<AtomicBool>,
     probe_status: Arc<AtomicUsize>,
+    download_rate: Arc<AtomicUsize>,
+    download_status: Arc<AtomicUsize>,
+    active_downloads: Arc<AtomicUsize>,
+    peak_downloads: Arc<AtomicUsize>,
 }
 
 impl Fixture {
@@ -461,6 +650,10 @@ impl Fixture {
             delay_list: Arc::default(),
             empty_list: Arc::default(),
             probe_status: Arc::new(AtomicUsize::new(200)),
+            download_rate: Arc::default(),
+            download_status: Arc::new(AtomicUsize::new(200)),
+            active_downloads: Arc::default(),
+            peak_downloads: Arc::default(),
         };
         let (probes, lists, delay_list) = (
             fixture.probes.clone(),
@@ -469,6 +662,10 @@ impl Fixture {
         );
         let empty_list = fixture.empty_list.clone();
         let probe_status = fixture.probe_status.clone();
+        let download_rate = fixture.download_rate.clone();
+        let download_status = fixture.download_status.clone();
+        let peak_downloads = fixture.peak_downloads.clone();
+        let in_flight = fixture.active_downloads.clone();
         tokio::spawn(async move {
             while let Ok((socket, _)) = https.accept().await {
                 let (accept, probes, lists, delay_list, profile) = (
@@ -480,11 +677,20 @@ impl Fixture {
                 );
                 let empty_list = empty_list.clone();
                 let probe_status = probe_status.clone();
+                let download_rate = download_rate.clone();
+                let download_status = download_status.clone();
+                let peak_downloads = peak_downloads.clone();
+                let in_flight = in_flight.clone();
                 tokio::spawn(async move {
-                    let mut socket = accept.accept(socket).await.unwrap();
+                    let Ok(mut socket) = accept.accept(socket).await else {
+                        return;
+                    };
                     let mut request = Vec::new();
                     while !request.ends_with(b"\r\n\r\n") {
-                        request.push(socket.read_u8().await.unwrap());
+                        let Ok(byte) = socket.read_u8().await else {
+                            return;
+                        };
+                        request.push(byte);
                     }
                     let request = String::from_utf8(request).unwrap();
                     let mut parts = request.split_whitespace();
@@ -515,10 +721,35 @@ impl Fixture {
                             .parse::<usize>()
                             .unwrap();
                         assert!(count <= 8_000_000);
+                        status = download_status.load(Ordering::Relaxed);
                         vec![b'x'; count]
                     };
                     let _ = socket.write_all(format!("HTTP/1.1 {status} Status\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",bytes.len()).as_bytes()).await;
-                    let _ = socket.write_all(&bytes).await;
+                    let rate = download_rate.load(Ordering::Relaxed);
+                    if rate > 0
+                        && target.starts_with("/download")
+                        && bytes.len() > 1024
+                        && status == 200
+                    {
+                        let active = in_flight.fetch_add(1, Ordering::Relaxed) + 1;
+                        peak_downloads.fetch_max(active, Ordering::Relaxed);
+                        let start = tokio::time::Instant::now();
+                        let mut sent = 0;
+                        for chunk in bytes.chunks(32_000) {
+                            sent += chunk.len();
+                            let wait = Duration::from_secs_f64(sent as f64 / rate as f64);
+                            tokio::select! {
+                                _ = socket.read_u8() => break,
+                                _ = tokio::time::sleep_until(start + wait) => {}
+                            }
+                            if socket.write_all(chunk).await.is_err() {
+                                break;
+                            }
+                        }
+                        in_flight.fetch_sub(1, Ordering::Relaxed);
+                    } else {
+                        let _ = socket.write_all(&bytes).await;
+                    }
                     let _ = socket.shutdown().await;
                 });
             }

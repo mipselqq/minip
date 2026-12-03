@@ -6,6 +6,11 @@ Pane {
     id: drawer
     objectName: "connectionDrawer"
     property bool activeWindow: false
+    property bool opened: false
+    visible: opened
+    property alias speedtest: speedtestPage
+    property int previousTab: 0
+    property bool previouslyOpened: false
     property alias operations: operationsPane
     signal authorizeTun()
     readonly property var active: backend.connection.active || ({})
@@ -27,7 +32,8 @@ Pane {
         + tabRow.implicitHeight + (currentTab === 0
             ? operationsPane.implicitHeight + 2 * connectionPage.spacing + connectionActions.implicitHeight
                 + connectionHeader.implicitHeight + 24
-            : currentTab === 1 ? coreEntries.implicitHeight : applicationEntries.implicitHeight)
+            : currentTab === 1 ? coreEntries.implicitHeight
+            : currentTab === 2 ? applicationEntries.implicitHeight : speedtestPage.minimumContentHeight)
 
     ListModel { id: connectionModel }
 
@@ -121,7 +127,14 @@ Pane {
         id: stats
         property var counters: ({})
         property string address: counters.ip || ""
+        property string localAddress: ""
         Layout.fillWidth: true
+
+        Binding {
+            target: stats.background?.radius !== undefined ? stats.background : null
+            property: "radius"
+            value: 4
+        }
 
         contentItem: GridLayout {
             columns: 2
@@ -149,6 +162,21 @@ Pane {
                     ToolTip.text: text
                 }
             }
+            Label {
+                text: qsTr("Local IP")
+                visible: stats.localAddress !== ""
+            }
+            Label {
+                objectName: "listenerAddress"
+                Layout.fillWidth: true
+                visible: stats.localAddress !== ""
+                text: stats.localAddress
+                textFormat: Text.PlainText
+                elide: Text.ElideRight
+                ToolTip.visible: truncated && localAddressHover.hovered
+                ToolTip.text: text
+                HoverHandler { id: localAddressHover }
+            }
             Label { text: qsTr("Peak Rx") }
             Label { text: drawer.peak(stats.counters.peak_rx_mbps) }
             Label { text: qsTr("Received") }
@@ -171,11 +199,12 @@ Pane {
             TabBar {
                 id: tabs
                 objectName: "diagnosticsTabs"
-                Layout.preferredWidth: Math.min(350, parent.width - closeTab.implicitWidth - 2 * parent.spacing)
+                Layout.preferredWidth: Math.min(440, parent.width - closeTab.implicitWidth - 2 * parent.spacing)
                 clip: true
                 TabButton { text: qsTr("Connections") }
                 TabButton { text: qsTr("Core") }
                 TabButton { text: qsTr("Application") }
+                TabButton { id: speedtestTab; text: qsTr("Speedtest") }
             }
             Item { Layout.fillWidth: true }
             ToolButton {
@@ -183,7 +212,8 @@ Pane {
                 text: qsTr("Close panel")
                 icon.name: "window-close"
                 display: AbstractButton.IconOnly
-                onClicked: drawer.visible = false
+                enabled: !speedtestPage.engaged
+                onClicked: drawer.opened = false
                 ToolTip.visible: hovered
                 ToolTip.text: text
             }
@@ -201,15 +231,8 @@ Pane {
                 RowLayout {
                     id: connectionActions
                     Layout.fillWidth: true
-                    visible: (backend.ready && backend.proxy !== "")
-                        || backend.connection.failure?.cause === "authorization_required"
+                    visible: backend.connection.failure?.cause === "authorization_required"
                     Item { Layout.fillWidth: true }
-                    Label {
-                        objectName: "listenerAddress"
-                        visible: backend.ready && backend.proxy !== ""
-                        text: qsTr("Local proxy %1").arg(backend.proxy)
-                        textFormat: Text.PlainText
-                    }
                     ToolButton {
                         objectName: "authorizeTun"
                         text: qsTr("Authorize TUN…")
@@ -350,6 +373,7 @@ Pane {
                                 title: qsTr("Proxy")
                                 counters: drawer.sample.proxy || ({})
                                 address: counters.ip || drawer.active.health?.result?.ip || ""
+                                localAddress: backend.ready ? backend.proxy : ""
                             }
                             Stats {
                                 title: qsTr("Host")
@@ -387,6 +411,23 @@ Pane {
                 notice: backend.applicationLog.evicted
                     ? qsTr("%1 older entries removed").arg(backend.applicationLog.evicted) : ""
                 emptyText: qsTr("No application activity.")
+            }
+
+            SpeedtestPage {
+                id: speedtestPage
+                foreground: drawer.activeWindow
+                onFocusPage: tabs.currentIndex = speedtestTab.TabBar.index
+                onEngagedChanged: {
+                    if (engaged) {
+                        drawer.previousTab = tabs.currentIndex
+                        drawer.previouslyOpened = drawer.opened
+                        focusPage()
+                        drawer.opened = true
+                    } else {
+                        tabs.currentIndex = drawer.previousTab
+                        drawer.opened = drawer.previouslyOpened
+                    }
+                }
             }
         }
     }
