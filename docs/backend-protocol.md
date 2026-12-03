@@ -159,6 +159,8 @@ State defaults to `$XDG_STATE_HOME/minip` or `$HOME/.local/state/minip`. It cont
 
 TUN uses a root-owned `/usr/libexec/minip/minip-tun-helper`, its fixed root-owned `/usr/libexec/minip/cores/sing-box`, and the installed PolicyKit action from `linux/org.minip.tun.policy`. The first TUN request uses the desktop authorization agent. On successful setup the helper registers the active local user for future invocations of that specific action. The helper accepts only a bounded setup frame with a loopback port and physical interface, and leases the dedicated TUN routes to the frontend backend process through the held stdin pipe. It limits captured traffic to the requesting UID, with an explicit physical-interface path for bound core sockets. The helper removes its routes on exit and reconciles stale ownership when restarted. Linux desktop authorization and application/core packaging are separate from the development setup.
 
+An unsuccessful PolicyKit invocation surfaces `authorization_required` and waits for an explicit retry. The failure message distinguishes a dismissed dialog from a refusal or launcher error. Updated helpers report fixed diagnostics for capture-binary, interface, route-ownership, capture-startup, route-installation and authorization-registration failures. A helper that exits without identifying a setup failure reports that it exited before the interface was ready.
+
 ## Verification and coverage
 
 The tested release executables were Xray 26.11.9, sing-box 1.14.7 and Mihomo 1.19.34. Core configuration and SOCKS routing checks used these releases and local synthetic endpoints. The checked-in subscription corpus runs only through the offline production parser and adapter renderer. It never supplies a network endpoint to runtime tests.

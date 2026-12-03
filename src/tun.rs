@@ -40,6 +40,75 @@ const BYPASS: &str = "10807";
 const CAPTURE: &str = "10808";
 const OWNER: &str = "/run/minip-tun-owner.json";
 
+// pkexec forwards the helper's exit status. Keep these separate from its
+// own 126 and 127 and send only fixed diagnostic messages across the boundary.
+#[derive(Clone, Copy, Debug)]
+#[repr(i32)]
+enum HelperFailure {
+    CaptureBinary = 20,
+    NetworkPath = 21,
+    RouteOwnership = 22,
+    CaptureStartup = 23,
+    Routes = 24,
+    AuthorizationRule = 25,
+}
+
+impl HelperFailure {
+    const ALL: [Self; 6] = [
+        Self::CaptureBinary,
+        Self::NetworkPath,
+        Self::RouteOwnership,
+        Self::CaptureStartup,
+        Self::Routes,
+        Self::AuthorizationRule,
+    ];
+}
+
+impl std::fmt::Display for HelperFailure {
+    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        out.write_str(match self {
+            Self::CaptureBinary => "the trusted sing-box capture binary is unavailable",
+            Self::NetworkPath => "the physical network interface is unavailable or invalid",
+            Self::RouteOwnership => "could not claim ownership of the Linux TUN routes",
+            Self::CaptureStartup => "sing-box could not bring up the Linux TUN interface",
+            Self::Routes => "Linux refused to install the TUN routes",
+            Self::AuthorizationRule => "could not save authorization for unattended TUN recovery",
+        })
+    }
+}
+
+fn helper_start_failure(code: Option<i32>) -> Failure {
+    let authorization = |message| {
+        Failure::new(
+            Scope::Client,
+            Stage::TunSetup,
+            Cause::AuthorizationRequired,
+            message,
+        )
+    };
+    match code {
+        Some(126) => authorization("TUN authorization was dismissed"),
+        Some(127) => {
+            authorization("PolicyKit did not authorize or could not launch the TUN helper")
+        }
+        _ => {
+            let failure = HelperFailure::ALL
+                .into_iter()
+                .find(|failure| Some(*failure as i32) == code);
+            match failure {
+                Some(HelperFailure::CaptureBinary) => Failure::new(
+                    Scope::Client,
+                    Stage::TunSetup,
+                    Cause::MissingCore,
+                    HelperFailure::CaptureBinary.to_string(),
+                ),
+                Some(failure) => tun_failure(&failure.to_string()),
+                None => tun_failure("the TUN helper exited before the interface was ready"),
+            }
+        }
+    }
+}
+
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Setup {
@@ -156,20 +225,12 @@ impl Launcher {
                     Cause::ProcessExited,
                     "Linux TUN capture stopped",
                 )
-            } else if exit
-                .ok()
-                .and_then(Result::ok)
-                .and_then(|status| status.code())
-                == Some(126)
-            {
-                Failure::new(
-                    Scope::Client,
-                    Stage::TunSetup,
-                    Cause::AuthorizationRequired,
-                    "TUN authorization was dismissed",
-                )
             } else {
-                tun_failure("TUN authorization or interface setup failed")
+                helper_start_failure(
+                    exit.ok()
+                        .and_then(Result::ok)
+                        .and_then(|status| status.code()),
+                )
             };
             drop(lease);
             sender.send_replace(Some(failure));
@@ -188,7 +249,7 @@ impl Launcher {
                 .await
                 .ok()
                 .and_then(|value| value.clone())
-                .unwrap_or_else(|| tun_failure("TUN authorization or interface setup failed")));
+                .unwrap_or_else(|| helper_start_failure(None)));
         }
         Ok(owner)
     }
@@ -270,7 +331,16 @@ pub fn capture_config(port: u16) -> Value {
     })
 }
 
-pub async fn helper() -> Result<()> {
+pub async fn helper_exit_code() -> i32 {
+    match helper().await {
+        Ok(()) => 0,
+        Err(error) => error
+            .downcast_ref::<HelperFailure>()
+            .map_or(1, |failure| *failure as i32),
+    }
+}
+
+async fn helper() -> Result<()> {
     ensure!(
         Uid::effective().is_root() && std::env::args_os().len() == 1,
         "expected authorized TUN helper invocation"
@@ -281,14 +351,11 @@ pub async fn helper() -> Result<()> {
     ensure!(uid != 0, "root cannot request a desktop tunnel");
     let user = User::from_uid(Uid::from_raw(uid))?.context("unknown user")?;
     let executable = Path::new(CAPTURE_CORE);
-    ensure!(
-        executable
-            .metadata()
-            .is_ok_and(|metadata| metadata.is_file()
-                && metadata.uid() == 0
-                && metadata.mode() & 0o022 == 0),
-        "missing trusted sing-box capture binary"
-    );
+    if !executable.metadata().is_ok_and(|metadata| {
+        metadata.is_file() && metadata.uid() == 0 && metadata.mode() & 0o022 == 0
+    }) {
+        anyhow::bail!(HelperFailure::CaptureBinary);
+    }
     let input = std::io::stdin().as_fd().try_clone_to_owned()?;
     let mut input = tokio::net::unix::pipe::Receiver::from_owned_fd(input)?;
     let mut line = Vec::new();
@@ -314,16 +381,17 @@ pub async fn helper() -> Result<()> {
                 .interface
                 .bytes()
                 .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b'.')),
-        "invalid network path"
+        HelperFailure::NetworkPath
     );
     ensure!(
         std::process::Command::new(IP)
             .args(["link", "show", "dev", &setup.interface])
             .stdout(Stdio::null())
             .stderr(Stdio::null())
-            .status()?
+            .status()
+            .context(HelperFailure::NetworkPath)?
             .success(),
-        "physical interface disappeared"
+        HelperFailure::NetworkPath
     );
     let run_lock = OpenOptions::new()
         .read(true)
@@ -331,10 +399,11 @@ pub async fn helper() -> Result<()> {
         .create(true)
         .truncate(false)
         .mode(0o600)
-        .open("/run/minip-tun.lock")?;
+        .open("/run/minip-tun.lock")
+        .context(HelperFailure::RouteOwnership)?;
     let _lock = Flock::lock(run_lock, FlockArg::LockExclusiveNonblock)
-        .map_err(|_| anyhow::anyhow!("another TUN helper owns capture"))?;
-    let _owner = RouteOwner::claim(uid, &setup.interface)?;
+        .map_err(|_| anyhow::anyhow!(HelperFailure::RouteOwnership))?;
+    let _owner = RouteOwner::claim(uid, &setup.interface).context(HelperFailure::RouteOwnership)?;
     let logs = LogHub::default();
     let (ready, status) = tokio::sync::oneshot::channel();
     let run = capture(
@@ -466,11 +535,11 @@ async fn capture(
     user: &str,
     output: CaptureOutput,
 ) -> Result<()> {
-    ensure!(!device_exists(), "TUN interface name is already in use");
-    let dir = tempfile::tempdir()?;
+    ensure!(!device_exists(), HelperFailure::RouteOwnership);
+    let dir = tempfile::tempdir().context(HelperFailure::CaptureStartup)?;
     let mut config = capture_config(setup.port);
     core_log::enable(Core::SingBox, &mut config);
-    write_config(dir.path(), &config)?;
+    write_config(dir.path(), &config).context(HelperFailure::CaptureStartup)?;
     let mut core = owned_command(executable)
         .env_clear()
         .current_dir(dir.path())
@@ -478,7 +547,8 @@ async fn capture(
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .spawn()?;
+        .spawn()
+        .context(HelperFailure::CaptureStartup)?;
     let origin = Origin::new(
         Core::SingBox,
         core_log::Context {
@@ -506,10 +576,12 @@ async fn capture(
             }
             Ok::<(), anyhow::Error>(())
         })
-        .await??;
-        rules.install()?;
+        .await
+        .context(HelperFailure::CaptureStartup)?
+        .context(HelperFailure::CaptureStartup)?;
+        rules.install().context(HelperFailure::Routes)?;
         if install_rule {
-            authorize_again(uid, user)?;
+            authorize_again(uid, user).context(HelperFailure::AuthorizationRule)?;
         }
         let _ = output.ready.send(());
         ensure!(core.wait().await?.success(), "TUN capture process stopped");
@@ -650,6 +722,64 @@ fn authorize_again(uid: u32, user: &str) -> Result<()> {
 mod tests {
     use super::*;
     use tokio::net::TcpListener;
+
+    #[tokio::test]
+    async fn launcher_distinguishes_authorization_from_helper_setup_failures() {
+        let directory = tempfile::tempdir().unwrap();
+        let script = directory.path().join("helper");
+        let proxy = SocketAddr::from((Ipv4Addr::LOCALHOST, 10808));
+        for (code, cause, message) in [
+            (
+                126,
+                Cause::AuthorizationRequired,
+                "TUN authorization was dismissed",
+            ),
+            (
+                127,
+                Cause::AuthorizationRequired,
+                "PolicyKit did not authorize or could not launch the TUN helper",
+            ),
+            (
+                24,
+                Cause::StartFailed,
+                "Linux refused to install the TUN routes",
+            ),
+            (
+                1,
+                Cause::StartFailed,
+                "the TUN helper exited before the interface was ready",
+            ),
+        ] {
+            std::fs::write(&script, format!("#!/bin/sh\nexit {code}\n")).unwrap();
+            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
+            let launcher = Launcher {
+                helper: Some(script.clone()),
+                ..Launcher::default()
+            };
+            let (sender, _) = watch::channel(None);
+            let result = launcher
+                .start(
+                    proxy,
+                    "eth0".into(),
+                    LogHub::default(),
+                    core_log::Context {
+                        source: Source::Tun,
+                        session: None,
+                        operation: None,
+                        profile: None,
+                    },
+                    sender,
+                    async || {},
+                )
+                .await;
+            let Err(failure) = result else {
+                panic!("failed helper reported ready");
+            };
+            assert_eq!(failure.stage, Stage::TunSetup);
+            assert_eq!(failure.cause, cause);
+            assert_eq!(failure.message, message);
+        }
+    }
 
     #[tokio::test]
     async fn helper_frames_keep_streams_and_parent_lifecycle() {
