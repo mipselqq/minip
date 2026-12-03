@@ -22,6 +22,8 @@ ColumnLayout {
     property real elapsed: 0
     property bool withDeadlines: false
     readonly property var presented: foreground && visible && !pendingRequest ? status : null
+    readonly property bool reportsProbes: typeof presented?.probe_started === "number"
+    readonly property bool probing: presented?.phase === "probing"
     readonly property int skipped: presented?.fall_short_skipped ?? 0
     readonly property int settled: presented ? presented.confirmed + presented.failed + skipped : 0
     readonly property real minimumContentHeight: titleRow.implicitHeight
@@ -122,6 +124,7 @@ ColumnLayout {
         if (cancelling) return qsTr("Cancelling speedtest…")
         if (pendingRequest || engaged && !presented) return qsTr("Preparing speedtest…")
         switch (presented?.phase) {
+        case "probing": return qsTr("Probing profiles")
         case "download": return qsTr("Measuring download speed")
         case "confirming": return qsTr("Rechecking finalists")
         case "finished": return qsTr("Publishing results…")
@@ -213,6 +216,9 @@ ColumnLayout {
         visible: !!page.presented
         text: {
             if (!page.presented) return ""
+            if (page.probing && page.reportsProbes)
+                return qsTr("%1 of %2 probes finished (%3 valid replies)")
+                    .arg(page.presented.probe_finished).arg(page.total).arg(page.presented.probe_valid)
             const confirmed = page.presented.confirmed
             const failed = page.presented.failed
             if (page.skipped > 0) {
@@ -270,13 +276,14 @@ ColumnLayout {
         GridLayout {
             id: sections
             readonly property real minimumSectionWidth: Math.max(200, 30 * lineMetrics.averageCharacterWidth)
+            readonly property int sectionCount: page.reportsProbes ? 4 : 3
             readonly property real sectionWidth: (width - (columns - 1) * columnSpacing) / columns
             width: Math.max(0, metricsView.width - metricsScroll.implicitWidth - columnSpacing / 2)
             height: implicitHeight
             columnSpacing: 8
             rowSpacing: 6
-            columns: width >= 3 * minimumSectionWidth + 2 * columnSpacing ? 3
-                : width >= 2 * minimumSectionWidth + columnSpacing ? 2 : 1
+            columns: Math.max(1, Math.min(sectionCount, Math.floor(
+                (width + columnSpacing) / (minimumSectionWidth + columnSpacing))))
 
             Section {
                 objectName: "speedtestRun"
@@ -313,6 +320,29 @@ ColumnLayout {
             }
 
             Section {
+                objectName: "speedtestProbes"
+                Layout.preferredWidth: sections.sectionWidth
+                visible: page.reportsProbes
+                title: qsTr("Probes")
+                Metric {
+                    label: qsTr("In flight / limit")
+                    visible: page.probing
+                    text: page.reportsProbes ? qsTr("%1 / %2")
+                        .arg(page.presented.probe_started - page.presented.probe_finished)
+                        .arg(page.presented.probe_window) : ""
+                }
+                Metric {
+                    label: qsTr("Peak in flight")
+                    text: page.reportsProbes ? String(page.presented.probe_peak) : ""
+                }
+                Metric {
+                    label: qsTr("Valid replies")
+                    visible: !page.probing
+                    text: page.reportsProbes ? String(page.presented.probe_valid) : ""
+                }
+            }
+
+            Section {
                 objectName: "speedtestDownloads"
                 Layout.preferredWidth: sections.sectionWidth
                 title: qsTr("Downloads")
@@ -323,7 +353,8 @@ ColumnLayout {
                 Metric {
                     label: qsTr("Payload")
                     text: page.presented ? page.formatBytes(page.presented.payload_bytes) : ""
-                    explanation: qsTr("Includes partial responses.")
+                    explanation: page.reportsProbes ? qsTr("Includes probe bodies and partial responses.")
+                        : qsTr("Includes partial responses.")
                 }
             }
         }
