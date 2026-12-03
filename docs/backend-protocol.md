@@ -5,7 +5,7 @@ Protocol **1** uses newline-delimited UTF-8 JSON over a single child process's s
 The first line reports the protocol and capabilities. With `connection_modes`, the current local SOCKS5 address is reported in `connection.active.proxy`.
 
 ```json
-{"event":"hello","protocol":1,"proxy":null,"capabilities":["core_logs","connection_modes"]}
+{"event":"hello","protocol":1,"proxy":null,"capabilities":["core_logs","connection_modes","session_traffic"]}
 ```
 
 Request a snapshot after hello. Clear all live verification and active-session UI when stdout closes. For explicit exit, send `quit`. For restart, wait for the child to exit and start a fresh process. Selected profile, both configured modes and connection intent persist on exit. An explicit `disconnect` clears the request.
@@ -15,6 +15,7 @@ Request a snapshot after hello. Clear all live verification and active-session U
 | `command` | Other request fields | Successful `data` |
 |---|---|---|
 | `snapshot` | | Current frontend snapshot |
+| `session_traffic` | Optional `enabled`: defaults to true | Current relay traffic sample, or null when disabled or without a usable session |
 | `subscribe_core_logs` | `enabled`: boolean, optional `after`: last seen sequence, default 0 | null |
 | `defaults` | | Default settings object with the installation's current HWID |
 | `select` | `profile`: ID or null | null |
@@ -74,6 +75,22 @@ Cancelling a staged connection restores its prior intent. Cancelling a manual ch
 Operation events contain `operation` and `phase`. Terminal phases are `completed`, `failed` and `cancelled`. Inspect `data` or `failure`. Nonterminal phases currently include `starting_core`, `applying_modes`, `authorizing_tun`, `verifying`, `fetching`, `scanning`, `reading_archive` and `writing_archive`. These phases are indeterminate except where events supply measured work or a total. A failed operation or reply has a `failure` object with `scope`, `stage`, `cause`, a redacted `message`, and a one-based `line` for routing syntax errors.
 
 `scope` can be `profile`, `client`, `network`, `service` or `operation`. Common causes include `missing_core`, `start_failed`, `authorization_required`, `process_exited`, `session_interrupted`, `host_network_unavailable`, `network_changed`, `timeout`, `request_failed`, `invalid_response`, `http_status`, `invalid_input`, `io` and `cancelled`. An observed GET failure describes the observed stage without attributing the cause to the proxy server. A trusted HTTPS service returning HTTP 503 produces a service-scoped failure. Use a distinct client/system status for known infrastructure failures.
+
+## Connections traffic
+
+The `session_traffic` capability supplies an on-demand sample for the active session in both Proxy and TUN modes. Collection starts disabled. While the Connections tab is visible and the window is in the foreground, send `session_traffic` without arguments to enable observation and obtain a sample. Later requests sample the same observation period. When the tab or window goes to the background, send `enabled:false` to stop SOCKS observation and discard its diagnostic rows and counters. Resume starts a fresh observation period. Regular forwarding and persisted profile counters continue independently. The backend has no sampling timer or connection events for this feature.
+
+```json
+{"id":30,"command":"session_traffic"}
+{"reply":30,"ok":true,"data":{"session":7,"scope":"relay_tcp_since_enabled","connections":[{"id":3,"destination":"example.invalid:443","route":null,"transport":"tcp","ingress":"tun","rx":1024,"tx":128}],"relay":{"rx":3072,"tx":256},"proxy":{"ip":"192.0.2.1","rx":null,"tx":null,"peak_rx_mbps":null},"host":null}}
+{"id":31,"command":"session_traffic","enabled":false}
+{"reply":31,"ok":true,"data":null}
+```
+
+- Use `session` to discard responses for a previous active session. Row IDs are unique inside a session and are independent of destination. `ingress` identifies the public `proxy` listener or the `tun` relay. A row is listed after the no-auth SOCKS5 CONNECT reply succeeds and remains while the relay is open. The destination is the requested host and port, with IPv6 in brackets. It can be null if the name cannot be represented safely. A core can subsequently refine the destination or fail its upstream dial.
+- Scope `relay_tcp_since_enabled` includes only TCP streams accepted while observation is enabled. Connections already open at the beginning of observation stay absent. An empty list means no observed open connections. The two listeners are bounded to 512 streams each. `rx` and `tx` count bytes forwarded towards and from the client after the SOCKS handshake, respectively. `relay` includes payload from observed connections that have since closed. Probes, downloads and subscription fetches use separate listeners and are excluded.
+- `route` is available only when the applied policy has a single unconditional route. It is null for policies with hostname rules, because sniffing or core-specific metadata can affect the actual decision. The Proxy card gets measured `rx` and `tx` when the entire observed scope routes through the profile. For other policies those counters are null. `proxy.ip` is the current verified exit IP, or null. Host-wide data and peak rates are unavailable.
+- The common relay observes TCP CONNECT for Xray, sing-box and Mihomo without depending on core logs. UDP ASSOCIATE control messages are forwarded without observation. The datagrams do not pass through this TCP relay. Xray's aggregate statistics do not give this live connection list. Mihomo and sing-box expose connection trackers through their Clash APIs, but using their UDP, chain or rule data would require separate adapter integrations and correlation with the application's session and ingress. The backend does not enable these APIs for this feature.
 
 ## Subscription, routing and state operations
 

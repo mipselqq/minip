@@ -1,10 +1,12 @@
 use crate::{
     adapter::select,
+    connections::Connections,
     core_log::{self, Source},
     failure::{Cause, Failure, Scope, Stage},
     http::{self, Verified},
     platform::{self, Network},
     profile::{Import, Rejection, parse},
+    routing::Action,
     runtime::{Proxy, Runner, Session, Traffic},
     speed::{self, Candidate, Plan, Progress, ResultSet, ScanCounters, ScanTelemetry, Status},
     state::{self, Id, Intent, Measurement, Mode, Modes, Routing, Settings, State, Store},
@@ -38,6 +40,9 @@ pub struct Request {
 #[serde(tag = "command", rename_all = "snake_case")]
 pub enum Command {
     Snapshot,
+    SessionTraffic {
+        enabled: Option<bool>,
+    },
     SubscribeCoreLogs {
         enabled: bool,
         #[serde(default)]
@@ -133,12 +138,14 @@ struct Active {
     epoch: u64,
     profile: Id,
     routing: Id,
+    fixed_route: Option<Action>,
     session: Session,
     bypass_bound: bool,
     capture: Option<Capture>,
     health: Health,
     failures: usize,
     traffic: Arc<Traffic>,
+    observation: Option<Arc<Connections>>,
 }
 
 impl Active {
@@ -244,6 +251,7 @@ pub struct Control {
     manual_check: bool,
     next_check: Option<Instant>,
     traffic_due: Option<Instant>,
+    watch_session_traffic: bool,
     recover: Option<Instant>,
     recovery_attempts: usize,
     connection_error: Option<Failure>,
@@ -290,6 +298,7 @@ impl Control {
             manual_check: false,
             next_check: None,
             traffic_due: None,
+            watch_session_traffic: false,
             recover: Some(Instant::now()),
             recovery_attempts: 0,
             connection_error: None,
@@ -312,7 +321,7 @@ impl Control {
         mut commands: mpsc::Receiver<Request>,
         mut network: watch::Receiver<Network>,
     ) -> Result<()> {
-        self.emit(json!({"event":"hello", "protocol":1, "proxy":null, "capabilities":["core_logs","connection_modes"]}))
+        self.emit(json!({"event":"hello", "protocol":1, "proxy":null, "capabilities":["core_logs","connection_modes","session_traffic"]}))
             .await;
         if platform::autostart(self.store.state.settings.autostart).is_err() {
             self.emit(json!({"event":"diagnostic","failure":io_failure(Stage::Setup, "could not reconcile desktop autostart")})).await;
@@ -440,6 +449,35 @@ impl Control {
             "retry_in_ms":self.recover.map(|when| when.saturating_duration_since(Instant::now()).as_millis())})
     }
 
+    fn session_traffic(&self) -> Value {
+        let Some(active) = self.active.as_ref().filter(|active| active.usable()) else {
+            return Value::Null;
+        };
+        let Some(observed) = &active.observation else {
+            return Value::Null;
+        };
+        let ip = match &active.health {
+            Health::Connected { result } => result.ip,
+            _ => None,
+        };
+        let connections = observed.snapshot(active.fixed_route);
+        let relay = observed.bytes();
+        let proxy_bytes = (active.fixed_route == Some(Action::Proxy)).then_some(relay);
+        json!({
+            "session": active.epoch,
+            "connections": connections,
+            "scope": "relay_tcp_since_enabled",
+            "relay": relay,
+            "proxy": {
+                "ip": ip,
+                "rx": proxy_bytes.map(|bytes| bytes.rx),
+                "tx": proxy_bytes.map(|bytes| bytes.tx),
+                "peak_rx_mbps": null
+            },
+            "host": null
+        })
+    }
+
     async fn connection(&self) {
         self.emit(json!({"event":"connection","connection":self.connection_json()}))
             .await;
@@ -475,6 +513,18 @@ impl Control {
     async fn command(&mut self, command: Command) -> Result<Value> {
         match command {
             Command::Snapshot => return Ok(self.snapshot()),
+            Command::SessionTraffic { enabled } => {
+                self.watch_session_traffic = enabled.unwrap_or(true);
+                if let Some(active) = &mut self.active {
+                    if self.watch_session_traffic {
+                        active.observation.get_or_insert_with(Arc::default);
+                    } else if let Some(observation) = active.observation.take() {
+                        observation.pause();
+                    }
+                }
+                return Ok(self.session_traffic());
+            }
+
             Command::SubscribeCoreLogs { enabled, after } => {
                 self.log_subscription.send_replace(enabled.then_some(after));
             }
@@ -1256,12 +1306,20 @@ impl Control {
                     .clone()
                     .expect("started a selected profile"),
                 routing: pending.routing.clone(),
+                fixed_route: self
+                    .store
+                    .state
+                    .policy(&pending.routing)
+                    .ok()
+                    .filter(|policy| policy.rules.is_empty())
+                    .map(|policy| policy.fallback),
                 session,
                 bypass_bound,
                 capture,
                 health: Health::Checking,
                 failures: 0,
                 traffic: Arc::new(Traffic::default()),
+                observation: self.watch_session_traffic.then(Arc::default),
             });
             self.traffic_due = Some(Instant::now() + Duration::from_secs(30));
         } else {
@@ -2235,7 +2293,12 @@ async fn forward_user_traffic(
         stream = accept(relay) => stream,
     };
     if let Some(active) = active {
-        listener.forward(stream, &active.session, active.traffic.clone());
+        listener.forward(
+            stream,
+            &active.session,
+            active.traffic.clone(),
+            active.observation.clone(),
+        );
     }
 }
 
@@ -2299,6 +2362,7 @@ mod tests {
             proxy.accept().await.unwrap(),
             &active.session,
             active.traffic.clone(),
+            None,
         );
         client.write_all(&[5, 1, 0]).await.unwrap();
         let mut reply = [0; 2];

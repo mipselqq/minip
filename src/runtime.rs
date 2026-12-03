@@ -1,5 +1,6 @@
 use crate::{
     adapter::{Core, Listeners, render},
+    connections::{Connections, Direction, Ingress, Observer, RELAY_LIMIT},
     core_log::{self, LogHub, Origin, Redactor},
     failure::{Cause, Failure, Scope, Stage},
     profile::Profile,
@@ -16,7 +17,7 @@ use std::{
     path::{Path, PathBuf},
     process::Stdio,
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicU64, Ordering},
     },
     time::Duration,
@@ -378,11 +379,13 @@ impl Drop for Session {
 pub struct Traffic {
     pub rx: AtomicU64,
     pub tx: AtomicU64,
+    next_connection: AtomicU64,
 }
 
 pub struct Proxy {
     pub endpoint: SocketAddr,
     listener: TcpListener,
+    ingress: Ingress,
     stop: CancellationToken,
     limit: Arc<Semaphore>,
 }
@@ -392,22 +395,23 @@ impl Proxy {
         if !addr.ip().is_loopback() {
             return Err(io::Error::other("proxy must listen on loopback"));
         }
-        Self::new(TcpListener::bind(addr).await?)
+        Self::new(TcpListener::bind(addr).await?, Ingress::Proxy)
     }
 
     pub fn relay(proxy_port: u16) -> io::Result<Self> {
         let listener = loopback_listener(proxy_port)?;
         listener.set_nonblocking(true)?;
-        Self::new(TcpListener::from_std(listener)?)
+        Self::new(TcpListener::from_std(listener)?, Ingress::Tun)
     }
 
-    fn new(listener: TcpListener) -> io::Result<Self> {
+    fn new(listener: TcpListener, ingress: Ingress) -> io::Result<Self> {
         let endpoint = listener.local_addr()?;
         Ok(Self {
             endpoint,
             listener,
+            ingress,
             stop: CancellationToken::new(),
-            limit: Arc::new(Semaphore::new(512)),
+            limit: Arc::new(Semaphore::new(RELAY_LIMIT)),
         })
     }
 
@@ -415,13 +419,20 @@ impl Proxy {
         self.listener.accept().await.map(|(stream, _)| stream)
     }
 
-    pub fn forward(&self, mut stream: TcpStream, session: &Session, traffic: Arc<Traffic>) {
+    pub(crate) fn forward(
+        &self,
+        mut stream: TcpStream,
+        session: &Session,
+        traffic: Arc<Traffic>,
+        observation: Option<Arc<Connections>>,
+    ) {
         let Ok(slot) = self.limit.clone().try_acquire_owned() else {
             return;
         };
         let address = session.traffic;
         let lifetime = session.lifetime();
         let stop = self.stop.clone();
+        let ingress = self.ingress;
         tokio::spawn(async move {
             let _slot = slot;
             tokio::select! {
@@ -432,9 +443,23 @@ impl Proxy {
                     let mut core = TcpStream::connect(address).await?;
                     let (mut client_read, mut client_write) = stream.split();
                     let (mut core_read, mut core_write) = core.split();
+                    let observer = Mutex::new(observation.as_deref()
+                        .filter(|registry| !registry.paused())
+                        .map(|registry| Observer::new(registry, ingress, &stop, &traffic.next_connection)));
+                    let forwarded = |direction, total: &AtomicU64, bytes: &[u8]| {
+                        total.fetch_add(bytes.len() as u64, Ordering::Relaxed);
+                        if let Some(registry) = &observation {
+                            let mut observer = observer.lock().expect("SOCKS observer");
+                            if registry.paused() {
+                                observer.take();
+                            } else if let Some(observer) = observer.as_mut() {
+                                observer.forwarded(direction, bytes);
+                            }
+                        }
+                    };
                     tokio::try_join!(
-                        counted(&mut client_read, &mut core_write, &traffic.tx),
-                        counted(&mut core_read, &mut client_write, &traffic.rx)
+                        counted(&mut client_read, &mut core_write, |bytes| forwarded(Direction::Tx, &traffic.tx, bytes)),
+                        counted(&mut core_read, &mut client_write, |bytes| forwarded(Direction::Rx, &traffic.rx, bytes))
                     )
                 } => {}
             }
@@ -451,7 +476,7 @@ impl Drop for Proxy {
 async fn counted(
     read: &mut (impl tokio::io::AsyncRead + Unpin),
     write: &mut (impl tokio::io::AsyncWrite + Unpin),
-    total: &AtomicU64,
+    forwarded: impl Fn(&[u8]),
 ) -> io::Result<()> {
     let mut buffer = [0; 8192];
     loop {
@@ -459,7 +484,14 @@ async fn counted(
         if size == 0 {
             return write.shutdown().await;
         }
-        write.write_all(&buffer[..size]).await?;
-        total.fetch_add(size as u64, Ordering::Relaxed);
+        let mut remaining = &buffer[..size];
+        while !remaining.is_empty() {
+            let sent = write.write(remaining).await?;
+            if sent == 0 {
+                return Err(io::ErrorKind::WriteZero.into());
+            }
+            forwarded(&remaining[..sent]);
+            remaining = &remaining[sent..];
+        }
     }
 }

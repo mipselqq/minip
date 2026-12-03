@@ -76,7 +76,13 @@ Pane {
     onSessionChanged: reset()
     onWatchingChanged: {
         reset()
-        if (watching) reload()
+        if (watching) {
+            reload()
+        } else {
+            pendingRequest = 0
+            if (backend.ready && supported)
+                backend.request("session_traffic", {enabled: false})
+        }
     }
 
     Timer {
@@ -354,7 +360,9 @@ Pane {
                                     : !drawer.supported ? qsTr("This backend does not report individual connections.")
                                     : drawer.sample.session === undefined ? qsTr("Waiting for connection details…")
                                     : !drawer.sample.connections ? qsTr("The connection list is unavailable for this session.")
-                                    : qsTr("No open connections.")
+                                    : drawer.sample.scope === "relay_tcp_since_enabled"
+                                        ? qsTr("No TCP connections observed while this tab is visible.")
+                                        : qsTr("No open connections.")
                             }
                         }
                     }
@@ -374,6 +382,10 @@ Pane {
                                 counters: drawer.sample.proxy || ({})
                                 address: counters.ip || drawer.active.health?.result?.ip || ""
                                 localAddress: backend.ready ? backend.proxy : ""
+                                ToolTip.visible: proxyStatsHover.hovered
+                                    && drawer.sample.scope === "relay_tcp_since_enabled"
+                                ToolTip.text: qsTr("Traffic totals cover TCP connections opened while this tab is visible.")
+                                HoverHandler { id: proxyStatsHover }
                             }
                             Stats {
                                 title: qsTr("Host")
