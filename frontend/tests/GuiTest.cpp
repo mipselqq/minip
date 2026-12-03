@@ -43,6 +43,8 @@ private slots:
     void backgroundWindow();
     void connectionModes();
     void subscriptionRemoval();
+    void liveRanks_data();
+    void liveRanks();
     void benchmark();
 };
 
@@ -898,6 +900,166 @@ void GuiTest::backgroundWindow()
     QSignalSpy stopped(&backend, &Backend::stopped);
     backend.shutdown(false);
     QTRY_COMPARE(stopped.count(), 1);
+}
+
+void GuiTest::liveRanks_data()
+{
+    QTest::addColumn<bool>("grouped");
+    QTest::newRow("list") << false;
+    QTest::newRow("groups") << true;
+}
+
+void GuiTest::liveRanks()
+{
+    QFETCH(bool, grouped);
+    Backend backend;
+    Desktop desktop(backend);
+    ProfileTable profiles(backend);
+    QQmlApplicationEngine engine;
+    engine.addImageProvider("status", new StatusIcon);
+    engine.rootContext()->setContextProperty("backend", &backend);
+    engine.rootContext()->setContextProperty("desktop", &desktop);
+    engine.rootContext()->setContextProperty("profileTable", &profiles);
+    engine.rootContext()->setContextProperty("startInTray", false);
+    engine.load(QUrl::fromLocalFile(QStringLiteral(APP_DIR "/Main.qml")));
+    auto *window = qobject_cast<QQuickWindow *>(engine.rootObjects().value(0));
+    QVERIFY(window);
+    auto *view = window->findChild<QObject *>("profiles");
+    auto *table = window->findChild<QQuickItem *>("table");
+    QVERIFY(view && table);
+    backend.start();
+    QTRY_VERIFY(profiles.rowCount() >= 128);
+    profiles.setGrouped(grouped);
+    profiles.cycleSort(6);
+    QSignalSpy resets(&profiles, &QAbstractItemModel::modelReset);
+    QSignalSpy states(&backend, &Backend::stateChanged);
+    QSignalSpy replies(&backend, &Backend::reply);
+    const auto dataFor = [&](int id) -> QVariantMap {
+        for (const auto &reply : replies)
+            if (reply.at(0).toInt() == id && reply.at(2).toBool())
+                return reply.at(3).toMap();
+        return {};
+    };
+    const int initial = backend.request("test_counters");
+    QTRY_VERIFY(!dataFor(initial).isEmpty());
+    const int snapshots = dataFor(initial).value("snapshots").toInt();
+    const int cellsRole = profiles.roleNames().key("cells");
+    const auto cell = [&](const QString &id, int column) {
+        return profiles.data(profiles.index(profiles.indexOf(id)), cellsRole).toList().value(column).toString();
+    };
+    const auto rank = [](const QString &id, double place, int headers, double rate) -> QVariantMap {
+        return {{"profile", id}, {"place", place}, {"estimated_ms", 300},
+                {"headers_us", headers}, {"mbps", rate}};
+    };
+    const auto chunk = [&](int revision, const QVariantList &changes, QVariantMap fields = {}) {
+        fields.insert("revision", revision);
+        fields.insert("changes", changes);
+        return backend.request("test_rank_chunk", fields);
+    };
+
+    table->forceActiveFocus();
+    evaluate(view, "restoreSelection('p3')");
+    evaluate(table, "positionViewAtIndex(12, ListView.Beginning)");
+    QTRY_VERIFY(table->hasActiveFocus());
+    const auto anchor = [&] { return profiles.keyAt(evaluate(view, "firstVisibleRow()").toInt()); };
+    const QString anchored = anchor();
+    QVERIFY(!anchored.isEmpty());
+    QPersistentModelIndex tracked(profiles.index(profiles.indexOf("p3")));
+
+    backend.request("test_rank_begin", {{"operation", 40}});
+    chunk(1, {rank("p2", 1.5, 12000, 50)}, {{"last", false}});
+    QTest::qWait(130);
+    QVERIFY(cell("p2", 6).isEmpty());
+    chunk(1, {rank("p1", 1.5, 40000, 100), rank("p3", 3, 150000, 20)},
+          {{"offset", 1}});
+    QTRY_COMPARE(cell("p2", 6), cell("p1", 6));
+    QVERIFY(!cell("p2", 6).isEmpty());
+    QCOMPARE(anchor(), anchored);
+    QCOMPARE(view->property("currentId").toString(), "p3");
+    QVERIFY(evaluate(view, "selected.p3").toBool());
+    QVERIFY(table->hasActiveFocus());
+    QCOMPARE(profiles.keyAt(tracked.row()), "p3");
+
+    // A real delegate must follow the reordered model, including its roles.
+    const auto visibleDelegate = [&] {
+        const auto row = profiles.indexOf("p2");
+        return evaluate(table, QString("positionViewAtIndex(%1, ListView.Beginning); forceLayout(); "
+                                       "itemAtIndex(%1)?.profileId + ':' + itemAtIndex(%1)?.cells[6]")
+                               .arg(row)).toString();
+    };
+    QTRY_COMPARE(visibleDelegate(), QString("p2:") + cell("p2", 6));
+    QCOMPARE(profiles.profileAt(grouped ? profiles.groupIndex("b") + 1 : 0),
+             grouped ? "p2" : "p1");
+
+    profiles.cycleSort(6);
+    QCOMPARE(profiles.profileAt(grouped ? profiles.groupIndex("a") + 1 : 0), "p5");
+    QVERIFY(cell(profiles.profileAt(profiles.rowCount() - 1), 6).isEmpty());
+
+    // Filter specifically on a measurement, with one row entering and another leaving.
+    profiles.cycleSort(5);
+    profiles.filter(4, "12.0");
+    QCOMPARE(profiles.matching(), QVariantList{"p2"});
+    resets.clear(); // Applying a filter manually is allowed to reset the view.
+    chunk(2, {rank("p2", 4, 45000, 3), rank("p4", 1, 12000, 100)},
+          {{"network_generation", 0}});
+    chunk(2, {rank("p2", 4, 45000, 3), rank("p4", 1, 12000, 100)},
+          {{"operation", 39}});
+    QTest::qWait(150);
+    QCOMPARE(profiles.matching(), QVariantList{"p2"});
+    chunk(2, {rank("p2", 4, 45000, 3), rank("p4", 1, 12000, 100)});
+    QTRY_COMPARE(profiles.matching(), QVariantList{"p4"});
+    QCOMPARE(resets.size(), 0);
+
+    // Skip revision 3. The checkpoint restores the whole ranking by ID,
+    // including rows omitted from the received delta.
+    const QVariantList checkpoint{rank("p6", 1, 12000, 110), rank("p4", 2, 12000, 50)};
+    chunk(4, {rank("p4", 2, 12000, 50)}, {{"checkpoint", checkpoint}});
+    QTRY_COMPARE(profiles.matching(), (QVariantList{"p4", "p6"}));
+    QCOMPARE(resets.size(), 0);
+    const int lowCost = backend.request("test_counters");
+    QTRY_VERIFY(!dataFor(lowCost).isEmpty());
+    QCOMPARE(dataFor(lowCost).value("snapshots").toInt(), snapshots);
+    QCOMPARE(dataFor(lowCost).value("rank_recoveries").toInt(), 1);
+    QCOMPARE(states.size(), 0);
+
+    // A missing last part also recovers when the stream goes quiet.
+    chunk(5, {rank("p4", 2, 67000, 50)},
+          {{"last", false}, {"checkpoint", QVariantList{rank("p6", 1, 12000, 110)}}});
+    QTRY_COMPARE(profiles.matching(), QVariantList{"p6"});
+    QCOMPARE(resets.size(), 0);
+    backend.request("test_rank_watermark",
+                    {{"revision", 6}, {"checkpoint", QVariantList{rank("p8", 1, 12000, 110)}}});
+    QTRY_COMPARE(profiles.matching(), QVariantList{"p8"});
+    profiles.clearFilters();
+    profiles.filter(6, "1");
+    QCOMPARE(profiles.matching(), QVariantList{"p8"});
+    resets.clear();
+    backend.request("cancel", {{"operation", 40}});
+    QTRY_COMPARE(profiles.matching(), QVariantList{"p1"});
+    QCOMPARE(resets.size(), 0);
+
+    backend.request("test_rank_begin", {{"operation", 41}});
+    chunk(1, {rank("p4", 1, 12000, 100), QVariantMap{{"profile", "p1"}}});
+    QTRY_COMPARE(profiles.matching(), QVariantList{"p4"});
+    backend.request("test_rank_publish", {{"ranks", QVariantList{rank("p2", 1, 12000, 60)}}});
+    QTRY_COMPARE(profiles.matching(), QVariantList{"p2"});
+    QCOMPARE(resets.size(), 0);
+
+    states.clear();
+    const int save = backend.request("set_ui", {{"value", QVariantMap{{"width", 1130}, {"height", 680}}}});
+    QTRY_COMPARE(dataFor(save).value("ui").toMap().value("width").toInt(), 1130);
+    QCOMPARE(backend.state().value("ui").toMap().value("height").toInt(), 680);
+    QTest::qWait(150);
+    QCOMPARE(states.size(), 0);
+    QCOMPARE(resets.size(), 0);
+    const int after = backend.request("test_counters");
+    QTRY_VERIFY(!dataFor(after).isEmpty());
+    QCOMPARE(dataFor(after).value("snapshots").toInt(), snapshots + 1);
+    QCOMPARE(dataFor(after).value("rank_recoveries").toInt(), 3);
+
+    QSignalSpy stopped(&backend, &Backend::stopped);
+    backend.shutdown(false);
+    QTRY_COMPARE(stopped.size(), 1);
 }
 
 void GuiTest::benchmark()

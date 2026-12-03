@@ -46,6 +46,7 @@ state = dict(revision=1, connection=conn, groups=groups, profiles=profiles,
 
 core_subscriptions = 0
 snapshots = 0
+rank_recoveries = 0
 background_batches = 0
 expanded_connections = False
 hold_start = False
@@ -83,7 +84,13 @@ for line in sys.stdin:
         snapshots += 1
         reply(msg, state)
     elif cmd == "test_counters":
-        reply(msg, {"snapshots": snapshots, "log_subscriptions": core_subscriptions})
+        reply(msg, {"snapshots": snapshots, "rank_recoveries": rank_recoveries,
+                    "log_subscriptions": core_subscriptions})
+    elif cmd == "scan_ranks":
+        rank_recoveries += 1
+        assert msg["operation"] == state["scan"] and msg["network_generation"] == network["generation"]
+        reply(msg, dict(operation=state["scan"], network_generation=network["generation"],
+                        revision=state["scan_rank_revision"], ranks=state["scan_ranks"]))
     elif cmd == "test_background":
         background_batches += 1
         profiles[background_batches - 1]["name"] = "Updated while away"
@@ -237,16 +244,49 @@ for line in sys.stdin:
     elif cmd == "test_confirm_rank":
         state["scan_ranks"] = [dict(profile="p2", place=1, estimated_ms=127.5,
             headers_us=2500, mbps=66.6667), *[dict(row, place=row["place"] + 1) for row in state["ranks"]]]
-        event("scan_progress", operation=25, network_generation=1, rank_changed=True,
+        state["scan_rank_revision"] = 1
+        event("scan_ranks", operation=25, network_generation=1, revision=1,
+              offset=0, last=True, changes=state["scan_ranks"])
+        event("scan_progress", operation=25, network_generation=1,
             result=dict(profile="p2", outcome="confirmed",
                         measurement=dict(headers_us=2500, body_us=3000, bytes=25000)))
         reply(msg)
+    elif cmd == "test_rank_begin":
+        state["scan"] = msg["operation"]
+        state["scan_ranks"] = state["ranks"].copy()
+        state["scan_rank_revision"] = 0
+        op(state["scan"], "scanning", total=2, network_generation=network["generation"])
+        reply(msg)
+    elif cmd == "test_rank_chunk":
+        if "checkpoint" in msg:
+            state["scan_rank_revision"] = msg["revision"]
+            state["scan_ranks"] = msg["checkpoint"]
+        event("scan_ranks", operation=msg.get("operation", state["scan"]),
+              network_generation=msg.get("network_generation", network["generation"]),
+              revision=msg["revision"], offset=msg.get("offset", 0), last=msg.get("last", True),
+              changes=msg["changes"])
+        reply(msg)
+    elif cmd == "test_rank_watermark":
+        state["scan_rank_revision"] = msg["revision"]
+        state["scan_ranks"] = msg["checkpoint"]
+        event("scan_metrics", operation=state["scan"], network_generation=network["generation"],
+              rank_revision=msg["revision"], metrics={})
+        reply(msg)
+    elif cmd == "test_rank_publish":
+        state["ranks"] = msg["ranks"]
+        op(state.pop("scan"), "completed", data=dict(coverage=dict(attempted=1, total=1, confirmed=1)))
+        state.pop("scan_ranks")
+        state.pop("scan_rank_revision")
+        changed("measurements")
+        reply(msg)
     elif cmd == "cancel":
-        assert msg["operation"] == 25
+        assert msg["operation"] == state["scan"]
+        operation = state["scan"]
         state.pop("scan_ranks", None)
+        state.pop("scan_rank_revision", None)
         state["scan"] = None
-        op(25, "cancelled")
-        event("scan_progress", operation=25, network_generation=1,
+        op(operation, "cancelled")
+        event("scan_progress", operation=operation, network_generation=1,
             result=dict(profile="p2", outcome="confirmed", measurement=dict(headers_us=1000, body_us=1000, bytes=999999)))
         reply(msg)
     elif cmd == "reorder_groups":
@@ -310,8 +350,8 @@ for line in sys.stdin:
             reply(msg, {"rejected": [{"entry": 2, "reason": "Unsupported option"}], "operations": []})
     elif cmd == "set_ui":
         state["ui"] = msg["value"]
-        changed("ui")
-        reply(msg)
+        state["revision"] += 1
+        reply(msg, {"ui": state["ui"]})
     elif cmd == "test_performance":
         def stream():
             for i in range(1, 60):

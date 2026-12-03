@@ -25,6 +25,7 @@ Request a snapshot after hello. Clear all live verification and active-session U
 | `disconnect` | | null |
 | `verify` | | `operation` for the one current verification |
 | `speedtest` | `profiles`: captured profile IDs, optional `by_connection_time`, optional `metered` | `operation` |
+| `scan_ranks` | `operation`, `network_generation` | Current rank checkpoint for that scan, or null if the scope has expired |
 | `create_group` | `name` | `group`: ID |
 | `reorder_groups` | `groups`: array of every group ID in desired order | null |
 | `paste` | `group`: manual group ID, `text` | `rejected`, `operations` |
@@ -35,7 +36,7 @@ Request a snapshot after hello. Clear all live verification and active-session U
 | `save_routing` | `route`: ID or null, `name`, `text` | `route`: ID |
 | `apply_routing` | `route`: `direct_all`, `proxy_all`, or custom ID | `operation` if asynchronous, otherwise null |
 | `apply_settings` | `settings`: complete object from the snapshot with the requested edits | null |
-| `set_ui` | `value`: JSON value | null |
+| `set_ui` | `value`: JSON value | `ui`: saved value. This acknowledgement does not invalidate the profile snapshot. |
 | `share` | `group`: ID | `subscription_urls`, `profile_links` and `manual_profiles`. Contains credentials. |
 | `export` | `path`: absolute destination outside the live state directory | `operation` |
 | `preview_import` | `path`: absolute source | `operation` |
@@ -112,7 +113,11 @@ Both commands use `speedtest` and read the persisted `deep_scan` toggle at start
 
 `scan_progress` events report `operation`, `network_generation` and `result`. The latter contains a profile ID and `outcome` tagged as `connection_time`, `screening`, `confirmed`, `failed`, or `deferred`. A connection-time result includes validated `headers_us` and a deferred profile can be revisited later. Screening includes phase timings and bytes, confirmation includes the full `measurement`, and failures include a scoped `failure`. The terminal operation includes `coverage` with `total`, `attempted`, `confirmed` and `stop` when results are published. An infrastructure failure ends the run with one diagnostic and commits measurements already confirmed. Unstarted profiles receive no failure. Cancellation or withdrawal after a network change preserves the previous committed results.
 
-A snapshot exposes `scan` (current operation or null), `scan_coverage`, `scan_outcomes` and committed `ranks`. When live results affect placement, `scan_ranks` contains the global ranking for the current operation with its confirmed and failed results applied. A `scan_progress` event with `rank_changed:true` signals that a client may refresh the ranking. Rank rows carry `profile`, shared `place`, `estimated_ms`, `headers_us` and `mbps`. Rank is global across groups and uses comparable measurements on the current network. Measurements incorporate profile configuration revision, core, endpoint, and network key. Keep ranks independent of visual filtering and sorting.
+A snapshot exposes `scan` (current operation or null), `scan_coverage`, `scan_outcomes` and committed `ranks`. While a scan is active, `scan_ranks` and `scan_rank_revision` provide the current live ranking and its sequence. Revision zero starts with the committed ranking. A terminal operation with coverage is followed by a `measurements` state change for committed data. Cancellation restores the committed view.
+
+Live `scan_ranks` events carry `operation`, `network_generation`, `revision`, zero-based `offset`, `last` and up to 128 `changes`. A row carries `profile`, shared `place`, `estimated_ms`, `headers_us` and `mbps`. A change containing just `profile` removes its rank. The backend coalesces changes over 100 ms. Apply a revision after its contiguous chunks arrive, and ignore stale scopes and revisions. Use the rank-only command with the current operation and network generation to replace the live ranking after a gap. Its reply contains the same scope fields, `revision` and `ranks`. Scan metrics include `rank_revision` so clients can detect a missed final chunk. A foreground snapshot also supplies a fresh checkpoint.
+
+Rank is global across groups and uses comparable measurements on the current network. Measurements incorporate profile configuration revision, core, endpoint, and network key. Keep ranks independent of visual filtering and sorting.
 
 
 A `scan_metrics` event carries `operation`, `network_generation`, `elapsed_ms` and `metrics`. While running, the backend sends changed counters at most four times per second, plus one final update before publication. The snapshot exposes the current counters as `scan_metrics` and elapsed time as `scan_elapsed_ms`. The start event also carries the captured `by_connection_time` and `deep` options.

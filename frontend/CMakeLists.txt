@@ -21,7 +21,7 @@ if(MINIP_FRONTEND_TESTS)
     target_compile_definitions(minip_frontend_test PRIVATE APP_DIR="${CMAKE_CURRENT_SOURCE_DIR}")
     target_link_libraries(minip_frontend_test PRIVATE
                           Qt6::Quick Qt6::QuickControls2 Qt6::Widgets Qt6::Test)
-    add_test(NAME minip_frontend COMMAND minip_frontend_test essentialPaths stdoutClosure backgroundWindow connectionModes subscriptionRemoval)
+    add_test(NAME minip_frontend COMMAND minip_frontend_test essentialPaths stdoutClosure backgroundWindow connectionModes subscriptionRemoval liveRanks)
     set_tests_properties(minip_frontend PROPERTIES ENVIRONMENT
         "QT_QPA_PLATFORM=offscreen;MINIP_BACKEND=${CMAKE_CURRENT_SOURCE_DIR}/tests/mock_backend.py")
 endif()

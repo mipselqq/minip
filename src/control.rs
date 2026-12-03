@@ -16,7 +16,7 @@ use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
-    collections::{BTreeMap, HashMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet, VecDeque},
     net::SocketAddr,
     path::PathBuf,
     sync::{Arc, atomic::Ordering},
@@ -40,6 +40,10 @@ pub struct Request {
 #[serde(tag = "command", rename_all = "snake_case")]
 pub enum Command {
     Snapshot,
+    ScanRanks {
+        operation: u64,
+        network_generation: u64,
+    },
     SessionTraffic {
         enabled: Option<bool>,
     },
@@ -230,6 +234,75 @@ struct ActiveScan {
     started: Instant,
     outcomes: BTreeMap<Id, Status>,
     telemetry: Arc<ScanTelemetry>,
+    ranks: LiveRanks,
+}
+
+const RANK_INTERVAL: Duration = Duration::from_millis(100);
+const RANK_CHUNK_SIZE: usize = 128;
+
+#[derive(Clone, PartialEq, Serialize)]
+struct Rank {
+    profile: Id,
+    place: f64,
+    estimated_ms: f64,
+    headers_us: u64,
+    mbps: f64,
+}
+
+struct LiveRanks {
+    rows: Vec<Rank>,
+    revision: u64,
+    due: Option<Instant>,
+    pending: VecDeque<Value>,
+}
+
+impl LiveRanks {
+    fn new(rows: Vec<Rank>) -> Self {
+        Self {
+            rows,
+            revision: 0,
+            due: None,
+            pending: VecDeque::new(),
+        }
+    }
+
+    fn checkpoint(&mut self, rows: Vec<Rank>) {
+        self.due = None;
+        self.pending.clear();
+        if self.rows != rows {
+            self.revision += 1;
+            self.rows = rows;
+        }
+    }
+
+    fn update(&mut self, next: Vec<Rank>, operation: u64, generation: u64) {
+        self.due = None;
+        let old: HashMap<_, _> = self.rows.iter().map(|rank| (&rank.profile, rank)).collect();
+        let new: HashSet<_> = next.iter().map(|rank| &rank.profile).collect();
+        let changes: Vec<_> = next
+            .iter()
+            .filter(|rank| old.get(&rank.profile).copied() != Some(*rank))
+            .map(|rank| json!(rank))
+            .chain(
+                self.rows
+                    .iter()
+                    .filter(|rank| !new.contains(&rank.profile))
+                    .map(|rank| json!({"profile":rank.profile})),
+            )
+            .collect();
+        if !changes.is_empty() {
+            self.revision += 1;
+            for (part, chunk) in changes.chunks(RANK_CHUNK_SIZE).enumerate() {
+                let offset = part * RANK_CHUNK_SIZE;
+                self.pending.push_back(json!({
+                    "event":"scan_ranks","operation":operation,"network_generation":generation,
+                    "revision":self.revision,"offset":offset,
+                    "last":offset + chunk.len() == changes.len(),"changes":chunk
+                }));
+            }
+        }
+        self.rows = next;
+    }
 }
 
 pub struct Control {
@@ -329,6 +402,11 @@ impl Control {
         self.connection().await;
         loop {
             let auto = self.automatic_refresh();
+            let rank_due = self.scan.as_ref().and_then(|scan| scan.ranks.due);
+            let rank_pending = self
+                .scan
+                .as_ref()
+                .is_some_and(|scan| !scan.ranks.pending.is_empty());
             let relay = self
                 .active
                 .as_ref()
@@ -359,6 +437,11 @@ impl Control {
                     let network = network.borrow_and_update().clone();
                     self.change_network(network).await;
                 }
+                _ = std::future::ready(()), if rank_pending => {
+                    let event = self.scan.as_mut().unwrap().ranks.pending.pop_front().unwrap();
+                    self.emit(event).await;
+                }
+                _ = deadline(rank_due) => self.update_scan_ranks(true),
                 Some(completion) = self.rx.recv() => self.complete(completion).await,
                 Some(tun) = self.cleaned.recv() => {
                     self.closing -= 1;
@@ -496,15 +579,11 @@ impl Control {
             json!({"id":source.id,"group":source.group,"automatic":source.automatic,"last_refresh":source.last_refresh,
                 "advertised_interval_secs":source.advertised_interval_secs})
         }).collect();
-        let scan_ranks = self.scan.as_ref().and_then(|ActiveScan { outcomes, .. }| {
-            outcomes
-                .values()
-                .any(|status| matches!(status, Status::Confirmed { .. } | Status::Failed { .. }))
-                .then(|| self.ranks(Some(outcomes)))
-        });
+        let scan_ranks = self.scan.as_ref().map(|scan| &scan.ranks.rows);
         json!({"revision":state.revision,"connection":self.connection_json(),"settings":state.settings,"groups":state.groups,"sources":sources,
             "profiles":profiles,"routing":state.routing,"rules":state.rules,"scan_coverage":state.scan_coverage,"scan_outcomes":state.scan_outcomes,"ranks":self.ranks(None),
             "scan":self.scan.as_ref().map(|scan| scan.task.id),"scan_ranks":scan_ranks,
+            "scan_rank_revision":self.scan.as_ref().map(|scan| scan.ranks.revision),
             "scan_metrics":self.scan.as_ref().map(|scan| scan.telemetry.counters()),
             "scan_elapsed_ms":self.scan.as_ref().map(|scan| scan.started.elapsed().as_millis()),
             "ui":state.ui,"user_agent":state.settings.identity.user_agent(http::happ_day())})
@@ -512,7 +591,24 @@ impl Control {
 
     async fn command(&mut self, command: Command) -> Result<Value> {
         match command {
-            Command::Snapshot => return Ok(self.snapshot()),
+            Command::Snapshot => {
+                self.update_scan_ranks(false);
+                return Ok(self.snapshot());
+            }
+            Command::ScanRanks {
+                operation,
+                network_generation,
+            } => {
+                let scan = self.scan.as_ref().filter(|scan| {
+                    scan.task.id == operation && network_generation == self.network.generation
+                });
+                return Ok(scan.map_or(Value::Null, |scan| {
+                    json!({
+                        "operation":operation,"network_generation":network_generation,
+                        "revision":scan.ranks.revision,"ranks":scan.ranks.rows
+                    })
+                }));
+            }
             Command::SessionTraffic { enabled } => {
                 self.watch_session_traffic = enabled.unwrap_or(true);
                 if let Some(active) = &mut self.active {
@@ -808,9 +904,11 @@ impl Control {
             }
             Command::SetUi { value } => {
                 let mut state = self.store.state.clone();
-                state.ui = value;
-                self.store.commit(state)?;
-                self.changed("ui").await;
+                if state.ui != value {
+                    state.ui = value;
+                    self.store.commit(state)?;
+                }
+                return Ok(json!({"ui":self.store.state.ui}));
             }
             Command::Share { group } => {
                 let state = &self.store.state;
@@ -1845,6 +1943,7 @@ impl Control {
             started: Instant::now(),
             outcomes: BTreeMap::new(),
             telemetry,
+            ranks: LiveRanks::new(self.ranks(None)),
         });
         self.emit(json!({"event":"operation","operation":id,"phase":"scanning","total":total,"network_generation":generation,"by_connection_time":by_connection_time,"deep":deep})).await;
         Ok(id)
@@ -1892,12 +1991,13 @@ impl Control {
             .collect();
         let status = match self.store.commit(state) {
             Ok(()) => {
-                self.changed("measurements").await;
                 if let Some(failure) = result.failure {
                     self.emit(json!({"event":"operation","operation":id,"phase":"failed","failure":failure,"data":data})).await;
-                    return;
+                } else {
+                    self.outcome(id, Ok(data)).await;
                 }
-                Ok(data)
+                self.changed("measurements").await;
+                return;
             }
             Err(_) => Err(io_failure(
                 Stage::Publication,
@@ -1907,7 +2007,21 @@ impl Control {
         self.outcome(id, status).await;
     }
 
-    fn ranks(&self, live: Option<&BTreeMap<Id, Status>>) -> Vec<Value> {
+    fn update_scan_ranks(&mut self, publish_delta: bool) {
+        if let Some(scan) = &self.scan {
+            let next = self.ranks(Some(&scan.outcomes));
+            let scan = self.scan.as_mut().unwrap();
+            if publish_delta {
+                scan.ranks
+                    .update(next, scan.task.id, self.network.generation);
+            } else {
+                // A full snapshot supplies the checkpoint directly to this client.
+                scan.ranks.checkpoint(next);
+            }
+        }
+    }
+
+    fn ranks(&self, live: Option<&BTreeMap<Id, Status>>) -> Vec<Rank> {
         let state = &self.store.state;
         let entries: HashMap<_, _> = state
             .profiles
@@ -1964,8 +2078,13 @@ impl Control {
         for group in samples.chunk_by(|(left, _), (right, _)| left == right) {
             let place = (2 * previous + group.len() + 1) as f64 / 2.0;
             for (estimate, sample) in group {
-                ranks.push(json!({"profile":sample.profile,"place":place,"estimated_ms":estimate.millis(),
-                    "headers_us":sample.headers_us,"mbps":8.0 * sample.bytes as f64 / sample.body_us as f64}));
+                ranks.push(Rank {
+                    profile: sample.profile.clone(),
+                    place,
+                    estimated_ms: estimate.millis(),
+                    headers_us: sample.headers_us,
+                    mbps: 8.0 * sample.bytes as f64 / sample.body_us as f64,
+                });
             }
             previous += group.len();
         }
@@ -2103,7 +2222,13 @@ impl Control {
                 if generation != self.network.generation {
                     return;
                 }
-                let Some(ActiveScan { task, outcomes, .. }) = &mut self.scan else {
+                let Some(ActiveScan {
+                    task,
+                    outcomes,
+                    ranks,
+                    ..
+                }) = &mut self.scan
+                else {
                     return;
                 };
                 if task.id != id {
@@ -2119,8 +2244,18 @@ impl Control {
                         .any(|sample| key.matches(sample)),
                     _ => false,
                 };
-                let event = json!({"event":"scan_progress","operation":id,"network_generation":generation,"rank_changed":rank_changed,"result":progress});
-                outcomes.insert(progress.profile, progress.status);
+                let event = json!({"event":"scan_progress","operation":id,"network_generation":generation,"result":progress});
+                let previous = outcomes.insert(progress.profile, progress.status);
+                if rank_changed
+                    || matches!(
+                        previous,
+                        Some(Status::Confirmed { .. } | Status::Failed { .. })
+                    )
+                {
+                    ranks
+                        .due
+                        .get_or_insert_with(|| Instant::now() + RANK_INTERVAL);
+                }
                 self.emit(event).await;
             }
             Completion::ScanMetrics(id, generation, counters) => {
@@ -2130,7 +2265,7 @@ impl Control {
                 {
                     let elapsed_ms = scan.started.elapsed().as_millis();
                     self.emit(json!({"event":"scan_metrics","operation":id,"network_generation":generation,
-                        "elapsed_ms":elapsed_ms,"metrics":counters})).await;
+                        "elapsed_ms":elapsed_ms,"rank_revision":scan.ranks.revision,"metrics":counters})).await;
                 }
             }
             Completion::ScanCompleted(id, generation, result) => {
@@ -2339,6 +2474,188 @@ mod tests {
         io::{AsyncReadExt, AsyncWriteExt},
         net::{TcpListener, TcpStream},
     };
+
+    #[test]
+    fn live_rank_chunks_are_bounded_and_include_removals() {
+        let rank = |i| Rank {
+            profile: format!("profile-{i}"),
+            place: i as f64 + 1.0,
+            estimated_ms: 100.0,
+            headers_us: 1000,
+            mbps: 20.0,
+        };
+        let mut live = LiveRanks::new(vec![rank(0), rank(300)]);
+        let next: Vec<_> = (0..256).map(rank).collect();
+        live.update(next.clone(), 42, 3);
+        assert!(live.rows == next);
+        assert_eq!(live.revision, 1);
+        assert_eq!(live.pending.len(), 2);
+        for (i, event) in live.pending.iter().enumerate() {
+            assert_eq!(event["operation"], 42);
+            assert_eq!(event["network_generation"], 3);
+            assert_eq!(event["revision"], 1);
+            assert_eq!(event["offset"], 128 * i);
+            assert_eq!(event["last"], i == 1);
+            assert_eq!(event["changes"].as_array().unwrap().len(), 128);
+        }
+        assert_eq!(live.pending[0]["changes"][0]["profile"], "profile-1");
+        assert_eq!(
+            live.pending[1]["changes"][127],
+            json!({"profile":"profile-300"})
+        );
+        live.pending.clear();
+        live.update(next, 42, 3);
+        assert_eq!(live.revision, 1);
+        assert!(live.pending.is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn live_rank_control_preserves_global_scope_and_commits_only_on_completion() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("state");
+        let mut store = Store::open(&path).unwrap();
+        let mut state = store.state.clone();
+        let network = Network {
+            key: "synthetic-network".into(),
+            generation: 3,
+            ..Network::default()
+        };
+        let mut samples = Vec::new();
+        for (name, headers_us) in [("First", 10_000), ("Second", 10_000), ("Third", 40_000)] {
+            let group = state.group(name.into());
+            let profile = parse(b"socks5://example.invalid:1080").profiles.remove(0);
+            let entry = state::new_entry(group, None, profile);
+            let core = select(&entry.profile, state.settings.preferred_core)
+                .unwrap()
+                .core;
+            samples.push(Measurement {
+                profile: entry.id.clone(),
+                revision: entry.profile.revision(),
+                core,
+                endpoint: state.settings.speed_endpoint.clone(),
+                network: network.key.clone(),
+                headers_us,
+                body_us: 100_000,
+                bytes: 100_000,
+            });
+            state.profiles.push(entry);
+        }
+        state
+            .measurements
+            .extend([samples[0].clone(), samples[2].clone()]);
+        store.commit(state).unwrap();
+        let (events, mut output) = mpsc::channel(16);
+        let (logs, _subscription) = watch::channel(None);
+        let proxy_addr = "127.0.0.1:0".parse().unwrap();
+        let runner = Runner::new(temp.path().into());
+        let mut control = Control::new(store, runner, proxy_addr, network, events, logs);
+        let begin = |control: &mut Control, id| {
+            control.scan = Some(ActiveScan {
+                task: Task {
+                    id,
+                    handle: tokio::spawn(std::future::pending()),
+                },
+                started: Instant::now(),
+                outcomes: BTreeMap::new(),
+                telemetry: ScanTelemetry::new(1),
+                ranks: LiveRanks::new(control.ranks(None)),
+            });
+        };
+        let progress = |id, generation| {
+            Completion::ScanProgress(
+                id,
+                generation,
+                Progress {
+                    profile: samples[1].profile.clone(),
+                    status: Status::Confirmed {
+                        measurement: samples[1].clone(),
+                    },
+                },
+            )
+        };
+
+        begin(&mut control, 41);
+        control.complete(progress(41, 2)).await;
+        assert!(control.scan.as_ref().unwrap().ranks.due.is_none());
+        assert!(output.try_recv().is_err());
+        control.complete(progress(41, 3)).await;
+        assert_eq!(output.try_recv().unwrap()["event"], "scan_progress");
+        let due = control.scan.as_ref().unwrap().ranks.due.unwrap();
+        advance(Duration::from_millis(55)).await;
+        control.complete(progress(41, 3)).await;
+        assert_eq!(control.scan.as_ref().unwrap().ranks.due, Some(due));
+        assert_eq!(output.try_recv().unwrap()["event"], "scan_progress");
+        deadline(Some(due)).await;
+        control.update_scan_ranks(true);
+        let scan = control.scan.as_ref().unwrap();
+        assert_eq!(scan.ranks.pending.len(), 1);
+        assert_eq!(
+            scan.ranks
+                .rows
+                .iter()
+                .map(|rank| rank.place)
+                .collect::<Vec<_>>(),
+            vec![1.5, 1.5, 3.0]
+        );
+        let checkpoint = |operation, network_generation| Command::ScanRanks {
+            operation,
+            network_generation,
+        };
+        let recovered = control.command(checkpoint(41, 3)).await.unwrap();
+        assert_eq!(recovered["revision"], 1);
+        assert_eq!(recovered["ranks"][0]["place"], 1.5);
+        assert!(control.command(checkpoint(41, 2)).await.unwrap().is_null());
+        assert_eq!(control.store.state.measurements.len(), 2);
+
+        control
+            .command(Command::Cancel { operation: 41 })
+            .await
+            .unwrap();
+        assert_eq!(output.try_recv().unwrap()["phase"], "cancelled");
+        assert!(control.command(checkpoint(41, 3)).await.unwrap().is_null());
+        assert_eq!(control.ranks(None)[1].place, 2.0);
+        begin(&mut control, 42);
+        control.complete(progress(41, 3)).await;
+        assert!(control.scan.as_ref().unwrap().outcomes.is_empty());
+        control.complete(progress(42, 3)).await;
+        assert_eq!(output.try_recv().unwrap()["operation"], 42);
+        control
+            .complete(Completion::ScanCompleted(
+                42,
+                3,
+                ResultSet {
+                    samples: vec![samples[1].clone()],
+                    coverage: state::ScanCoverage {
+                        total: 1,
+                        attempted: 1,
+                        confirmed: 1,
+                        stop: "completed".into(),
+                    },
+                    failure: None,
+                },
+            ))
+            .await;
+        assert_eq!(output.try_recv().unwrap()["phase"], "completed");
+        assert_eq!(output.try_recv().unwrap()["domain"], "measurements");
+        assert!(control.command(checkpoint(42, 3)).await.unwrap().is_null());
+        let geometry = json!({"width":1080,"height":680});
+        let saved = control
+            .command(Command::SetUi {
+                value: geometry.clone(),
+            })
+            .await
+            .unwrap();
+        assert_eq!(saved["ui"], geometry);
+        assert!(output.try_recv().is_err());
+        assert_eq!(
+            control.command(Command::Snapshot).await.unwrap()["ui"],
+            geometry
+        );
+        drop(control);
+        let reopened = Store::open(&path).unwrap();
+        assert_eq!(reopened.state.measurements.len(), 3);
+        assert_eq!(reopened.state.ui, geometry);
+    }
 
     fn executable(path: &Path, script: &str) {
         fs::write(path, script).unwrap();

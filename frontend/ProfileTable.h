@@ -59,7 +59,7 @@ private:
         std::array<QVariant, ColumnCount> values;
         QVariantList cells;
 
-        QString key() const { return (header ? "group:" : "") + id; }
+        QString key() const { return header ? QStringLiteral("group:") + id : id; }
         bool operator==(const Row &other) const;
     };
     void rebuild();
@@ -67,24 +67,32 @@ private:
     Row makeRow(const QVariantMap &item, int number) const;
     bool matches(const Row &row) const;
     bool orderedBefore(const Row &left, const Row &right) const;
-    bool updateMeasurements();
-    void moveRow(int from, int destination);
+    void updateMeasurements();
+    void reorderMeasurements(const QSet<QString> &sortKeysChanged);
+    void moveMeasurement(const QString &id);
+    bool rowOrderedBefore(const Row &left, const Row &right) const;
+    void requestRanks();
+    void receiveRanks(const QVariantMap &event);
+    void replaceRanks(QHash<QString, QVariantMap> ranks);
+    void restoreRanks(const QVariantMap &state);
     void indexRows();
     void processEvent(const QString &name, const QVariantMap &event);
     void clearScan();
 
     QTimer m_refreshTimer;
+    QTimer m_rankDeadline;
     QVariantList m_liveValues;
     qint64 m_scan = 0;
     qint64 m_latestScan = 0;
     QVariant m_generation;
     bool m_scanPublishing = false;
-    bool m_ranksCurrent = false;
-    bool m_outcomesCurrent = false;
     QHash<QString, QVariantMap> m_provisional;
+    QHash<QString, QVariantMap> m_committedRanks;
     QHash<QString, QVariantMap> m_ranks;
+    qint64 m_rankRevision = 0;
+    int m_rankRequest = 0;
+    QVariantList m_rankParts;
     QVariantMap m_outcomes;
-    QHash<QString, int> m_groupEnds;
     QSet<QString> m_dirtyRows;
     bool m_fullRefresh = true;
     bool m_waitingForForegroundSnapshot = false;
@@ -92,7 +100,13 @@ private:
     Backend &m_backend;
     QList<Row> m_rows;
     QHash<QString, int> m_indices;
-    QHash<QString, QVariantMap> m_profiles;
+    struct Profile {
+        QVariantMap data;
+        int number;
+    };
+    QHash<QString, Profile> m_profiles;
+    QVariantList m_snapshotProfiles;
+    QVariantList m_snapshotGroups;
     std::array<QString, ColumnCount> m_filters;
     bool m_grouped = false;
     int m_sortColumn = -1;

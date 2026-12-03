@@ -405,6 +405,8 @@ void Backend::handle(const QJsonObject &message)
             if (discarded)
                 return;
         }
+        if (ok && command == "set_ui" && data.toMap().contains("ui"))
+            m_state.insert("ui", data.toMap().value("ui"));
         if (command == "apply_routing") {
             const QString route = m_requestedRoutes.take(id);
             if (ok && !data.toMap().contains("operation"))
@@ -459,9 +461,9 @@ void Backend::handle(const QJsonObject &message)
         const auto newSession = next.value("active").toMap().value("session");
         refresh = next.value("network") != m_connection.value("network") || oldSession != newSession;
         setConnection(next);
-    } else if (!name.isEmpty() && !refresh && (m_foreground || name != "scan_progress")) {
+    } else if (!name.isEmpty() && !refresh
+               && (m_foreground || (name != "scan_progress" && name != "scan_ranks"))) {
         emit eventReceived(name, message.toVariantMap());
-        refresh = name == "scan_progress" && message.value("rank_changed").toBool();
     }
     if (refresh) {
         m_snapshotDirty = true;
