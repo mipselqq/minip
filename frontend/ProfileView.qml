@@ -326,7 +326,6 @@ Item {
                 contentItem: Label {
                     id: groupLabel
                     text: groupItem.text
-                    font: prototype.font
                     leftPadding: view.cellPadding
                     rightPadding: view.cellPadding
                     textFormat: Text.PlainText
