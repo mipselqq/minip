@@ -55,6 +55,11 @@ ApplicationWindow {
         backend.request("connect", {profile: profile})
     }
 
+    function disconnect() {
+        if (backend.ready && canDisconnect)
+            backend.request("disconnect")
+    }
+
     function modeChecked(key) {
         return modeRequests[key] ? modeRequests[key].value : !!modes[key]
     }
@@ -363,6 +368,15 @@ ApplicationWindow {
         onActivated: profiles.escapeTable()
     }
 
+    Shortcut {
+        sequence: "Ctrl+S"
+        context: Qt.WindowShortcut
+        autoRepeat: false
+        enabled: window.canUseTableShortcut && window.activeFocusItem?.cursorPosition === undefined
+            && backend.ready && window.canDisconnect
+        onActivated: window.disconnect()
+    }
+
     component ToolbarAction: ToolButton {
         id: action
         required property string label
@@ -456,7 +470,7 @@ ApplicationWindow {
                 enabled: backend.ready && (window.canDisconnect || (window.canConnect && !!window.selectedProfile))
                 onClicked: {
                     if (window.canDisconnect)
-                        backend.request("disconnect")
+                        window.disconnect()
                     else
                         window.activate(window.selectedProfile)
                 }

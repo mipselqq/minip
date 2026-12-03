@@ -74,6 +74,16 @@ void GuiTest::connectionModes()
     };
     auto phase = [&] { return backend.connection().value("phase").toString(); };
     auto modes = [&] { return backend.connection().value("intent").toMap().value("modes").toMap(); };
+    auto stopShortcut = [&] { QTest::keyClick(window, Qt::Key_S, Qt::ControlModifier); };
+    QSignalSpy replies(&backend, &Backend::reply);
+    auto backendProcessedInput = [&] {
+        const auto id = backend.request("test_counters");
+        return QTest::qWaitFor([&] {
+            return std::any_of(replies.cbegin(), replies.cend(), [id](const auto &reply) {
+                return reply.at(0).toInt() == id;
+            });
+        });
+    };
 
     evaluate(view, "restoreSelection('p1')");
     QCOMPARE(window->property("selectedProfile").toString(), "p1");
@@ -94,13 +104,16 @@ void GuiTest::connectionModes()
     QTRY_VERIFY(modes().value("tun").toBool());
     QVERIFY(proxy->property("checked").toBool());
     QCOMPARE(phase(), "disconnected");
+    stopShortcut();
+    QVERIFY(backendProcessedInput());
+    QCOMPARE(phase(), "disconnected");
 
     backend.request("test_hold_start");
     click(button);
     QTRY_COMPARE(phase(), "starting");
     QCOMPARE(button->property("text").toString(), "Disconnect");
     QVERIFY(button->isEnabled());
-    click(button);
+    stopShortcut();
     QTRY_COMPARE(phase(), "disconnected");
     QCOMPARE(button->property("text").toString(), "Connect");
 
@@ -115,12 +128,28 @@ void GuiTest::connectionModes()
     QVERIFY(tun->property("checked").toBool());
     QCOMPARE(phase(), "active");
 
+    evaluate(view, "showFilters()");
+    QTRY_VERIFY(window->activeFocusItem() && window->activeFocusItem()->objectName() == "columnFilter3");
+    stopShortcut();
+    QVERIFY(backendProcessedInput());
+    QCOMPARE(phase(), "active");
+    evaluate(view, "hideFilters()");
+
+    evaluate(window, "advanced.edit()");
+    QTRY_VERIFY(evaluate(window, "advanced.opened").toBool());
+    stopShortcut();
+    QVERIFY(backendProcessedInput());
+    QCOMPARE(phase(), "active");
+    evaluate(window, "advanced.close()");
+    QTRY_VERIFY(!evaluate(window, "advanced.visible").toBool());
+
     backend.request("test_recovering");
     QTRY_COMPARE(phase(), "recovering");
     QVERIFY(button->isEnabled());
     QCOMPARE(button->property("text").toString(), "Disconnect");
-    click(button);
+    stopShortcut();
     QTRY_COMPARE(phase(), "disconnected");
+    QVERIFY(!backend.connection().value("intent").toMap().value("requested").toBool());
     QCOMPARE(button->property("text").toString(), "Connect");
     QVERIFY(button->isEnabled());
     click(tun);
@@ -132,6 +161,12 @@ void GuiTest::connectionModes()
     QTRY_VERIFY(proxy->property("checked").toBool() && tun->property("checked").toBool());
     QCOMPARE(phase(), "disconnected");
     QVERIFY(button->isEnabled());
+    click(button);
+    QTRY_COMPARE(phase(), "starting");
+    backend.request("test_started");
+    QTRY_COMPARE(phase(), "active");
+    stopShortcut();
+    QTRY_COMPARE(phase(), "disconnected");
 }
 
 void GuiTest::essentialPaths()
