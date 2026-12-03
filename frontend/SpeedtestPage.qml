@@ -7,6 +7,7 @@ ColumnLayout {
     objectName: "speedtestPage"
 
     property bool foreground: false
+    required property var formatBytes
     readonly property bool engaged: operation > 0 || pendingRequest > 0
     readonly property bool cancelling: cancelOnAcceptance || cancelRequest > 0
     property int pendingRequest: 0
@@ -23,8 +24,7 @@ ColumnLayout {
     readonly property var presented: foreground && visible && !pendingRequest ? status : null
     readonly property int settled: presented ? presented.confirmed + presented.failed : 0
     readonly property real minimumContentHeight: titleRow.implicitHeight
-        + (engaged ? coverageBar.implicitHeight + spacing : 0)
-        + (presented ? coverageSummary.implicitHeight + 3 * lineMetrics.height + 2 * spacing : 0)
+        + (engaged ? coverageBar.implicitHeight + 4 * lineMetrics.height + 3 * spacing : 0)
 
     onOperationChanged: if (metricsView) metricsView.contentY = 0
 
@@ -116,10 +116,6 @@ ColumnLayout {
 
     function duration(ms) {
         return ms % 1000 ? qsTr("%1 ms").arg(ms) : qsTr("%1 s").arg(ms / 1000)
-    }
-
-    function bytes(value) {
-        return qsTr("%1 B").arg(Number(value).toLocaleString(Qt.locale(), 'f', 0))
     }
 
     function phaseText() {
@@ -370,7 +366,7 @@ ColumnLayout {
                 }
                 Metric {
                     label: qsTr("Payload")
-                    text: page.presented ? page.bytes(page.presented.payload_bytes) : ""
+                    text: page.presented ? page.formatBytes(page.presented.payload_bytes) : ""
                     explanation: qsTr("Includes connection probes and partial responses.")
                 }
             }

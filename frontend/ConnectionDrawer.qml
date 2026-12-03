@@ -428,6 +428,7 @@ Pane {
             SpeedtestPage {
                 id: speedtestPage
                 foreground: drawer.activeWindow
+                formatBytes: drawer.sized
                 onFocusPage: tabs.currentIndex = speedtestTab.TabBar.index
                 onEngagedChanged: {
                     if (engaged) {
