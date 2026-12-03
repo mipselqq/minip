@@ -1,0 +1,105 @@
+name: Build
+
+on:
+  push:
+    branches: ['**']
+    tags: ['**']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  commits:
+    if: github.event.deleted != true
+    runs-on: ubuntu-24.04
+    outputs:
+      matrix: ${{ steps.commits.outputs.matrix }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - id: commits
+        run: |
+          python3 - <<'PY'
+          import json, os, re, subprocess
+
+          def git(*args):
+              return subprocess.check_output(["git", *args], text=True).splitlines()
+
+          with open(os.environ["GITHUB_EVENT_PATH"]) as event_file:
+              event = json.load(event_file)
+          head = os.environ["GITHUB_SHA"]
+          before = event.get("before", "")
+          commits = [item["id"] for item in event.get("commits", [])]
+          if re.fullmatch(r"[a-f0-9]{40}", before) and int(before, 16):
+              try:
+                  commits = git("rev-list", "--reverse", f"{before}..{head}")
+              except subprocess.CalledProcessError:
+                  if len(commits) >= 2048:
+                      raise
+          matrix = []
+          for sha in dict.fromkeys([*commits, head]):
+              # History predating the build workflow cannot produce its artifacts.
+              if not git("ls-tree", sha, "--", ".github/workflows/build.yml"):
+                  continue
+              matrix.append({
+                  "sha": sha,
+                  "linux": bool(git("ls-tree", sha, "--", "frontend/CMakeLists.txt")),
+              })
+          if len(matrix) > 256:
+              raise SystemExit("GitHub Actions allows 256 matrix jobs. Push commits in smaller batches.")
+          with open(os.environ["GITHUB_OUTPUT"], "a") as out:
+              print("matrix=" + json.dumps({"include": matrix}), file=out)
+          PY
+
+  linux:
+    name: Linux x86-64 (${{ matrix.sha }})
+    needs: commits
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.commits.outputs.matrix) }}
+    steps:
+      - uses: actions/checkout@v6
+        if: matrix.linux
+        with:
+          ref: ${{ matrix.sha }}
+          persist-credentials: false
+      - name: Install build and desktop dependencies
+        if: matrix.linux
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y cmake qt6-base-dev qt6-declarative-dev \
+            qml6-module-qtqml-workerscript qml6-module-qtquick \
+            qml6-module-qtquick-controls qml6-module-qtquick-dialogs \
+            qml6-module-qtquick-layouts qml6-module-qtquick-templates \
+            qml6-module-qtquick-window desktop-file-utils libglib2.0-bin
+          rustup toolchain install stable --profile minimal
+          echo RUSTUP_TOOLCHAIN=stable >> "$GITHUB_ENV"
+      - uses: actions/cache@v4
+        if: matrix.linux
+        with:
+          path: |
+            ~/.cache/minip/install/cores
+            ~/.cargo/registry
+            ~/.cargo/git
+          key: linux-${{ runner.arch }}-${{ hashFiles('Cargo.lock', 'install-linux.sh') }}
+          restore-keys: linux-${{ runner.arch }}-
+      - name: Build and verify installable archive
+        if: matrix.linux
+        env:
+          SHA: ${{ matrix.sha }}
+        run: |
+          mkdir -p dist
+          archive="dist/minip-linux-x86_64-$SHA.tar.gz"
+          ./install-linux.sh --archive "$archive"
+          bash .github/check-linux-archive.sh "$archive"
+      - uses: actions/upload-artifact@v4
+        if: matrix.linux
+        with:
+          name: minip-linux-x86_64-${{ matrix.sha }}
+          path: dist/*.tar.gz
+          if-no-files-found: error

@@ -2,10 +2,11 @@
 set -eu
 
 usage() {
-    printf 'Usage: %s [--system]\n' "${0##*/}"
+    printf 'Usage: %s [--system | --archive PATH]\n' "${0##*/}"
     printf '%s\n' 'Install a prebuilt bundle or build from the source checkout.' \
         'Update existing system TUN components when the bundle includes them and they differ.' \
         'Use --system to install the application and TUN components system-wide.' \
+        'Use --archive PATH to build an installable Linux archive without installing.' \
         'Set MINIP_CORE_DIR to use local xray, sing-box and mihomo binaries for a source build.'
 }
 
@@ -156,7 +157,12 @@ refresh_installed_tun() {
 bundle=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 system_app_dir=/usr/libexec/minip
 system_tun_policy=/usr/share/polkit-1/actions/org.minip.tun.policy
-if [ "$#" -gt 1 ]; then
+archive_path=
+if [ "${1-}" = --archive ]; then
+    [ "$#" -eq 2 ] && [ -n "$2" ] || fail 'Usage: --archive PATH'
+    archive_path=$2
+    shift 2
+elif [ "$#" -gt 1 ]; then
     usage >&2
     exit 2
 fi
@@ -184,10 +190,12 @@ case ${1-} in
 esac
 
 work=
+archive_tmp=
 download_tmp=
 launcher=
 entry=
 cleanup() {
+    [ -z "$archive_tmp" ] || rm -f -- "$archive_tmp"
     [ -z "$download_tmp" ] || rm -f -- "$download_tmp"
     [ -z "$launcher" ] || rm -f -- "$launcher"
     [ -z "$entry" ] || rm -f -- "$entry"
@@ -198,10 +206,12 @@ trap 'exit 130' INT
 trap 'exit 143' TERM
 
 missing=$(missing_bundle_file "$@")
-if [ -n "$missing" ]; then
+if [ -n "$archive_path" ] || [ -n "$missing" ]; then
     source=$bundle
-    [ -f "$source/Cargo.toml" ] && [ -f "$source/frontend/CMakeLists.txt" ] \
-        || fail "Missing archive file $missing. Run the installer from a complete bundle or the source checkout."
+    if [ ! -f "$source/Cargo.toml" ] || [ ! -f "$source/frontend/CMakeLists.txt" ]; then
+        [ -z "$archive_path" ] || fail '--archive requires the source checkout'
+        fail "Missing archive file $missing. Run the installer from a complete bundle or the source checkout."
+    fi
     require_commands cargo cmake flock sha256sum
     cache=${XDG_CACHE_HOME:-$HOME/.cache}/minip/install
     build_key=$(printf '%s\n' "$source" "$(uname -m)" "${CMAKE_GENERATOR:-}" "${CC:-}" "${CXX:-}" | sha256sum)
@@ -210,6 +220,18 @@ if [ -n "$missing" ]; then
     work=$(mktemp -d)
     bundle=$work/bundle
     build_bundle 9>"$cache/build.lock"
+    if [ -n "$archive_path" ]; then
+        require_commands tar gzip
+        missing=$(missing_bundle_file --system)
+        [ -z "$missing" ] || fail "Source build did not produce $missing"
+        archive_tmp=$(mktemp -- "$(dirname -- "$archive_path")/.minip-archive.XXXXXX")
+        tar -czf "$archive_tmp" -C "$bundle" bin share install-linux.sh
+        chmod 644 "$archive_tmp"
+        mv -fT -- "$archive_tmp" "$archive_path"
+        archive_tmp=
+        printf 'Wrote Linux archive to %s\n' "$archive_path"
+        exit 0
+    fi
     missing=$(missing_bundle_file "$@")
     [ -z "$missing" ] || fail "Source build did not produce $missing"
 fi
