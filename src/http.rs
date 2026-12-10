@@ -21,7 +21,7 @@ pub fn happ_day() -> u32 {
 }
 
 pub fn client(gateway: Option<SocketAddr>, identity: Option<&Identity>) -> Result<Client, Failure> {
-    let mut builder = client_builder(gateway)?;
+    let mut builder = client_builder(gateway)?.connect_timeout(HTTP_TIMEOUT);
     if let Some(identity) = identity {
         builder = builder.user_agent(identity.user_agent(happ_day()));
         builder = match identity.http {
@@ -55,7 +55,6 @@ fn client_builder(gateway: Option<SocketAddr>) -> Result<ClientBuilder, Failure>
     let mut builder = Client::builder()
         .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
-        .connect_timeout(HTTP_TIMEOUT)
         .pool_max_idle_per_host(0);
     if let Some(gateway) = gateway {
         let proxy = reqwest::Proxy::all(format!("socks5h://{gateway}"))
@@ -79,22 +78,28 @@ pub async fn headers(
     budget: Duration,
     scope: Scope,
 ) -> Result<(Response, Duration), Failure> {
-    let start = Instant::now();
-    let response = tokio::time::timeout(budget, request.send())
+    tokio::time::timeout(budget, send_headers(request, scope))
         .await
         .map_err(|_| timeout(scope, Stage::GetHeaders))?
-        .map_err(|error| {
-            if error.is_timeout() {
-                timeout(scope, Stage::GetHeaders)
-            } else {
-                Failure::new(
-                    scope,
-                    Stage::GetHeaders,
-                    Cause::RequestFailed,
-                    "GET did not return HTTP headers",
-                )
-            }
-        })?;
+}
+
+pub(crate) async fn send_headers(
+    request: reqwest::RequestBuilder,
+    scope: Scope,
+) -> Result<(Response, Duration), Failure> {
+    let start = Instant::now();
+    let response = request.send().await.map_err(|error| {
+        if error.is_timeout() {
+            timeout(scope, Stage::GetHeaders)
+        } else {
+            Failure::new(
+                scope,
+                Stage::GetHeaders,
+                Cause::RequestFailed,
+                "GET did not return HTTP headers",
+            )
+        }
+    })?;
     Ok((response, start.elapsed()))
 }
 
@@ -152,7 +157,7 @@ pub fn body_failure(scope: Scope) -> Failure {
 pub struct Verified {
     pub service: usize,
     pub ip: Option<IpAddr>,
-    pub headers_us: u64,
+    pub headers_us: Option<u64>,
 }
 
 pub fn micros(duration: Duration) -> u64 {
@@ -207,7 +212,7 @@ async fn verify_one(client: &Client, probe: &Probe, index: usize) -> Result<Veri
     Ok(Verified {
         service: index,
         ip,
-        headers_us: micros(elapsed),
+        headers_us: Some(micros(elapsed)),
     })
 }
 

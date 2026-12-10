@@ -106,7 +106,8 @@ ApplicationWindow {
         const value = Object.assign({}, previous, {
             grouped: profileTable.grouped,
             sort_column: profileTable.sortColumn,
-            sort_direction: profileTable.sortDirection
+            sort_direction: profileTable.sortDirection,
+            filters: profileTable.activeFilters
         })
         if (profiles.diagnosticsHeight > 0) value.diagnostics_height = profiles.diagnosticsHeight
         if (visibility === Window.Windowed || visibility === Window.Hidden || visibility === Window.Minimized) {
@@ -116,7 +117,8 @@ ApplicationWindow {
         if (uiSaveRequest || value.width !== previous.width || value.height !== previous.height
                 || value.grouped !== previous.grouped || value.diagnostics_height !== previous.diagnostics_height
                 || value.sort_column !== (previous.sort_column ?? -1)
-                || value.sort_direction !== (previous.sort_direction ?? 0)) {
+                || value.sort_direction !== (previous.sort_direction ?? 0)
+                || profiles.columns.some((_, column) => value.filters[column] !== previous.filters?.[column])) {
             const request = backend.request("set_ui", {value: value})
             if (request) uiSaveRequest = request
         }
@@ -237,6 +239,7 @@ ApplicationWindow {
         target: profileTable
         function onGroupedChanged() { if (window.loadedUi && window.foreground) rememberLayout.restart() }
         function onSortChanged() { if (window.loadedUi && window.foreground) rememberLayout.restart() }
+        function onFiltersChanged() { if (window.loadedUi && window.foreground) rememberLayout.restart() }
     }
 
     Connections {
@@ -265,6 +268,7 @@ ApplicationWindow {
             if (ui.height >= window.minimumHeight && ui.height <= Screen.height)
                 window.height = ui.height
             profiles.diagnosticsHeight = ui.diagnostics_height > 0 ? ui.diagnostics_height : 0
+            profiles.restoreFilters(ui.filters || {})
             profileTable.grouped = !!ui.grouped
             const column = ui.sort_column
             const direction = ui.sort_direction
@@ -712,6 +716,13 @@ ApplicationWindow {
             ToolTip.text: qsTr("Skip candidates that exceed the scan’s shortened deadlines.")
             onTriggered: window.requestScan(true)
         }
+        MenuSeparator { }
+        MenuItem {
+            objectName: "clearStats"
+            text: qsTr("Clear Stats")
+            enabled: backend.ready && window.menuProfiles.length > 0
+            onTriggered: backend.request("clear_stats", {profiles: window.menuProfiles})
+        }
     }
 
     Menu {
@@ -768,13 +779,14 @@ ApplicationWindow {
         }
     }
 
-    Dialog {
+    ConfirmDialog {
         id: groupDialog
         width: Math.min(390, window.width - 30)
         anchors.centerIn: parent
         title: qsTr("Create Manual Group")
         modal: true
         standardButtons: Dialog.Ok | Dialog.Cancel
+        confirmOnEnter: backend.ready && groupName.text.trim() !== ""
         function edit() {
             groupName.clear()
             open()
@@ -784,7 +796,7 @@ ApplicationWindow {
         onAccepted: if (groupName.text.trim()) backend.request("create_group", {name: groupName.text.trim()})
     }
 
-    Dialog {
+    ConfirmDialog {
         id: subscriptionDialog
         property string group: ""
         width: Math.min(560, window.width - 30)
@@ -792,6 +804,7 @@ ApplicationWindow {
         title: qsTr("Add Subscription")
         modal: true
         standardButtons: Dialog.Ok | Dialog.Cancel
+        confirmOnEnter: backend.ready && url.text.trim() !== ""
         function edit(id, initial) {
             group = id
             url.text = initial || ""
@@ -814,7 +827,7 @@ ApplicationWindow {
         onRejected: url.clear()
     }
 
-    Dialog {
+    ConfirmDialog {
         id: clipboardDialog
         objectName: "clipboardImport"
         anchors.centerIn: parent
@@ -822,6 +835,7 @@ ApplicationWindow {
         title: qsTr("Import from Clipboard")
         modal: true
         closePolicy: request ? Popup.NoAutoClose : Popup.CloseOnEscape
+        primaryButton: clipboardImportButton
         property int request: 0
         property string importedText: ""
         property string target: ""
@@ -892,7 +906,6 @@ ApplicationWindow {
                 visible: !clipboardDialog.urls.length
                 enabled: !clipboardDialog.request && !clipboardDialog.target
                 placeholderText: qsTr("Group name")
-                onAccepted: if (enabled) clipboardDialog.submit()
             }
             Label {
                 Layout.fillWidth: true
@@ -905,6 +918,7 @@ ApplicationWindow {
 
         footer: DialogButtonBox {
             Button {
+                id: clipboardImportButton
                 text: qsTr("Import")
                 enabled: backend.ready && !clipboardDialog.request
                          && (clipboardDialog.urls.length > 0 || importGroupName.text.trim() !== "")
@@ -1004,7 +1018,7 @@ ApplicationWindow {
         }
     }
 
-    Dialog {
+    ConfirmDialog {
         id: removeDialog
         objectName: "removeSubscription"
         title: qsTr("Remove Subscription?")
@@ -1012,6 +1026,7 @@ ApplicationWindow {
         anchors.centerIn: parent
         modal: true
         standardButtons: Dialog.Cancel
+        primaryButton: removeButton
         property string sourceId: ""
         property string groupName: ""
         property string sourceName: ""
@@ -1040,6 +1055,7 @@ ApplicationWindow {
             standardButtons: Dialog.Cancel
             onRejected: removeDialog.close()
             Button {
+                id: removeButton
                 text: qsTr("Remove")
                 icon.name: "edit-delete"
                 DialogButtonBox.buttonRole: DialogButtonBox.DestructiveRole
@@ -1063,7 +1079,7 @@ ApplicationWindow {
         }
     }
 
-    Dialog {
+    ConfirmDialog {
         id: confirmation
         objectName: "confirmation"
         width: Math.min(510, window.width - 30)
@@ -1071,6 +1087,8 @@ ApplicationWindow {
         title: qsTr("Replace Application State?")
         modal: true
         standardButtons: Dialog.Yes | Dialog.Cancel
+        primaryStandardButton: Dialog.Yes
+        confirmOnEnter: backend.ready && !!window.importPreview.token
         Label {
             width: confirmation.availableWidth
             wrapMode: Text.Wrap

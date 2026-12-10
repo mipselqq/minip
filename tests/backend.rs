@@ -24,6 +24,48 @@ use tokio_rustls::{
 };
 
 #[tokio::test]
+async fn autostart_reconciles_legacy_entry_to_the_installed_gui() {
+    let temp = tempfile::tempdir().unwrap();
+    let config = temp.path().join("config/autostart");
+    let entry = config.join("minip.desktop");
+    let mut wire = Wire::open(temp.path(), temp.path().as_os_str()).await;
+    let mut settings = wire.command(json!({"command":"snapshot"})).await["settings"].clone();
+    assert!(!entry.exists());
+
+    settings["autostart"] = json!(true);
+    wire.command(json!({"command":"apply_settings","settings":settings}))
+        .await;
+    let gui = std::fs::canonicalize(env!("CARGO_BIN_EXE_minip-backend"))
+        .unwrap()
+        .with_file_name("minip");
+    let expected = format!("Exec=\"{}\" --tray", gui.display());
+    let check_entry = || {
+        let contents = std::fs::read_to_string(&entry).unwrap();
+        assert!(contents.lines().any(|line| line == expected), "{contents}");
+    };
+    check_entry();
+    wire.command(json!({"command":"quit"})).await;
+    assert!(wire.child.wait().await.unwrap().success());
+
+    std::fs::write(
+        &entry,
+        "[Desktop Entry]\nType=Application\nName=minip\nExec=minip --tray\nIcon=minip\n",
+    )
+    .unwrap();
+    let mut wire = Wire::open(temp.path(), temp.path().as_os_str()).await;
+    let mut settings = wire.command(json!({"command":"snapshot"})).await["settings"].clone();
+    assert_eq!(settings["autostart"], true);
+    check_entry();
+
+    settings["autostart"] = json!(false);
+    wire.command(json!({"command":"apply_settings","settings":settings}))
+        .await;
+    assert!(!entry.exists());
+    wire.command(json!({"command":"quit"})).await;
+    assert!(wire.child.wait().await.unwrap().success());
+}
+
+#[tokio::test]
 async fn disconnected_modes_are_gated_persisted_and_restored_from_archive() {
     let temp = tempfile::tempdir().unwrap();
     let occupied = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -517,8 +559,23 @@ async fn frontend_protocol_with_real_core_and_local_https() {
     })
     .await;
 
+    let replaced = wire.command(json!({"command":"snapshot"})).await;
+    assert_eq!(replaced["profiles"].as_array().unwrap().len(), 1);
+    assert_eq!(replaced["groups"][1]["profile_count"], 0);
+
+    fixture.empty_list.store(false, Ordering::Relaxed);
+    let refresh = wire
+        .command(json!({"command":"refresh","source":source}))
+        .await["operation"]
+        .as_u64()
+        .unwrap();
+    assert_eq!(wire.operation(refresh).await["phase"], "completed");
+    let restored = wire.command(json!({"command":"snapshot"})).await;
+    let returned = restored["profiles"][1]["id"].clone();
+    assert_ne!(returned, managed);
+    assert_eq!(restored["profiles"][1]["missing"], false);
     let switched = wire
-        .command(json!({"command":"connect","profile":managed}))
+        .command(json!({"command":"connect","profile":returned}))
         .await["operation"]
         .as_u64()
         .unwrap();

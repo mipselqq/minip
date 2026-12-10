@@ -5,7 +5,7 @@ use crate::{
     failure::{Cause, Failure, Scope, Stage},
     profile::Profile,
     redaction::Redactor,
-    routing::Policy,
+    routing::{Matcher, Policy},
 };
 use nix::{
     sys::{prctl, signal::Signal},
@@ -118,7 +118,12 @@ impl Runner {
         if let Some(interface) = interface {
             bind_outbounds(&mut config, core, interface);
         }
-        if interface.is_some() && !policy.rules.is_empty() {
+        if interface.is_some()
+            && policy
+                .rules
+                .iter()
+                .any(|(matcher, _)| matches!(matcher, Matcher::Keyword(_)))
+        {
             sniff_captured_traffic(&mut config, core);
         }
         self.launch_core(

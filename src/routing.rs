@@ -1,5 +1,6 @@
+use ipnet::IpNet;
 use serde::{Deserialize, Serialize};
-use std::fmt;
+use std::{fmt, net::IpAddr};
 
 pub const DIRECT: &str = "default direct";
 pub const PROXY: &str = "default proxy";
@@ -28,10 +29,16 @@ impl Action {
     }
 }
 
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum Matcher {
+    Keyword(String),
+    Ip(IpNet),
+}
+
 #[derive(Clone, Debug)]
 pub struct Policy {
     pub fallback: Action,
-    pub rules: Vec<(String, Action)>,
+    pub rules: Vec<(Matcher, Action)>,
 }
 
 #[derive(Debug, Serialize)]
@@ -80,9 +87,19 @@ impl Policy {
                     return Err(error("empty keyword"));
                 }
                 rules.push((
-                    keyword.to_lowercase(),
+                    Matcher::Keyword(keyword.to_lowercase()),
                     section.ok_or_else(|| error("keyword outside a section"))?,
                 ));
+            } else if let Some(value) = line.strip_prefix("ip:") {
+                let action = section.ok_or_else(|| error("IP rule outside a section"))?;
+                let value = value.trim();
+                let network = if value.contains('/') {
+                    value.parse::<IpNet>().ok().map(|network| network.trunc())
+                } else {
+                    value.parse::<IpAddr>().ok().map(IpNet::from)
+                }
+                .ok_or_else(|| error("expected an IPv4 or IPv6 address or CIDR"))?;
+                rules.push((Matcher::Ip(network), action));
             } else {
                 return Err(error("unexpected directive"));
             }
@@ -102,7 +119,9 @@ impl Policy {
             .and_then(|hostname| {
                 self.rules
                     .iter()
-                    .find(|(keyword, _)| hostname.contains(keyword))
+                    .find(|(matcher, _)| {
+                        matches!(matcher, Matcher::Keyword(keyword) if hostname.contains(keyword))
+                    })
                     .map(|(_, action)| *action)
             })
             .unwrap_or(self.fallback)
@@ -130,6 +149,41 @@ mod tests {
                 .unwrap_err()
                 .line,
             3
+        );
+    }
+
+    #[test]
+    fn ip_rules_accept_exact_addresses_and_canonicalize_networks() {
+        let policy = Policy::parse(
+            "default direct\n[proxy]\nip:192.0.2.5/24\nip:2001:db8::1\n[direct]\nip:192.0.2.1",
+        )
+        .unwrap();
+        let routes = policy
+            .rules
+            .iter()
+            .map(|(matcher, action)| match matcher {
+                Matcher::Ip(network) => (network.to_string(), *action),
+                _ => panic!("expected an IP matcher"),
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            routes,
+            [
+                ("192.0.2.0/24".into(), Action::Proxy),
+                ("2001:db8::1/128".into(), Action::Proxy),
+                ("192.0.2.1/32".into(), Action::Direct)
+            ]
+        );
+        for invalid in ["", "example.test", "192.0.2.1/33", "2001:db8::/129"] {
+            let error =
+                Policy::parse(&format!("default direct\n[proxy]\nip:{invalid}")).unwrap_err();
+            assert_eq!(error.line, 3);
+        }
+        assert_eq!(
+            Policy::parse("default direct\nip:192.0.2.1")
+                .unwrap_err()
+                .line,
+            2
         );
     }
 }

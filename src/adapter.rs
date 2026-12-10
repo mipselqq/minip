@@ -1,6 +1,6 @@
 use crate::{
     profile::{Configuration, Profile, Share},
-    routing::{Action, Policy},
+    routing::{Action, Matcher, Policy},
     state::https_url,
     xray_pool::{Pool, observatory},
 };
@@ -257,21 +257,27 @@ fn share_outbound(share: &Share, core: Core) -> Result<Value, &'static str> {
             if uuid::Uuid::try_parse(&share.username).is_err() {
                 return Err("invalid VMess or VLESS UUID");
             }
-            let mut user = json!({"id":share.username});
+            let is_xray = core == Core::Xray;
+            let mut user = if is_xray {
+                json!({"id":share.username})
+            } else {
+                Value::Null
+            };
+            let fields = if is_xray { &mut user } else { &mut outbound };
             if kind == "vless" {
                 // Some subscription generators append a publisher attribution.
                 options.take("Telegram");
                 let encryption = options.default("encryption", "none");
-                if encryption != "none" && core != Core::Xray {
+                if is_xray {
+                    fields["encryption"] = json!(encryption);
+                } else if encryption != "none" {
                     return Err("VLESS encryption extension requires Xray");
                 }
-                user["encryption"] = json!(encryption);
                 if let Some(flow) = options.take("flow") {
                     if flow != "xtls-rprx-vision" {
                         return Err("unsupported VLESS flow");
                     }
-                    user["flow"] = json!(flow);
-                    outbound["flow"] = user["flow"].clone();
+                    fields["flow"] = json!(flow);
                 }
             } else {
                 let alter_id: u16 = options
@@ -285,23 +291,18 @@ fn share_outbound(share: &Share, core: Core) -> Result<Value, &'static str> {
                 ) {
                     return Err("unsupported VMess cipher");
                 }
-                user["alterId"] = json!(alter_id);
-                user["security"] = json!(cipher);
-                outbound[if core == Core::Mihomo {
-                    "alterId"
-                } else {
+                fields[if core == Core::SingBox {
                     "alter_id"
+                } else {
+                    "alterId"
                 }] = json!(alter_id);
-                outbound[if core == Core::Mihomo {
+                fields[if core == Core::Mihomo {
                     "cipher"
                 } else {
                     "security"
                 }] = json!(cipher);
             }
-            if core == Core::Xray {
-                for key in ["flow", "alter_id", "security"] {
-                    outbound.as_object_mut().unwrap().remove(key);
-                }
+            if is_xray {
                 outbound["settings"] =
                     json!({"vnext":[{"address":share.host,"port":share.port,"users":[user]}]});
             } else {
@@ -316,8 +317,7 @@ fn share_outbound(share: &Share, core: Core) -> Result<Value, &'static str> {
                     (Core::Mihomo, "xudp" | "packetaddr") => {
                         outbound["packet-encoding"] = json!(packet)
                     }
-                    (Core::Mihomo, "none") => {}
-                    (Core::Xray, "none") => {}
+                    (Core::Mihomo | Core::Xray, "none") => {}
                     (Core::Xray, "xudp") if kind == "vless" => {
                         // Enable XUDP for UDP only. Keep TCP streams separate.
                         outbound["mux"] = json!({
@@ -700,6 +700,9 @@ fn transport_and_tls(
             let key = options.take("pbk").ok_or("missing REALITY public key")?;
             let sid = options.default("sid", "");
             let path = options.take("spx");
+            if core != Core::Xray && path.as_deref().is_some_and(|path| path != "/") {
+                return Err("REALITY spider path requires Xray");
+            }
             Some((key, sid, path))
         } else {
             None
@@ -742,10 +745,7 @@ fn transport_and_tls(
                 if let Some(alpn) = alpn {
                     tls["alpn"] = json!(alpn);
                 }
-                if let Some((key, sid, path)) = reality {
-                    if path.is_some_and(|path| !path.is_empty() && path != "/") {
-                        return Err("REALITY spider path requires Xray");
-                    }
+                if let Some((key, sid, _)) = reality {
                     tls["reality"] = json!({"enabled":true,"public_key":key,"short_id":sid});
                 }
                 outbound["tls"] = tls;
@@ -768,10 +768,7 @@ fn transport_and_tls(
                 if let Some(alpn) = alpn {
                     outbound["alpn"] = json!(alpn);
                 }
-                if let Some((key, sid, path)) = reality {
-                    if path.is_some_and(|path| !path.is_empty() && path != "/") {
-                        return Err("REALITY spider path requires Xray");
-                    }
+                if let Some((key, sid, _)) = reality {
                     outbound["reality-opts"] = json!({"public-key":key,"short-id":sid});
                 }
             }
@@ -816,7 +813,11 @@ pub fn render(
             };
             let mut route =
                 vec![json!({"type":"field","inboundTag":["gateway"],"outboundTag":"proxy"})];
-            route.extend(rules.iter().map(|(keyword, action)| json!({"type":"field","domain":[format!("keyword:{keyword}")],"outboundTag":action.tag()})));
+            route.extend(rules.iter().map(|(matcher, action)| {
+                let mut rule = xray_matcher(matcher);
+                rule["outboundTag"] = json!(action.tag());
+                rule
+            }));
             json!({
                 "log":{"loglevel":"none"},
                 "inbounds":[xray_inbound(ports.traffic,"traffic"),xray_inbound(ports.gateway,"gateway")],
@@ -827,7 +828,14 @@ pub fn render(
         Core::SingBox => {
             let mut route =
                 vec![json!({"inbound":["gateway"],"action":"route","outbound":"proxy"})];
-            route.extend(rules.iter().map(|(keyword, action)| json!({"domain_keyword":[keyword],"action":"route","outbound":action.tag()})));
+            route.extend(rules.iter().map(|(matcher, action)| {
+                let mut rule = json!({"action":"route","outbound":action.tag()});
+                match matcher {
+                    Matcher::Keyword(keyword) => rule["domain_keyword"] = json!([keyword]),
+                    Matcher::Ip(network) => rule["ip_cidr"] = json!([network.to_string()]),
+                }
+                rule
+            }));
             json!({
                 "log":{"disabled":true},
                 "inbounds":[sing_inbound(ports.traffic,"traffic"),sing_inbound(ports.gateway,"gateway")],
@@ -845,15 +853,18 @@ pub fn render(
                 }
             };
             let mut route = vec!["IN-NAME,gateway,proxy".to_owned()];
-            for (keyword, action) in rules {
-                let rule = if keyword.contains(',') {
-                    let escaped = keyword
-                        .chars()
-                        .map(|ch| format!("\\x{{{:x}}}", ch as u32))
-                        .collect::<String>();
-                    format!("DOMAIN-REGEX,{escaped},{}", target(*action))
-                } else {
-                    format!("DOMAIN-KEYWORD,{keyword},{}", target(*action))
+            for (matcher, action) in rules {
+                let target = target(*action);
+                let rule = match matcher {
+                    Matcher::Keyword(keyword) if keyword.contains(',') => {
+                        let escaped = keyword
+                            .chars()
+                            .map(|ch| format!("\\x{{{:x}}}", ch as u32))
+                            .collect::<String>();
+                        format!("DOMAIN-REGEX,{escaped},{target}")
+                    }
+                    Matcher::Keyword(keyword) => format!("DOMAIN-KEYWORD,{keyword},{target}"),
+                    Matcher::Ip(network) => format!("IP-CIDR,{network},{target},no-resolve"),
                 };
                 route.push(rule);
             }
@@ -866,6 +877,15 @@ pub fn render(
         }
     };
     Ok(config)
+}
+
+fn xray_matcher(matcher: &Matcher) -> Value {
+    match matcher {
+        Matcher::Keyword(keyword) => {
+            json!({"type":"field","domain":[format!("keyword:{keyword}")]})
+        }
+        Matcher::Ip(network) => json!({"type":"field","ip":[network.to_string()]}),
+    }
 }
 
 fn xray_pool_config(pool: &Pool, policy: &Policy, ports: Listeners) -> Result<Value, &'static str> {
@@ -884,8 +904,10 @@ fn xray_pool_config(pool: &Pool, policy: &Policy, ports: Listeners) -> Result<Va
         rule
     };
     let mut rules = vec![json!({"type":"field","inboundTag":["gateway"],"balancerTag":"pool"})];
-    rules.extend(policy.rules.iter().map(|(keyword, action)| {
-        target(json!({"type":"field","inboundTag":["traffic"],"domain":[format!("keyword:{keyword}")]}), *action)
+    rules.extend(policy.rules.iter().map(|(matcher, action)| {
+        let mut rule = xray_matcher(matcher);
+        rule["inboundTag"] = json!(["traffic"]);
+        target(rule, *action)
     }));
     rules.push(target(
         json!({"type":"field","inboundTag":["traffic"]}),
@@ -977,4 +999,95 @@ fn sing_inbound(port: u16, tag: &str) -> Value {
 
 fn mihomo_inbound(port: u16, name: &str) -> Value {
     json!({"listen":"127.0.0.1","port":port,"type":"socks","name":name,"udp":name == "traffic"})
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const UUID: &str = "11111111-2222-4333-8444-555555555555";
+
+    fn share(protocol: &str, options: &[(&str, &str)]) -> Share {
+        Share {
+            protocol: protocol.into(),
+            host: "example.invalid".into(),
+            port: 443,
+            username: UUID.into(),
+            password: String::new(),
+            options: options
+                .iter()
+                .map(|&(key, value)| (key.into(), value.into()))
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn reality_spider_path_is_preserved_by_xray_and_must_be_default_elsewhere() {
+        for path in [None, Some(""), Some("/"), Some("/search")] {
+            let mut options = vec![
+                ("security", "reality"),
+                ("pbk", "public-key"),
+                ("sid", "0123"),
+            ];
+            if let Some(path) = path {
+                options.push(("spx", path));
+            }
+            let share = share("vless", &options);
+            let spider = json!(path.filter(|path| !path.is_empty()));
+            let xray = share_outbound(&share, Core::Xray).unwrap();
+            assert_eq!(xray["streamSettings"]["realitySettings"]["spiderX"], spider);
+            let sing_box = share_outbound(&share, Core::SingBox);
+            let mihomo = share_outbound(&share, Core::Mihomo);
+            if path == Some("/search") {
+                assert_eq!(sing_box.unwrap_err(), "REALITY spider path requires Xray");
+                assert_eq!(mihomo.unwrap_err(), "REALITY spider path requires Xray");
+            } else {
+                assert_eq!(
+                    sing_box.unwrap()["tls"]["reality"],
+                    json!({"enabled":true,"public_key":"public-key","short_id":"0123"})
+                );
+                assert_eq!(
+                    mihomo.unwrap()["reality-opts"],
+                    json!({"public-key":"public-key","short-id":"0123"})
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn vmess_and_vless_user_fields_follow_each_core_schema() {
+        let vmess = share("vmess", &[("alterId", "7"), ("cipher", "aes-128-gcm")]);
+        let vless = share("vless", &[("flow", "xtls-rprx-vision")]);
+        assert_eq!(
+            share_outbound(&vmess, Core::Xray).unwrap(),
+            json!({"tag":"proxy","protocol":"vmess","settings":{"vnext":[{
+                "address":"example.invalid","port":443,
+                "users":[{"id":UUID,"alterId":7,"security":"aes-128-gcm"}]
+            }]}})
+        );
+        assert_eq!(
+            share_outbound(&vless, Core::Xray).unwrap(),
+            json!({"tag":"proxy","protocol":"vless","settings":{"vnext":[{
+                "address":"example.invalid","port":443,
+                "users":[{"id":UUID,"encryption":"none","flow":"xtls-rprx-vision"}]
+            }]}})
+        );
+        assert_eq!(
+            share_outbound(&vmess, Core::SingBox).unwrap(),
+            json!({"tag":"proxy","type":"vmess","server":"example.invalid","server_port":443,
+                   "uuid":UUID,"alter_id":7,"security":"aes-128-gcm"})
+        );
+        assert_eq!(
+            share_outbound(&vmess, Core::Mihomo).unwrap(),
+            json!({"name":"proxy","type":"vmess","server":"example.invalid","port":443,"udp":true,
+                   "uuid":UUID,"alterId":7,"cipher":"aes-128-gcm"})
+        );
+        for core in [Core::SingBox, Core::Mihomo] {
+            let output = share_outbound(&vless, core).unwrap();
+            assert_eq!(output["flow"], "xtls-rprx-vision");
+            assert_eq!(output["uuid"], UUID);
+            assert!(output.get("encryption").is_none());
+            assert!(output.get("settings").is_none());
+        }
+    }
 }

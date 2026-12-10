@@ -74,6 +74,9 @@ pub enum Command {
         #[serde(default)]
         probe_only: bool,
     },
+    ClearStats {
+        profiles: Vec<Id>,
+    },
     CreateGroup {
         name: String,
     },
@@ -236,6 +239,7 @@ struct ActiveScan {
     with_deadlines: bool,
     probe_only: bool,
     outcomes: BTreeMap<Id, Status>,
+    cleared: HashSet<Id>,
     telemetry: Arc<ScanTelemetry>,
     ranks: LiveRanks,
 }
@@ -572,7 +576,9 @@ impl Control {
     fn snapshot(&self) -> Value {
         let state = &self.store.state;
         let mut scan_outcomes = BTreeMap::new();
+        let mut profile_counts = HashMap::new();
         let profiles: Vec<_> = state.profiles.iter().map(|entry| {
+            *profile_counts.entry(entry.group.as_str()).or_insert(0usize) += 1;
             let adapter = select(&entry.profile, state.settings.preferred_core).ok();
             if let Some(outcome) = state.scan_outcomes.get(&entry.id) {
                 let kind = outcome["outcome"].as_str();
@@ -592,14 +598,23 @@ impl Control {
                 "adapter":adapter
             })
         }).collect();
+        let groups: Vec<_> = state
+            .groups
+            .iter()
+            .map(|group| {
+                json!({"id":group.id,"name":group.name,"managed_by":group.managed_by,
+                "profile_count":profile_counts.get(group.id.as_str()).copied().unwrap_or_default()})
+            })
+            .collect();
         let sources: Vec<_> = state.sources.iter().map(|source| {
             json!({"id":source.id,"group":source.group,"automatic":source.automatic,"last_refresh":source.last_refresh,
                 "advertised_interval_secs":source.advertised_interval_secs})
         }).collect();
         let scan_ranks = self.scan.as_ref().map(|scan| &scan.ranks.rows);
-        json!({"revision":state.revision,"connection":self.connection_json(),"settings":state.settings,"groups":state.groups,"sources":sources,
+        json!({"revision":state.revision,"connection":self.connection_json(),"settings":state.settings,"groups":groups,"sources":sources,
             "profiles":profiles,"routing":state.routing,"rules":state.rules,"scan_coverage":state.scan_coverage,"scan_outcomes":scan_outcomes,"ranks":self.ranks(None),
             "scan":self.scan.as_ref().map(|scan| scan.task.id),"scan_ranks":scan_ranks,
+            "scan_cleared":self.scan.as_ref().map(|scan| &scan.cleared),
             "scan_rank_revision":self.scan.as_ref().map(|scan| scan.ranks.revision),
             "scan_metrics":self.scan.as_ref().map(|scan| scan.telemetry.counters()),
             "scan_with_deadlines":self.scan.as_ref().map(|scan| scan.with_deadlines),
@@ -764,6 +779,7 @@ impl Control {
                     .await?;
                 return Ok(json!({"operation":operation}));
             }
+            Command::ClearStats { profiles } => self.clear_stats(profiles).await?,
             Command::CreateGroup { name } => {
                 ensure!(!name.trim().is_empty(), "expected a group name");
                 let mut state = self.store.state.clone();
@@ -1063,6 +1079,11 @@ impl Control {
         let mut state = self.store.state.clone();
         state.intent = intent;
         self.collect_traffic(&mut state);
+        let previous = self
+            .transition
+            .as_ref()
+            .and_then(|pending| pending.previous.as_ref());
+        let removed = self.remove_departed_profiles(&mut state, previous);
         self.store.commit(state)?;
         self.stop_transition(false).await?;
         self.stop_check(Failure::cancelled()).await;
@@ -1071,7 +1092,54 @@ impl Control {
         self.connection_error = None;
         self.authorization = None;
         self.connection().await;
+        if !removed.is_empty() {
+            self.forget_removed_profiles(removed);
+            self.changed("subscriptions").await;
+        }
         Ok(())
+    }
+
+    fn remove_departed_profiles(
+        &self,
+        state: &mut State,
+        previous: Option<&Intent>,
+    ) -> HashSet<Id> {
+        let mut departing = [
+            self.active.as_ref().map(|active| &active.profile),
+            Some(&self.store.state.intent)
+                .filter(|intent| intent.requested)
+                .and_then(|intent| intent.selected.as_ref()),
+            previous
+                .filter(|intent| intent.requested)
+                .and_then(|intent| intent.selected.as_ref()),
+        ];
+        if state.intent.requested {
+            for profile in &mut departing {
+                if *profile == state.intent.selected.as_ref() {
+                    *profile = None;
+                }
+            }
+        }
+        if departing.iter().all(Option::is_none) {
+            return HashSet::new();
+        }
+        state.remove_profiles(|entry| {
+            entry.missing_since_revision.is_some() && departing.contains(&Some(&entry.id))
+        })
+    }
+
+    fn forget_removed_profiles(&mut self, removed: HashSet<Id>) {
+        if removed.is_empty() {
+            return;
+        }
+        self.health_by_profile
+            .retain(|profile, _| !removed.contains(profile));
+        if let Some(scan) = &mut self.scan {
+            scan.outcomes
+                .retain(|profile, _| !removed.contains(profile));
+            scan.cleared.extend(removed);
+            self.update_scan_ranks(true);
+        }
     }
 
     async fn stop_transition(&mut self, restore: bool) -> Result<()> {
@@ -1178,15 +1246,6 @@ impl Control {
         };
         let proxy_port = self.proxy_addr.port();
         let tun = self.tun.clone();
-        if need_capture {
-            self.stop_scan(Failure::new(
-                Scope::Network,
-                Stage::TunSetup,
-                Cause::NetworkChanged,
-                "network capture is changing",
-            ))
-            .await;
-        }
         let log_context = core_log::Context {
             source: Source::Active,
             session: Some(id),
@@ -1433,13 +1492,14 @@ impl Control {
             if !reuse {
                 self.collect_traffic(&mut state);
             }
+            let removed = self.remove_departed_profiles(&mut state, pending.previous.as_ref());
             self.store
                 .commit(state)
                 .map_err(|_| io_failure(Stage::Publication, "could not save connection state"))?;
-            Ok(proxy)
+            Ok((proxy, removed))
         }
         .await;
-        let proxy = match result {
+        let (proxy, removed) = match result {
             Ok(proxy) => proxy,
             Err(error) => {
                 if let Some(capture) = prepared.capture {
@@ -1503,6 +1563,7 @@ impl Control {
             }
         }
         self.proxy = proxy;
+        self.forget_removed_profiles(removed);
         self.connection_error = None;
         self.recover = None;
         self.recovery_attempts = 0;
@@ -1757,8 +1818,7 @@ impl Control {
             self.recovery_attempts = 0;
         }
         self.attempted_refresh.remove(source);
-        self.health_by_profile
-            .retain(|profile, _| !removed.contains(profile));
+        self.forget_removed_profiles(removed);
         self.cancel_refresh(source).await;
         self.changed("subscriptions").await;
         if selected_removed || active_removed || pending_removed || authorization_removed {
@@ -1958,15 +2018,6 @@ impl Control {
                 history,
             });
         }
-        let capture_routing = self.closing_tun != 0
-            || self
-                .active
-                .as_ref()
-                .is_some_and(|active| active.capture.is_some())
-            || self
-                .transition
-                .as_ref()
-                .is_some_and(|pending| pending.intent.modes.tun);
         let total = candidates.len();
         let includes_pool = candidates
             .iter()
@@ -1980,10 +2031,10 @@ impl Control {
                 .with_background_balancing(state.settings.background_balancing),
             network: self.network.key.clone(),
             endpoint: state.settings.speed_endpoint.clone(),
-            interface: capture_routing
-                .then(|| self.network.interface.clone())
-                .flatten(),
+            // Keep probe sockets on the host route even if TUN starts during the scan.
+            interface: self.network.interface.clone(),
             with_deadlines,
+            deadline_multipliers: state.settings.deadline_multipliers,
             probe_only,
             metered: self.network.metered,
             telemetry: telemetry.clone(),
@@ -2029,11 +2080,59 @@ impl Control {
             with_deadlines,
             probe_only,
             outcomes: BTreeMap::new(),
+            cleared: HashSet::new(),
             telemetry,
             ranks: LiveRanks::new(self.ranks(None)),
         });
         self.emit(json!({"event":"operation","operation":id,"phase":"scanning","total":total,"network_generation":generation,"with_deadlines":with_deadlines,"probe_only":probe_only})).await;
         Ok(id)
+    }
+
+    async fn clear_stats(&mut self, profiles: Vec<Id>) -> Result<()> {
+        let profiles: HashSet<_> = profiles.into_iter().collect();
+        ensure!(!profiles.is_empty(), "select at least one profile");
+        let mut state = self.store.state.clone();
+        let mut matched = false;
+        for entry in &mut state.profiles {
+            if profiles.contains(&entry.id) {
+                matched = true;
+                entry.rx = 0;
+                entry.tx = 0;
+            }
+        }
+        ensure!(matched, "no selected profiles remain");
+        state
+            .measurements
+            .retain(|sample| !profiles.contains(&sample.profile));
+        state
+            .scan_outcomes
+            .retain(|profile, _| !profiles.contains(profile));
+        let active = self
+            .active
+            .as_mut()
+            .filter(|active| profiles.contains(&active.profile));
+        let traffic = active.as_ref().map(|active| {
+            (
+                active.traffic.rx.load(Ordering::Relaxed),
+                active.traffic.tx.load(Ordering::Relaxed),
+            )
+        });
+        self.store.commit(state)?;
+        if let (Some(active), Some((rx, tx))) = (active, traffic) {
+            active.traffic.rx.fetch_sub(rx, Ordering::Relaxed);
+            active.traffic.tx.fetch_sub(tx, Ordering::Relaxed);
+            if let Health::Connected { result } = &mut active.health {
+                result.headers_us = None;
+            }
+        }
+        if let Some(scan) = &mut self.scan {
+            scan.outcomes
+                .retain(|profile, _| !profiles.contains(profile));
+            scan.cleared.extend(profiles);
+            self.update_scan_ranks(true);
+        }
+        self.changed("measurements").await;
+        Ok(())
     }
 
     async fn stop_scan(&mut self, failure: Failure) {
@@ -2316,13 +2415,14 @@ impl Control {
                 let Some(ActiveScan {
                     task,
                     outcomes,
+                    cleared,
                     ranks,
                     ..
                 }) = &mut self.scan
                 else {
                     return;
                 };
-                if task.id != id {
+                if task.id != id || cleared.contains(&progress.profile) {
                     return;
                 }
                 let rank_changed = match &progress.status {
@@ -2365,7 +2465,13 @@ impl Control {
                 {
                     return;
                 }
-                let ActiveScan { outcomes, .. } = self.scan.take().unwrap();
+                let ActiveScan {
+                    outcomes, cleared, ..
+                } = self.scan.take().unwrap();
+                let mut result = result;
+                result
+                    .samples
+                    .retain(|sample| !cleared.contains(&sample.profile));
                 self.publish_scan(id, result, outcomes).await;
             }
             Completion::Started(id, result) => {
@@ -2566,6 +2672,84 @@ mod tests {
         net::{TcpListener, TcpStream},
     };
 
+    #[tokio::test]
+    async fn ending_a_requested_connection_removes_its_missing_profile() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("state");
+        let mut store = Store::open(&path).unwrap();
+        let mut state = store.state.clone();
+        let source = state
+            .add_source("https://example.test/subscription".into(), None)
+            .unwrap();
+        let group = state.sources[0].group.clone();
+        let profile = parse(b"socks5://example.invalid:1080").profiles.remove(0);
+        let mut entry = state::new_entry(group.clone(), Some(source.clone()), profile);
+        entry.missing_since_revision = Some(1);
+        let id = entry.id.clone();
+        state.profiles.push(entry);
+        let profile = parse(b"socks5://example.invalid:1081").profiles.remove(0);
+        let replacement = state::new_entry(group, Some(source.clone()), profile);
+        let replacement_id = replacement.id.clone();
+        state.profiles.push(replacement);
+        state.intent = Intent {
+            selected: Some(id.clone()),
+            requested: true,
+            modes: Modes {
+                proxy: true,
+                tun: false,
+            },
+        };
+        state.scan_outcomes.insert(id.clone(), Value::Null);
+        store.commit(state).unwrap();
+        let (events, mut output) = mpsc::channel(16);
+        let (logs, _subscription) = watch::channel(None);
+        let mut control = Control::new(
+            store,
+            Runner::new(temp.path().into()),
+            "127.0.0.1:0".parse().unwrap(),
+            Network::default(),
+            events,
+            logs,
+        );
+
+        let switching = control
+            .command(Command::Connect {
+                profile: replacement_id.clone(),
+                mode: None,
+            })
+            .await
+            .unwrap();
+        control
+            .cancel(switching["operation"].as_u64().unwrap())
+            .await
+            .unwrap();
+        assert_eq!(control.store.state.intent.selected.as_ref(), Some(&id));
+        assert!(control.store.state.entry(&id).is_some());
+
+        control
+            .command(Command::SetModes {
+                proxy: Some(false),
+                tun: None,
+            })
+            .await
+            .unwrap();
+        assert!(!control.store.state.intent.requested);
+        assert!(control.store.state.intent.selected.is_none());
+        assert!(control.store.state.entry(&id).is_none());
+        assert!(control.store.state.entry(&replacement_id).is_some());
+        assert!(!control.store.state.scan_outcomes.contains_key(&id));
+        assert_eq!(control.store.state.sources[0].id, source);
+        let mut changed = false;
+        while let Ok(event) = output.try_recv() {
+            changed |= event["domain"] == "subscriptions";
+        }
+        assert!(changed);
+        drop(control);
+        let reopened = Store::open(&path).unwrap();
+        assert!(reopened.state.entry(&id).is_none());
+        assert!(reopened.state.intent.selected.is_none());
+    }
+
     #[test]
     fn live_rank_chunks_are_bounded_and_include_removals() {
         let rank = |i| Rank {
@@ -2651,6 +2835,7 @@ mod tests {
                 with_deadlines: false,
                 probe_only: false,
                 outcomes: BTreeMap::new(),
+                cleared: HashSet::new(),
                 telemetry: ScanTelemetry::new(1),
                 ranks: LiveRanks::new(control.ranks(None)),
             });
@@ -2746,9 +2931,53 @@ mod tests {
             control.command(Command::Snapshot).await.unwrap()["ui"],
             geometry
         );
+        begin(&mut control, 43);
+        control.complete(progress(43, 3)).await;
+        assert_eq!(output.try_recv().unwrap()["event"], "scan_progress");
+        let cleared = samples[1].profile.clone();
+        let mut state = control.store.state.clone();
+        for entry in &mut state.profiles {
+            entry.rx = 20;
+            entry.tx = 80;
+        }
+        control.store.commit(state).unwrap();
+        control
+            .command(Command::ClearStats {
+                profiles: vec![cleared.clone()],
+            })
+            .await
+            .unwrap();
+        assert_eq!(output.try_recv().unwrap()["domain"], "measurements");
+        let snapshot = control.command(Command::Snapshot).await.unwrap();
+        assert_eq!(snapshot["scan_cleared"], json!([cleared]));
+        assert_eq!(snapshot["scan_ranks"].as_array().unwrap().len(), 2);
+        control.complete(progress(43, 3)).await;
+        assert!(output.try_recv().is_err());
+        control
+            .complete(Completion::ScanCompleted(
+                43,
+                3,
+                ResultSet {
+                    samples: vec![samples[1].clone()],
+                    coverage: state::ScanCoverage {
+                        total: 1,
+                        attempted: 1,
+                        confirmed: 1,
+                        skipped: 0,
+                        stop: "completed".into(),
+                    },
+                    failure: None,
+                },
+            ))
+            .await;
         drop(control);
         let reopened = Store::open(&path).unwrap();
-        assert_eq!(reopened.state.measurements.len(), 3);
+        assert_eq!(reopened.state.measurements.len(), 2);
+        assert!(!reopened.state.scan_outcomes.contains_key(&cleared));
+        assert_eq!(reopened.state.entry(&cleared).unwrap().rx, 0);
+        assert_eq!(reopened.state.entry(&cleared).unwrap().tx, 0);
+        assert_eq!(reopened.state.entry(&samples[0].profile).unwrap().rx, 20);
+        assert_eq!(reopened.state.entry(&samples[0].profile).unwrap().tx, 80);
         assert_eq!(reopened.state.ui, geometry);
     }
 
@@ -2934,6 +3163,11 @@ while True:
             &helper,
             "#!/bin/sh\nread -r setup\nprintf 'ready\\n'\ncat >/dev/null\n",
         );
+        let hold_test_traffic = control.runner.test_lease().await;
+        let scan = control
+            .start_scan(vec![profile.clone()], true, true)
+            .await
+            .unwrap();
         control
             .command(Command::SetModes {
                 proxy: None,
@@ -2942,6 +3176,12 @@ while True:
             .await
             .unwrap();
         finish_transition(&mut control).await;
+        assert_eq!(control.scan.as_ref().unwrap().task.id, scan);
+        control
+            .command(Command::Cancel { operation: scan })
+            .await
+            .unwrap();
+        drop(hold_test_traffic);
         let active = control.active.as_ref().unwrap();
         let both = active.epoch;
         let gateway = active.session.gateway;

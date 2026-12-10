@@ -9,6 +9,7 @@ use std::{
 };
 use tokio::{
     io::{AsyncBufReadExt, BufReader},
+    process::Command,
     sync::watch,
 };
 
@@ -107,35 +108,26 @@ async fn network_details(interface: &str) -> (String, String, bool) {
 
 async fn platform_output(program: &str, args: &[&str]) -> String {
     let mut command = owned_command(Path::new(program));
-    let result = tokio::time::timeout(
-        Duration::from_secs(2),
-        command
-            .args(args)
-            .env("LC_ALL", "C")
-            .stderr(Stdio::null())
-            .output(),
-    )
-    .await;
-    result
-        .ok()
-        .and_then(Result::ok)
-        .filter(|output| output.status.success())
-        .and_then(|output| String::from_utf8(output.stdout).ok())
-        .unwrap_or_default()
+    let stdout = command_stdout(command.args(args).env("LC_ALL", "C")).await;
+    String::from_utf8(stdout).unwrap_or_default()
 }
 
 async fn ip_json(args: &[&str]) -> Vec<Value> {
-    let mut command = owned_command(Path::new("/usr/bin/ip"));
+    let stdout = command_stdout(owned_command(Path::new("/usr/bin/ip")).args(args)).await;
+    serde_json::from_slice(&stdout).unwrap_or_default()
+}
+
+async fn command_stdout(command: &mut Command) -> Vec<u8> {
     let result = tokio::time::timeout(
         Duration::from_secs(2),
-        command.args(args).stderr(Stdio::null()).output(),
+        command.stderr(Stdio::null()).output(),
     )
     .await;
     result
         .ok()
         .and_then(Result::ok)
         .filter(|output| output.status.success())
-        .and_then(|output| serde_json::from_slice(&output.stdout).ok())
+        .map(|output| output.stdout)
         .unwrap_or_default()
 }
 
@@ -226,10 +218,15 @@ pub fn autostart(enabled: bool) -> io::Result<()> {
     let path = dir.join("minip.desktop");
     if enabled {
         use std::io::Write;
+        // The installer keeps the GUI and backend together. A PATH lookup at
+        // login can pick the launcher from a different installation.
+        let gui = std::env::current_exe()?.with_file_name("minip");
+        let exec = desktop_exec(&gui)?;
         std::fs::create_dir_all(&dir)?;
         let mut entry = tempfile::NamedTempFile::new_in(&dir)?;
-        entry.write_all(
-            b"[Desktop Entry]\nType=Application\nName=minip\nExec=minip --tray\nIcon=minip\n",
+        writeln!(
+            entry,
+            "[Desktop Entry]\nType=Application\nName=minip\nExec={exec} --tray\nIcon=minip",
         )?;
         entry.as_file().sync_all()?;
         entry.persist(path)?;
@@ -241,4 +238,44 @@ pub fn autostart(enabled: bool) -> io::Result<()> {
         }
     }
     Ok(())
+}
+
+fn desktop_exec(path: &Path) -> io::Result<String> {
+    let path = path
+        .to_str()
+        .ok_or_else(|| io::Error::other("desktop executable path is not UTF-8"))?;
+    let mut quoted = String::from("\"");
+    for ch in path.chars() {
+        match ch {
+            '\\' => quoted.push_str(r"\\\\"),
+            '"' | '$' | '`' => {
+                quoted.push_str(r"\\");
+                quoted.push(ch);
+            }
+            '%' => quoted.push_str("%%"),
+            '\n' => quoted.push_str(r"\n"),
+            '\r' => quoted.push_str(r"\r"),
+            '\t' => quoted.push_str(r"\t"),
+            _ => quoted.push(ch),
+        }
+    }
+    quoted.push('"');
+    Ok(quoted)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn platform_commands_require_success_and_utf8() {
+        let run = |script| async move { platform_output("/bin/sh", &["-c", script]).await };
+        assert_eq!(
+            run("printf '%s' \"$LC_ALL\"; printf ignored >&2").await,
+            "C"
+        );
+        assert_eq!(run("printf partial; exit 1").await, "");
+        assert_eq!(run("printf '\\377'").await, "");
+        assert_eq!(platform_output("/dev/null", &[]).await, "");
+    }
 }

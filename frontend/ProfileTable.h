@@ -13,6 +13,7 @@ class ProfileTable final : public QAbstractListModel
     Q_PROPERTY(bool grouped READ grouped WRITE setGrouped NOTIFY groupedChanged)
     Q_PROPERTY(int sortColumn READ sortColumn NOTIFY sortChanged)
     Q_PROPERTY(int sortDirection READ sortDirection NOTIFY sortChanged)
+    Q_PROPERTY(QVariantMap activeFilters READ activeFilters NOTIFY filtersChanged)
 
 public:
     explicit ProfileTable(Backend &backend, QObject *parent = nullptr);
@@ -21,6 +22,7 @@ public:
     void setGrouped(bool grouped);
     int sortColumn() const { return m_sortColumn; }
     int sortDirection() const { return m_sortDirection; }
+    QVariantMap activeFilters() const;
 
     int rowCount(const QModelIndex &parent = {}) const override;
     QVariant data(const QModelIndex &index, int role) const override;
@@ -29,6 +31,7 @@ public:
     Q_INVOKABLE void cycleSort(int column);
     Q_INVOKABLE void setSort(int column, int direction);
     Q_INVOKABLE void filter(int column, const QString &text);
+    Q_INVOKABLE void setFilters(const QVariantMap &rules);
     Q_INVOKABLE void clearFilters();
     Q_INVOKABLE QString keyAt(int row) const;
     Q_INVOKABLE int indexOf(const QString &key) const;
@@ -43,11 +46,20 @@ public:
 signals:
     void groupedChanged();
     void sortChanged();
+    void filtersChanged();
     void orderAboutToChange();
     void orderChanged();
 
 private:
     enum Column { Number, Type, Core, Name, Headers, Rate, Rank, Rx, Tx, ColumnCount };
+    struct FilterTerm {
+        QString text;
+        bool negated;
+    };
+    struct Filter {
+        QString rule;
+        QList<FilterTerm> terms;
+    };
     struct Row {
         bool header = false;
         QString id;
@@ -66,12 +78,15 @@ private:
     void rebuild();
     void scheduleRefresh();
     Row makeRow(const QVariantMap &item, int number) const;
+    static Row makeGroupHeader(const QVariantMap &group);
+    static Filter parseFilter(QString rule);
     bool matches(const Row &row) const;
     bool orderedBefore(const Row &left, const Row &right) const;
     void updateMeasurements();
     void reorderMeasurements(const QSet<QString> &sortKeysChanged);
     void moveMeasurement(const QString &id);
     bool rowOrderedBefore(const Row &left, const Row &right) const;
+    void resetRankFetch();
     void requestRanks();
     void receiveRanks(const QVariantMap &event);
     void replaceRanks(QHash<QString, QVariantMap> ranks);
@@ -101,6 +116,7 @@ private:
     Backend &m_backend;
     QList<Row> m_rows;
     QHash<QString, int> m_indices;
+    QHash<QString, int> m_groupOrder;
     struct Profile {
         QVariantMap data;
         int number;
@@ -108,7 +124,7 @@ private:
     QHash<QString, Profile> m_profiles;
     QVariantList m_snapshotProfiles;
     QVariantList m_snapshotGroups;
-    std::array<QString, ColumnCount> m_filters;
+    std::array<Filter, ColumnCount> m_filters;
     bool m_grouped = false;
     int m_sortColumn = -1;
     int m_sortDirection = 0;

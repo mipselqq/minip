@@ -9,11 +9,12 @@ I'm tired of other clients. Here's a desktop client that doesn't suck balls.
 - **Reliable connections.** Recover after sleep, network changes, and temporary outages.
 - **A stable app.** A VPN core crash should leave the app open and able to recover.
 - **No lies** Coherent state management and connection checks. Connected means a real request made it through the VPN.
+- **Native UI.** Use desktop Qt controls and follow the system theme.
 - **Save battery.** Keep background work light and stop redrawing the interface when the window is hidden.
 - **A small, maintainable codebase.** Keep the code easy to read and change.
 - **Independent components.** Keep the interface, connection logic, and VPN cores separate so each can evolve on its own.
 
-**Linux only today.** The design leaves room for ports to other desktop systems.
+**Linux only today.** Vibe-coded and tested on my Linux machine. The design leaves room for ports to other desktop systems.
 
 ## Features
 

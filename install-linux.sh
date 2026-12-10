@@ -194,11 +194,13 @@ archive_tmp=
 download_tmp=
 launcher=
 entry=
+autostart_entry=
 cleanup() {
     [ -z "$archive_tmp" ] || rm -f -- "$archive_tmp"
     [ -z "$download_tmp" ] || rm -f -- "$download_tmp"
     [ -z "$launcher" ] || rm -f -- "$launcher"
     [ -z "$entry" ] || rm -f -- "$entry"
+    [ -z "$autostart_entry" ] || rm -f -- "$autostart_entry"
     [ -z "$work" ] || rm -rf -- "$work"
 }
 trap cleanup EXIT
@@ -271,4 +273,27 @@ Terminal=false
 Categories=Network;
 EOF
 install -m 644 "$entry" "$data_dir/applications/minip.desktop"
+
+# Migrate entries from older user-local installs before the next login.
+if [ "${1-}" != --system ]; then
+    case ${XDG_CONFIG_HOME:-} in
+        /*) config_dir=$XDG_CONFIG_HOME ;;
+        *) config_dir=$HOME/.config ;;
+    esac
+    autostart=$config_dir/autostart/minip.desktop
+    if cmp -s "$autostart" - <<'EOF'
+[Desktop Entry]
+Type=Application
+Name=minip
+Exec=minip --tray
+Icon=minip
+EOF
+    then
+        autostart_entry=$(mktemp "$config_dir/autostart/.minip.XXXXXX")
+        sed '/^Exec=/s/$/ --tray/' "$entry" > "$autostart_entry"
+        mv -fT "$autostart_entry" "$autostart"
+        autostart_entry=
+    fi
+fi
+
 printf 'Installed minip at %s\n' "$prefix/bin/minip"

@@ -70,6 +70,17 @@ QHash<QString, QVariantMap> rankRows(const QVariant &value)
     }
     return ranks;
 }
+
+template<typename Rows>
+void markChangedRows(const Rows &before, const Rows &after, QSet<QString> &dirty)
+{
+    for (auto it = after.cbegin(); it != after.cend(); ++it)
+        if (before.value(it.key()) != it.value())
+            dirty.insert(it.key());
+    for (auto it = before.cbegin(); it != before.cend(); ++it)
+        if (!after.contains(it.key()))
+            dirty.insert(it.key());
+}
 }
 
 ProfileTable::ProfileTable(Backend &backend, QObject *parent)
@@ -90,9 +101,7 @@ ProfileTable::ProfileTable(Backend &backend, QObject *parent)
         if (!m_backend.foreground()) {
             m_refreshTimer.stop();
             m_waitingForForegroundSnapshot = true;
-            m_rankDeadline.stop();
-            m_rankParts.clear();
-            m_rankRequest = 0;
+            resetRankFetch();
         }
     });
     connect(&backend, &Backend::stateChanged, this, [this] {
@@ -105,16 +114,13 @@ ProfileTable::ProfileTable(Backend &backend, QObject *parent)
         if (publishing)
             clearScan();
         restoreRanks(state);
+        for (const auto &profile : state.value("scan_cleared").toList())
+            m_provisional.remove(profile.toString());
         const auto outcomes = state.value("scan_outcomes").toMap();
         const auto profiles = state.value("profiles").toList();
         const auto groups = state.value("groups").toList();
         if (publishing && !m_fullRefresh && profiles == m_snapshotProfiles && groups == m_snapshotGroups) {
-            for (auto it = outcomes.cbegin(); it != outcomes.cend(); ++it)
-                if (m_outcomes.value(it.key()) != it.value())
-                    m_dirtyRows.insert(it.key());
-            for (auto it = m_outcomes.cbegin(); it != m_outcomes.cend(); ++it)
-                if (!outcomes.contains(it.key()))
-                    m_dirtyRows.insert(it.key());
+            markChangedRows(m_outcomes, outcomes, m_dirtyRows);
             m_outcomes = outcomes;
             updateMeasurements();
         } else {
@@ -179,6 +185,11 @@ void ProfileTable::clearScan()
     m_generation.clear();
     m_scanPublishing = false;
     m_rankRevision = 0;
+    resetRankFetch();
+}
+
+void ProfileTable::resetRankFetch()
+{
     m_rankDeadline.stop();
     m_rankParts.clear();
     m_rankRequest = 0;
@@ -186,12 +197,7 @@ void ProfileTable::clearScan()
 
 void ProfileTable::replaceRanks(QHash<QString, QVariantMap> ranks)
 {
-    for (auto it = ranks.cbegin(); it != ranks.cend(); ++it)
-        if (m_ranks.value(it.key()) != it.value())
-            m_dirtyRows.insert(it.key());
-    for (auto it = m_ranks.cbegin(); it != m_ranks.cend(); ++it)
-        if (!ranks.contains(it.key()))
-            m_dirtyRows.insert(it.key());
+    markChangedRows(m_ranks, ranks, m_dirtyRows);
     m_ranks = std::move(ranks);
 }
 
@@ -214,9 +220,7 @@ void ProfileTable::restoreRanks(const QVariantMap &state)
     m_latestScan = qMax(m_latestScan, operation);
     m_generation = m_backend.connection().value("network").toMap().value("generation");
     m_rankRevision = state.value("scan_rank_revision").toLongLong();
-    m_rankRequest = 0;
-    m_rankDeadline.stop();
-    m_rankParts.clear();
+    resetRankFetch();
     replaceRanks(state.value("scan_ranks").isNull() ? m_committedRanks : rankRows(state.value("scan_ranks")));
 }
 
@@ -278,9 +282,7 @@ void ProfileTable::processEvent(const QString &name, const QVariantMap &event)
                 (phase == "failed" && event.value("data").toMap().contains("coverage"));
             if (publishes) {
                 m_scanPublishing = true;
-                m_rankDeadline.stop();
-                m_rankRequest = 0;
-                m_rankParts.clear();
+                resetRankFetch();
             } else if (phase == "cancelled" || phase == "failed") {
                 clearScan();
             }
@@ -394,14 +396,78 @@ void ProfileTable::filter(int column, const QString &text)
 {
     if (column < 0 || column >= ColumnCount)
         return;
-    m_filters[column] = text.trimmed();
+    auto rules = activeFilters();
+    rules.insert(QString::number(column), text);
+    setFilters(rules);
+}
+
+QVariantMap ProfileTable::activeFilters() const
+{
+    QVariantMap rules;
+    for (int column = 0; column < ColumnCount; ++column) {
+        if (!m_filters[column].terms.isEmpty())
+            rules.insert(QString::number(column), m_filters[column].rule);
+    }
+    return rules;
+}
+
+ProfileTable::Filter ProfileTable::parseFilter(QString rule)
+{
+    Filter filter;
+    const auto appendTerm = [&filter](QStringView term) {
+        term = term.trimmed();
+        const bool negated = term.startsWith(u'!');
+        if (negated)
+            term = term.sliced(1).trimmed();
+        if (term.size() >= 2 && term.startsWith(u'"') && term.endsWith(u'"'))
+            term = term.sliced(1, term.size() - 2);
+        if (!term.isEmpty())
+            filter.terms.append({term.toString(), negated});
+    };
+
+    const QStringView text(rule);
+    qsizetype start = 0;
+    bool quoted = false;
+    for (qsizetype i = 0; i < text.size(); ++i) {
+        if (text[i] == u'"') {
+            quoted = !quoted;
+        } else if (text[i] == u'&' && !quoted) {
+            appendTerm(text.sliced(start, i - start));
+            start = i + 1;
+        }
+    }
+    // Keep complete terms active while the user is typing a quoted term.
+    if (!quoted)
+        appendTerm(text.sliced(start));
+    if (!filter.terms.isEmpty())
+        filter.rule = std::move(rule);
+    return filter;
+}
+
+void ProfileTable::setFilters(const QVariantMap &rules)
+{
+    bool changed = false;
+    for (int column = 0; column < ColumnCount; ++column) {
+        const auto value = rules.value(QString::number(column));
+        auto rule = value.metaType().id() == QMetaType::QString ? value.toString().trimmed() : QString();
+        auto &filter = m_filters[column];
+        if (rule == filter.rule)
+            continue;
+        auto parsed = parseFilter(std::move(rule));
+        if (parsed.rule != filter.rule) {
+            filter = std::move(parsed);
+            changed = true;
+        }
+    }
+    if (!changed)
+        return;
     rebuild();
+    emit filtersChanged();
 }
 
 void ProfileTable::clearFilters()
 {
-    m_filters = {};
-    rebuild();
+    setFilters({});
 }
 
 QString ProfileTable::keyAt(int row) const
@@ -555,14 +621,17 @@ ProfileTable::Row ProfileTable::makeRow(const QVariantMap &item, int number) con
 bool ProfileTable::matches(const Row &row) const
 {
     for (int i = 0; i < ColumnCount; ++i) {
-        if (m_filters[i].isEmpty())
+        const auto &terms = m_filters[i].terms;
+        if (terms.isEmpty())
             continue;
         auto text = row.cells.at(i).toString();
         // Zero traffic is hidden in the table but remains searchable.
         if (i >= Rx && text.isEmpty())
             text = displayBytes(row.values[i]);
-        if (!text.contains(m_filters[i], Qt::CaseInsensitive))
-            return false;
+        for (const auto &term : terms) {
+            if (text.contains(term.text, Qt::CaseInsensitive) == term.negated)
+                return false;
+        }
     }
     return true;
 }
@@ -599,7 +668,7 @@ bool ProfileTable::rowOrderedBefore(const Row &a, const Row &b) const
 {
     if (m_grouped) {
         if (a.group != b.group)
-            return groupIndex(a.group) < groupIndex(b.group);
+            return m_groupOrder.value(a.group) < m_groupOrder.value(b.group);
         if (a.header || b.header)
             return a.header && !b.header;
     }
@@ -660,6 +729,7 @@ void ProfileTable::updateMeasurements()
         return;
     QList<Row> additions;
     QList<int> removals;
+    QSet<QString> groupsReceivingRows;
     QSet<QString> changed;
     QSet<QString> sortKeysChanged;
     for (const auto &id : std::as_const(m_dirtyRows)) {
@@ -672,6 +742,8 @@ void ProfileTable::updateMeasurements()
             if (from >= 0)
                 removals.append(from);
         } else if (from < 0) {
+            if (m_grouped)
+                groupsReceivingRows.insert(row.group);
             additions.append(std::move(row));
         } else if (!(row == m_rows.at(from))) {
             if (m_sortColumn >= 0 && row.values[m_sortColumn] != m_rows.at(from).values[m_sortColumn])
@@ -692,6 +764,10 @@ void ProfileTable::updateMeasurements()
         int start = end;
         while (!removals.isEmpty() && removals.last() == start - 1)
             start = removals.takeLast();
+        if (m_grouped && start > 0 && m_rows.at(start - 1).header
+                && (end + 1 == m_rows.size() || m_rows.at(end + 1).header)
+                && !groupsReceivingRows.contains(m_rows.at(start).group))
+            --start;
         beginRemoveRows({}, start, end);
         m_rows.remove(start, end - start + 1);
         indexRows();
@@ -701,8 +777,12 @@ void ProfileTable::updateMeasurements()
         reorderMeasurements(sortKeysChanged);
     for (auto &row : additions) {
         const int at = std::lower_bound(m_rows.cbegin(), m_rows.cend(), row, compare) - m_rows.cbegin();
-        beginInsertRows({}, at, at);
-        m_rows.insert(at, std::move(row));
+        const bool needsHeader = m_grouped && groupIndex(row.group) < 0;
+        const int profileIndex = needsHeader ? at + 1 : at;
+        beginInsertRows({}, at, profileIndex);
+        if (needsHeader)
+            m_rows.insert(at, makeGroupHeader(m_snapshotGroups.at(m_groupOrder.value(row.group)).toMap()));
+        m_rows.insert(profileIndex, std::move(row));
         indexRows();
         endInsertRows();
     }
@@ -722,12 +802,22 @@ void ProfileTable::updateMeasurements()
         emit orderChanged();
 }
 
+ProfileTable::Row ProfileTable::makeGroupHeader(const QVariantMap &group)
+{
+    Row header;
+    header.header = true;
+    header.id = header.group = group.value("id").toString();
+    header.title = group.value("name").toString();
+    return header;
+}
+
 void ProfileTable::rebuild()
 {
     if (!m_backend.foreground() || m_waitingForForegroundSnapshot)
         return;
     m_fullRefresh = false;
     m_dirtyRows.clear();
+    m_groupOrder.clear();
     QList<Row> rows;
     QHash<QString, QList<Row>> byGroup;
     const auto &profiles = m_snapshotProfiles;
@@ -755,13 +845,14 @@ void ProfileTable::rebuild()
             });
     };
     if (m_grouped) {
-        for (const auto &value : m_snapshotGroups) {
-            const auto group = value.toMap();
-            Row header;
-            header.header = true;
-            header.id = header.group = group.value("id").toString();
-            header.title = group.value("name").toString();
+        const bool filtering = std::any_of(m_filters.cbegin(), m_filters.cend(),
+                                           [](const Filter &filter) { return !filter.terms.isEmpty(); });
+        for (int i = 0; i < m_snapshotGroups.size(); ++i) {
+            auto header = makeGroupHeader(m_snapshotGroups.at(i).toMap());
+            m_groupOrder.insert(header.group, i);
             auto items = byGroup.take(header.group);
+            if (filtering && items.isEmpty())
+                continue;
             sort(items);
             rows.append(std::move(header));
             rows.append(std::move(items));

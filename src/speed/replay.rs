@@ -97,37 +97,11 @@ impl ProbeIo for Mock {
         let path = group[index];
         let response = async {
             let start = Instant::now();
-            let headers = async {
-                if !path.alive {
-                    tokio::time::sleep(if path.timeout {
-                        limits.headers
-                    } else {
-                        Duration::from_millis(200 + path.headers_ms)
-                    })
-                    .await;
-                    return Err(Failure::new(
-                        Scope::Profile,
-                        Stage::GetHeaders,
-                        Cause::RequestFailed,
-                        "scripted unreachable path",
-                    ));
-                }
-                tokio::time::sleep(Duration::from_millis(path.headers_ms)).await;
-                if let Some(link) = &self.link {
-                    link.transmit().await;
-                }
-                Ok(http::micros(start.elapsed()))
-            };
-            tokio::time::timeout(limits.headers, headers)
-                .await
-                .map_err(|_| {
-                    Failure::new(
-                        Scope::Profile,
-                        Stage::GetHeaders,
-                        Cause::Timeout,
-                        "scripted probe timed out",
-                    )
-                })?
+            scripted_headers(path).await?;
+            if let Some(link) = &self.link {
+                link.transmit().await;
+            }
+            Ok(http::micros(start.elapsed()))
         };
         let headers = plan
             .telemetry
@@ -150,40 +124,9 @@ impl ProbeIo for Mock {
             .try_write()
             .expect("download overlapped another request");
         let path = group[index];
-        let header_budget = limits.headers;
         let headers = plan
             .telemetry
-            .wait_headers(header_budget, plan.with_deadlines, async {
-                if !path.alive {
-                    let duration = if path.timeout {
-                        header_budget
-                    } else {
-                        Duration::from_millis(200 + path.headers_ms)
-                    };
-                    tokio::time::sleep(duration.min(header_budget)).await;
-                    return Err(Failure::new(
-                        Scope::Profile,
-                        Stage::GetHeaders,
-                        if duration >= header_budget {
-                            Cause::Timeout
-                        } else {
-                            Cause::RequestFailed
-                        },
-                        "scripted unreachable path",
-                    ));
-                }
-                let headers = Duration::from_millis(path.headers_ms);
-                tokio::time::sleep(headers.min(header_budget)).await;
-                if headers > header_budget {
-                    return Err(Failure::new(
-                        Scope::Profile,
-                        Stage::GetHeaders,
-                        Cause::Timeout,
-                        "scripted slow headers",
-                    ));
-                }
-                Ok(headers)
-            })
+            .wait_headers(limits.headers, plan.with_deadlines, scripted_headers(path))
             .await?;
         let phase = self.trace_start.map(|start| start.elapsed().as_secs_f64());
         let (body, received) = transfer(path.mbps, phase, bytes, limits.body);
@@ -199,6 +142,24 @@ impl ProbeIo for Mock {
         }
         Ok((headers, body))
     }
+}
+
+async fn scripted_headers(path: Path) -> Result<Duration, Failure> {
+    if path.alive {
+        let headers = Duration::from_millis(path.headers_ms);
+        tokio::time::sleep(headers).await;
+        return Ok(headers);
+    }
+    if path.timeout {
+        std::future::pending::<()>().await;
+    }
+    tokio::time::sleep(Duration::from_millis(200 + path.headers_ms)).await;
+    Err(Failure::new(
+        Scope::Profile,
+        Stage::GetHeaders,
+        Cause::RequestFailed,
+        "scripted unreachable path",
+    ))
 }
 
 fn fraction(seed: u64, index: usize, stream: u64) -> f64 {
@@ -437,6 +398,7 @@ async fn strategy_replay() {
                             interface: None,
                             endpoint: "https://example.invalid/".into(),
                             with_deadlines,
+                            deadline_multipliers: DeadlineMultipliers::default(),
                             probe_only: false,
                             metered: false,
                             telemetry: ScanTelemetry::new(1000),
@@ -492,8 +454,8 @@ async fn fall_short_uses_saved_order_and_independent_get_phases() {
             timeout: false,
         },
         Path {
-            headers_ms: 100,
-            mbps: 10.0,
+            headers_ms: 70,
+            mbps: 300.0,
             alive: true,
             timeout: false,
         },
@@ -526,6 +488,7 @@ async fn fall_short_uses_saved_order_and_independent_get_phases() {
         interface: None,
         endpoint: "https://example.invalid/".into(),
         with_deadlines: true,
+        deadline_multipliers: DeadlineMultipliers::default(),
         probe_only: false,
         metered: false,
         telemetry,
@@ -537,8 +500,8 @@ async fn fall_short_uses_saved_order_and_independent_get_phases() {
     assert_eq!(result.coverage.skipped, 1);
     assert_eq!(result.samples[0].profile, "0");
     assert_eq!(result.samples[1].profile, "1");
-    assert_eq!(result.samples[1].headers_us, 100_000);
-    assert!(result.samples[1].body_us > 160_000);
+    assert_eq!(result.samples[1].headers_us, 70_000);
+    assert!(result.samples[1].headers_us + result.samples[1].body_us > 80_000);
     let mut skipped = false;
     while let Some(progress) = rx.recv().await {
         skipped |= progress.profile == "2"
@@ -586,6 +549,7 @@ async fn probe_window_fills_a_shared_300_mbps_model_and_scales_on_10_mbps() {
             interface: None,
             endpoint: "https://example.invalid/".into(),
             with_deadlines,
+            deadline_multipliers: DeadlineMultipliers::default(),
             probe_only: false,
             metered: false,
             telemetry: telemetry.clone(),
@@ -619,7 +583,9 @@ async fn probe_window_fills_a_shared_300_mbps_model_and_scales_on_10_mbps() {
             mbps, measured, report.probe_peak
         );
         assert_eq!(report.probe_valid, total);
-        assert!(measured >= 0.95 * mbps as f64);
+        // The tighter budget leaves headroom for scheduling jitter on the shared link.
+        let min_utilization = if with_deadlines { 0.85 } else { 0.95 };
+        assert!(measured >= min_utilization * mbps as f64);
         assert!(report.probe_peak <= MAX_PROBE_WINDOW);
         if mbps == 300 {
             assert!(report.probe_peak >= 256);

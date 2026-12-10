@@ -274,7 +274,7 @@ mod tests {
         let config = render(
             &pool,
             Core::Xray,
-            &Policy::parse(DIRECT).unwrap(),
+            &Policy::parse("default direct\n[proxy]\nip:192.0.2.0/24").unwrap(),
             Listeners {
                 traffic: 1080,
                 gateway: 1081,
@@ -285,7 +285,13 @@ mod tests {
         assert_eq!(config["inbounds"][0]["listen"], "127.0.0.1");
         assert_eq!(config["outbounds"][0]["protocol"], "blackhole");
         assert_eq!(config["routing"]["rules"][0]["balancerTag"], "pool");
-        assert_eq!(config["routing"]["rules"][1]["outboundTag"], "direct");
+        assert_eq!(
+            config["routing"]["rules"][1],
+            json!({
+                "type":"field","inboundTag":["traffic"],"ip":["192.0.2.0/24"],"balancerTag":"pool"
+            })
+        );
+        assert_eq!(config["routing"]["rules"][2]["outboundTag"], "direct");
         assert_eq!(config["routing"]["balancers"][0]["fallbackTag"], "pool/1/");
         assert_eq!(
             config["routing"]["balancers"][0]["strategy"]["settings"]["costs"][0]["value"].as_f64(),

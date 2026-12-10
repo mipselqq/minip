@@ -2,9 +2,11 @@ import QtQuick
 import QtQuick.Controls
 import QtQuick.Layouts
 
-Dialog {
+ConfirmDialog {
     id: editor
     title: qsTr("Routing Profiles")
+    primaryButton: builtin ? applyButton : saveButton
+    confirmOnEnter: !draft.activeFocus || draft.readOnly
     property string routeId: ""
     property int requestId: 0
     property bool applyAfterSave: false
@@ -12,11 +14,12 @@ Dialog {
     property bool builtin: routeId === "direct_all" || routeId === "proxy_all"
     readonly property string guide: "Apply the requested edits to the current configuration below. Preserve unrelated rules and their order. Return the complete updated profile as plain text.\n"
            + "Start with \"default direct\" (host network) or \"default proxy\" (selected VPN server).\n"
-           + "For exceptions, use [proxy] or [direct], then one keyword:TEXT per line.\n"
+           + "For exceptions, use [proxy] or [direct], then one keyword:TEXT or ip:ADDRESS/CIDR per line.\n"
            + "TEXT is a nonempty literal substring of the destination hostname, matched case-insensitively.\n"
-           + "Sections may repeat. The first matching rule wins. Unmatched or unknown hostnames use the default.\n"
+           + "ip: matches a destination IPv4 or IPv6 address or CIDR range without triggering DNS resolution.\n"
+           + "Sections may repeat. The first matching rule wins. Unmatched destinations use the default.\n"
            + "Blank lines are allowed. A default alone is a complete profile.\n\n"
-           + "Example:\ndefault direct\n[proxy]\nkeyword:youtube.com\nkeyword:googlevideo.com\n"
+           + "Example:\ndefault direct\n[proxy]\nkeyword:youtube.com\nkeyword:googlevideo.com\nip:192.0.2.0/24\n"
     readonly property var choices: [{id: "", name: qsTr("New profile")}].concat(desktop.policies)
 
     function edit() {
@@ -104,7 +107,7 @@ Dialog {
             readOnly: editor.builtin || !!editor.requestId
         }
         Label {
-            text: qsTr("Example: default direct, then [proxy], then keyword:youtube.com on separate lines.")
+            text: qsTr("Example: default direct, then [proxy], then keyword:youtube.com or ip:192.0.2.0/24 on separate lines.")
             textFormat: Text.PlainText
             Layout.fillWidth: true
             wrapMode: Text.Wrap
@@ -115,6 +118,7 @@ Dialog {
             contentWidth: availableWidth
             TextArea {
                 id: draft
+                objectName: "routingRules"
                 textFormat: TextEdit.PlainText
                 font.family: "monospace"
                 readOnly: editor.builtin || !!editor.requestId
@@ -133,6 +137,7 @@ Dialog {
 
     footer: DialogButtonBox {
         Button {
+            id: saveButton
             text: editor.routeId && editor.routeId === desktop.appliedPolicy
                   ? qsTr("Save as New") : qsTr("Save")
             visible: !editor.builtin
@@ -141,6 +146,7 @@ Dialog {
             onClicked: editor.save(false)
         }
         Button {
+            id: applyButton
             text: editor.builtin ? qsTr("Apply") : qsTr("Save and Apply")
             enabled: backend.ready && !editor.requestId && routeName.text.trim() !== ""
             DialogButtonBox.buttonRole: DialogButtonBox.ActionRole

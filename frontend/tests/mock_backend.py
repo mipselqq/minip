@@ -4,6 +4,7 @@ import os
 import sys
 import time
 import threading
+from pathlib import Path
 
 def emit(**obj):
     print(json.dumps(obj), flush=True)
@@ -43,6 +44,9 @@ state = dict(revision=1, connection=conn, groups=groups, profiles=profiles,
            dict(profile="p3", place=3, estimated_ms=850.0, headers_us=150000, mbps=20.0),
            dict(profile="p5", place=4, estimated_ms=5200.0, headers_us=400000, mbps=2.0)],
     scan_outcomes={}, ui={}, user_agent="Happ/mock")
+ui_file = Path(os.environ["TEST_UI_STATE_FILE"]) if "TEST_UI_STATE_FILE" in os.environ else None
+if ui_file and ui_file.exists():
+    state["ui"] = json.loads(ui_file.read_text())
 
 core_subscriptions = 0
 snapshots = 0
@@ -82,10 +86,21 @@ for line in sys.stdin:
     cmd = msg["command"]
     if cmd == "snapshot":
         snapshots += 1
-        reply(msg, state)
+        counts = {}
+        for profile in state["profiles"]:
+            group_id = profile["group"]
+            counts[group_id] = counts.get(group_id, 0) + 1
+        reply(msg, dict(state, groups=[
+            dict(group, profile_count=counts.get(group["id"], 0)) for group in state["groups"]
+        ]))
     elif cmd == "test_counters":
         reply(msg, {"snapshots": snapshots, "rank_recoveries": rank_recoveries,
                     "log_subscriptions": core_subscriptions})
+    elif cmd == "test_profile_names":
+        for profile in state["profiles"]:
+            profile["name"] = msg["names"].get(profile["id"], profile["name"])
+        changed("profiles")
+        reply(msg)
     elif cmd == "scan_ranks":
         rank_recoveries += 1
         assert msg["operation"] == state["scan"] and msg["network_generation"] == network["generation"]
@@ -282,6 +297,8 @@ for line in sys.stdin:
         reply(msg)
     elif cmd == "test_rank_publish":
         state["ranks"] = msg["ranks"]
+        if "outcomes" in msg:
+            state["scan_outcomes"] = msg["outcomes"]
         op(state.pop("scan"), "completed", data=dict(coverage=dict(attempted=1, total=1, confirmed=1)))
         state.pop("scan_ranks")
         state.pop("scan_rank_revision")
@@ -332,6 +349,16 @@ for line in sys.stdin:
         state["ui"] = dict(grouped=True, sort_column=6, sort_direction=-1)
         changed("import")
         reply(msg)
+    elif cmd == "clear_stats":
+        cleared = set(msg["profiles"])
+        for profile in state["profiles"]:
+            if profile["id"] in cleared:
+                profile.update(rx=0, tx=0)
+        state["ranks"] = [row for row in state["ranks"] if row["profile"] not in cleared]
+        for profile in cleared:
+            state["scan_outcomes"].pop(profile, None)
+        changed("measurements")
+        reply(msg)
     elif cmd == "apply_settings":
         state["settings"] = msg["settings"]
         changed("settings")
@@ -359,6 +386,8 @@ for line in sys.stdin:
                                       "reason": "Unsupported option"}], "operations": []})
     elif cmd == "set_ui":
         state["ui"] = msg["value"]
+        if ui_file:
+            ui_file.write_text(json.dumps(state["ui"]))
         state["revision"] += 1
         reply(msg, {"ui": state["ui"]})
     elif cmd == "test_performance":

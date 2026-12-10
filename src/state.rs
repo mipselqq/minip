@@ -206,6 +206,22 @@ impl Identity {
     }
 }
 
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DeadlineMultipliers {
+    pub headers: f64,
+    pub body: f64,
+}
+
+impl Default for DeadlineMultipliers {
+    fn default() -> Self {
+        Self {
+            headers: 2.0,
+            body: 2.0,
+        }
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
@@ -219,6 +235,7 @@ pub struct Settings {
     pub identity: Identity,
     pub autostart: bool,
     pub speed_endpoint: String,
+    pub deadline_multipliers: DeadlineMultipliers,
 }
 
 impl Default for Settings {
@@ -243,6 +260,7 @@ impl Default for Settings {
             identity: Identity::default(),
             autostart: false,
             speed_endpoint: "https://speed.cloudflare.com/__down".into(),
+            deadline_multipliers: DeadlineMultipliers::default(),
         }
     }
 }
@@ -264,6 +282,15 @@ impl Settings {
             }
         }
         https_url(&self.speed_endpoint)?;
+        ensure!(
+            [
+                self.deadline_multipliers.headers,
+                self.deadline_multipliers.body
+            ]
+            .into_iter()
+            .all(|value| (1.0..=100.0).contains(&value)),
+            "deadline multipliers must be between 1 and 100"
+        );
         ensure!(
             (60..=31_536_000).contains(&self.refresh_interval_secs),
             "invalid refresh interval"
@@ -305,6 +332,45 @@ pub fn https_url(input: &str) -> Result<Url> {
         "expected an HTTPS URL without userinfo"
     );
     Ok(url)
+}
+
+fn subscription_group_name(url: &Url) -> String {
+    let host = url.host_str().expect("validated hostname");
+    let github_repository = || {
+        let mut path = url.path_segments()?;
+        let owner = path.next()?;
+        let repository = path.next()?;
+        let kind = path.next()?;
+        match host {
+            "raw.githubusercontent.com" if !kind.is_empty() => {}
+            "github.com" | "www.github.com" if matches!(kind, "raw" | "blob") => {}
+            "github.com" | "www.github.com" if kind == "releases" && path.next()? == "download" => {
+            }
+            _ => return None,
+        }
+        if !path.next().is_some_and(|part| !part.is_empty()) {
+            return None;
+        }
+        let owner = percent_encoding::percent_decode_str(owner)
+            .decode_utf8()
+            .ok()?;
+        let repository = percent_encoding::percent_decode_str(repository)
+            .decode_utf8()
+            .ok()?;
+        if owner.is_empty()
+            || repository.is_empty()
+            || !owner
+                .bytes()
+                .all(|ch| ch.is_ascii_alphanumeric() || ch == b'-')
+            || !repository
+                .bytes()
+                .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, b'-' | b'_' | b'.'))
+        {
+            return None;
+        }
+        Some(format!("{owner}/{repository}"))
+    };
+    github_repository().unwrap_or_else(|| host.to_owned())
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -565,7 +631,7 @@ impl State {
             );
             group
         } else {
-            let group = self.group(parsed.host_str().expect("validated hostname").into());
+            let group = self.group(subscription_group_name(&parsed));
             self.groups.last_mut().expect("created group").managed_by = Some(id.clone());
             group
         };
@@ -590,20 +656,27 @@ impl State {
         self.groups
             .retain(|group| group.managed_by.as_deref() != Some(id));
 
+        Ok(self.remove_profiles(|entry| entry.source.as_deref() == Some(id)))
+    }
+
+    pub fn remove_profiles(&mut self, mut remove: impl FnMut(&Entry) -> bool) -> HashSet<Id> {
         let mut removed = HashSet::new();
         self.profiles.retain(|entry| {
-            let belongs_to_source = entry.source.as_deref() == Some(id);
-            if belongs_to_source {
+            if remove(entry) {
                 removed.insert(entry.id.clone());
+                false
+            } else {
+                true
             }
-            !belongs_to_source
         });
-        self.measurements
-            .retain(|sample| !removed.contains(&sample.profile));
-        self.scan_outcomes
-            .retain(|profile, _| !removed.contains(profile));
-        self.intent.clear_removed_profile(&removed);
-        Ok(removed)
+        if !removed.is_empty() {
+            self.measurements
+                .retain(|sample| !removed.contains(&sample.profile));
+            self.scan_outcomes
+                .retain(|profile, _| !removed.contains(profile));
+            self.intent.clear_removed_profile(&removed);
+        }
+        removed
     }
 
     pub fn publish_source(
@@ -834,6 +907,64 @@ pub fn publish(file: tempfile::NamedTempFile, path: &Path) -> Result<()> {
 mod tests {
     use super::*;
     use crate::profile::parse;
+
+    #[test]
+    fn deadline_multipliers_default_validate_and_round_trip_independently() {
+        let defaults: Settings = serde_json::from_str("{}").unwrap();
+        assert_eq!(defaults.deadline_multipliers.headers, 2.0);
+        assert_eq!(defaults.deadline_multipliers.body, 2.0);
+
+        let mut settings: Settings =
+            serde_json::from_str(r#"{"deadline_multipliers":{"headers":1.5}}"#).unwrap();
+        assert_eq!(settings.deadline_multipliers.body, 2.0);
+        settings.deadline_multipliers.body = 2.5;
+        settings.validate().unwrap();
+        let reloaded: Settings =
+            serde_json::from_value(serde_json::to_value(settings).unwrap()).unwrap();
+        assert_eq!(reloaded.deadline_multipliers.headers, 1.5);
+        assert_eq!(reloaded.deadline_multipliers.body, 2.5);
+
+        let invalid: Settings =
+            serde_json::from_str(r#"{"deadline_multipliers":{"body":0}}"#).unwrap();
+        assert!(invalid.validate().is_err());
+    }
+
+    #[test]
+    fn new_github_subscription_groups_use_repository_names() {
+        let mut state = State::default();
+        let existing = state.group("raw.githubusercontent.com".into());
+        for (url, name) in [
+            (
+                "https://raw.githubusercontent.com/mipselqq/abcd/refs/heads/main/list.txt?download=1",
+                "mipselqq/abcd",
+            ),
+            (
+                "https://github.com/mipselqq/a%62cd/raw/main/list.txt",
+                "mipselqq/abcd",
+            ),
+            (
+                "https://github.com/mipselqq/abcd/releases/download/v1/list.txt",
+                "mipselqq/abcd",
+            ),
+            ("https://github.com/topics/subscriptions", "github.com"),
+            (
+                "https://raw.githubusercontent.com.example/mipselqq/abcd/main/list.txt",
+                "raw.githubusercontent.com.example",
+            ),
+        ] {
+            let id = state.add_source(url.into(), None).unwrap();
+            let group = state.groups.last().unwrap();
+            assert_eq!(group.name, name);
+            assert_eq!(group.managed_by.as_ref(), Some(&id));
+        }
+        state
+            .add_source(
+                "https://raw.githubusercontent.com/example/repo/main/list.txt".into(),
+                Some(existing),
+            )
+            .unwrap();
+        assert_eq!(state.groups[0].name, "raw.githubusercontent.com");
+    }
 
     #[test]
     fn legacy_state_migrates_connection_intent_and_preserves_explicit_choices() {

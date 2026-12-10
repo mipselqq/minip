@@ -132,7 +132,7 @@ ColumnLayout {
 
     function phaseText() {
         if (cancelling) return qsTr("Cancelling speedtest…")
-        if (pendingRequest || engaged && !presented) return qsTr("Preparing speedtest…")
+        if (pendingRequest) return qsTr("Preparing speedtest…")
         switch (presented?.phase) {
         case "probing": return qsTr("Probing profiles")
         case "download": return qsTr("Measuring download speed")
@@ -220,7 +220,6 @@ ColumnLayout {
     }
 
     DetailLabel {
-        id: coverageSummary
         objectName: "speedtestCounts"
         Layout.fillWidth: true
         visible: !!page.presented

@@ -9,9 +9,10 @@ Copy the following plain-text guide, then append the heading `Current configurat
 ```text
 Apply the requested edits to the current configuration below. Preserve unrelated rules and their order. Return the complete updated profile as plain text.
 Start with "default direct" (host network) or "default proxy" (selected VPN server).
-For exceptions, use [proxy] or [direct], then one keyword:TEXT per line.
+For exceptions, use [proxy] or [direct], then one keyword:TEXT or ip:ADDRESS/CIDR per line.
 TEXT is a nonempty literal substring of the destination hostname, matched case-insensitively.
-Sections may repeat. The first matching rule wins. Unmatched or unknown hostnames use the default.
+ip: matches a destination IPv4 or IPv6 address or CIDR range without triggering DNS resolution.
+Sections may repeat. The first matching rule wins. Unmatched destinations use the default.
 Blank lines are allowed. A default alone is a complete profile.
 
 Example:
@@ -19,6 +20,7 @@ default direct
 [proxy]
 keyword:youtube.com
 keyword:googlevideo.com
+ip:192.0.2.0/24
 ```
 
 ## Selective proxy example
@@ -45,19 +47,19 @@ keyword:youtube-nocookie.com
 keyword:youtube.googleapis.com
 ```
 
-Trim surrounding whitespace. Reject an unknown directive, missing or duplicate default, empty keyword, or matcher outside a section. Report the offending line before applying anything.
+Trim surrounding whitespace. Reject an unknown directive, missing or duplicate default, empty keyword, invalid IP address or prefix, or matcher outside a section. Report the offending line before applying anything.
 
 ## Runtime and adapters
 
-Apply the policy to traffic entering the local proxy or captured by TUN. Use the hostname supplied by the inbound or available from the client's DNS mapping. With only a destination IP, use the fallback. Keep the core's own transport outside its tunnel to avoid loops. Verification, speedtests and subscription fetches keep their explicitly specified gateways.
+Apply the policy to traffic entering the local proxy or captured by TUN. Use the hostname supplied by the inbound or available from the client's DNS mapping. Use IP rules when the original destination IP is available. These rules do not trigger DNS resolution of hostname-only destinations. A bare IPv4 or IPv6 address matches that address exactly. A CIDR matches its entire network, ignoring any host bits in the rule. Use the fallback when no rule matches. Keep the core's own transport outside its tunnel to avoid loops. Verification, speedtests and subscription fetches keep their explicitly specified gateways.
 
 Parse once into an ordered list of matchers and actions plus a fallback. Generate native rules in that order. Keep the previous applied policy on validation failure or cancellation. Expose which policy is actually applied. Selecting a routing policy preserves the chosen server and connection intent.
 
-| Core | Hostname substring | Actions and fallback |
-|---|---|---|
-| Xray | `keyword:` in `domain` | Target tagged freedom or selected proxy outbounds. Put the fallback outbound first. |
-| sing-box | `domain_keyword` | Target direct or the selected outbound. Set `route.final` to the fallback. |
-| Mihomo | `DOMAIN-KEYWORD` | Target DIRECT or the selected proxy. Finish with MATCH and the fallback target. |
+| Core | Hostname substring | Destination IP | Actions and fallback |
+|---|---|---|---|
+| Xray | `keyword:` in `domain` | `ip` with `domainStrategy: AsIs` | Target tagged freedom or selected proxy outbounds. Put the fallback outbound first. |
+| sing-box | `domain_keyword` | `ip_cidr` | Target direct or the selected outbound. Set `route.final` to the fallback. |
+| Mihomo | `DOMAIN-KEYWORD` | `IP-CIDR` with `no-resolve` | Target DIRECT or the selected proxy. Finish with MATCH and the fallback target. |
 
 For an imported Xray server pool, an explicit proxy action, the private gateway and isolated speedtests route to the profile's configured fallback server by default, with no background pool probes. With Background Balancing enabled, these routes use the profile's balancer and its HTTPS observatory. Give each pool independent outbound tags when profiles share a test core. Direct actions use the host route only for user traffic. Unmatched internal routes in a balancing configuration reject traffic. Applying a change reconnects an active pool and cancels any in-progress scan containing a pool. Keep measurement history separate for the two modes.
 
@@ -67,6 +69,7 @@ Validate emitted configurations and exercise matching with each bundled core. [X
 
 - Apply each built-in in local proxy and TUN modes. Verify the observed egress for user traffic. A failed proxy in Proxy All never causes direct fallback.
 - With the example above, both `www.youtube.com` and `notyoutube.com` use the proxy. Unrelated names and IP-only destinations go direct.
+- Exercise a bare IP and an overlapping range under opposite actions. The first match wins. Verify IPv4, IPv6 and the unmatched fallback across the three cores.
 - Place `keyword:music.youtube.com` under `[direct]` before a proxy rule for `keyword:youtube.com`. The music hostname goes direct. Reversing the rules makes it use the proxy.
 - With profile A active, open B, add an unsaved line and click Copy Help. The clipboard contains the guide, then B’s exact editor text including that line. Repeat after clearing the editor: the configuration section is empty. Copying neither saves nor applies the draft.
 - Apply an invalid edit while a working policy is active. The editor identifies the line and the tray still identifies the working policy. Verify these outcomes across all three cores.

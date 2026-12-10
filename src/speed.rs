@@ -5,7 +5,7 @@ use crate::{
     http,
     profile::Profile,
     runtime::{LISTENER_CHECK_LIMIT, LISTENER_READINESS_LIMIT, ProbeSession, Runner, Session},
-    state::{Id, Measurement, ScanCoverage, https_url},
+    state::{DeadlineMultipliers, Id, Measurement, ScanCoverage, https_url},
 };
 use serde::Serialize;
 use std::{
@@ -28,9 +28,6 @@ const FAST_HEADER_BUDGET: Duration = Duration::from_millis(1500);
 const PROBE_BYTES: u64 = 1;
 const PROBE_BODY_LIMIT: Duration = Duration::from_secs(2);
 const MAX_PROBE_WINDOW: usize = 512;
-const FAST_HEADER_FLOOR: Duration = Duration::from_millis(650);
-const FAST_BODY_FLOOR: Duration = Duration::from_secs(2);
-const HEADER_MARGIN_US: u64 = 250_000;
 const FAST_MAX_BYTES: u64 = 2_000_000;
 const BODY_BUDGET: Duration = Duration::from_secs(12);
 const INITIAL_BYTES: u64 = 64_000;
@@ -98,6 +95,7 @@ pub struct Plan {
     pub interface: Option<String>,
     pub endpoint: String,
     pub with_deadlines: bool,
+    pub deadline_multipliers: DeadlineMultipliers,
     pub probe_only: bool,
     pub metered: bool,
     pub telemetry: Arc<ScanTelemetry>,
@@ -192,7 +190,7 @@ pub struct ScanTelemetry {
     counters: Mutex<ScanCounters>,
     payload_bytes: AtomicU64,
     active_header_limits: Mutex<BTreeMap<u64, usize>>,
-    fast_headers: watch::Sender<Duration>,
+    fast_headers: watch::Sender<Option<Duration>>,
 }
 
 struct HeaderLimit<'a> {
@@ -253,7 +251,7 @@ impl ScanTelemetry {
             }),
             payload_bytes: AtomicU64::default(),
             active_header_limits: Mutex::default(),
-            fast_headers: watch::Sender::new(FAST_HEADER_BUDGET),
+            fast_headers: watch::Sender::new(None),
         })
     }
 
@@ -263,9 +261,12 @@ impl ScanTelemetry {
 
     pub fn counters(&self) -> ScanCounters {
         let mut counters = *self.counters.lock().unwrap();
-        let next_header_ms = counters
-            .fixed_download_headers_ms
-            .unwrap_or_else(|| self.fast_headers.borrow().as_millis() as u64);
+        let next_header_ms = counters.fixed_download_headers_ms.unwrap_or_else(|| {
+            self.fast_headers
+                .borrow()
+                .unwrap_or(FAST_HEADER_BUDGET)
+                .as_millis() as u64
+        });
         let limits = self.active_header_limits.lock().unwrap();
         counters.min_header_ms = limits
             .first_key_value()
@@ -286,16 +287,11 @@ impl ScanTelemetry {
         });
     }
 
-    fn note_headers(&self, headers_us: u64) {
-        let limit = Duration::from_micros(
-            headers_us
-                .saturating_mul(4)
-                .saturating_add(HEADER_MARGIN_US),
-        )
-        .clamp(FAST_HEADER_FLOOR, FAST_HEADER_BUDGET);
+    fn note_headers(&self, headers_us: u64, multiplier: f64) {
+        let limit = multiplied_budget(headers_us as f64, multiplier);
         self.fast_headers.send_if_modified(|current| {
-            if limit < *current {
-                *current = limit;
+            if current.is_none_or(|previous| limit < previous) {
+                *current = Some(limit);
                 true
             } else {
                 false
@@ -309,25 +305,37 @@ impl ScanTelemetry {
         adaptive: bool,
         response: impl Future<Output = Result<T, Failure>>,
     ) -> Result<T, Failure> {
+        let expired = |shortened| {
+            let (cause, message) = if shortened {
+                (Cause::AdaptiveLimit, "Fall Short header limit expired")
+            } else {
+                (Cause::Timeout, "GET deadline expired")
+            };
+            Failure::new(Scope::Profile, Stage::GetHeaders, cause, message)
+        };
         let mut reported = self.track_header_limit(budget);
         if !adaptive {
-            return response.await;
+            return tokio::time::timeout(budget, response)
+                .await
+                .map_err(|_| expired(false))?;
         }
         let started = Instant::now();
         let mut updates = self.fast_headers.subscribe();
         tokio::pin!(response);
         loop {
-            let limit = budget.min(*updates.borrow_and_update());
+            let limit = updates.borrow_and_update().unwrap_or(budget);
             reported.set(limit);
             tokio::select! {
                 biased;
-                _ = tokio::time::sleep_until(started + limit), if limit < budget => {
-                    return Err(Failure::new(Scope::Profile,Stage::GetHeaders,Cause::AdaptiveLimit,"Fall Short header limit expired"));
-                }
                 _ = updates.changed() => {}
+                _ = tokio::time::sleep_until(started + limit) => return Err(expired(limit < budget)),
                 result = &mut response => return result,
             }
         }
+    }
+
+    fn adaptive_header_budget(&self) -> Option<Duration> {
+        *self.fast_headers.borrow()
     }
 
     fn track_header_limit(&self, budget: Duration) -> HeaderLimit<'_> {
@@ -380,11 +388,11 @@ struct ProbeWindow {
 }
 
 impl ProbeWindow {
-    fn new(metered: bool, cap: usize) -> Self {
-        let floor = (if metered { 8 } else { 32 }).min(cap);
+    fn new(metered: bool, cap: usize, with_deadlines: bool) -> Self {
+        let width = (if metered || with_deadlines { 8 } else { 32 }).min(cap);
         Self {
-            width: floor,
-            floor,
+            width,
+            floor: width,
             cap,
             previous: None,
             best_headers: None,
@@ -392,7 +400,14 @@ impl ProbeWindow {
         }
     }
 
-    fn observe(&mut self, completed: usize, valid: usize, elapsed: Duration) {
+    fn observe(
+        &mut self,
+        completed: usize,
+        valid: usize,
+        adaptive_skips: usize,
+        remaining_headroom: Option<f64>,
+        elapsed: Duration,
+    ) {
         if completed < self.width {
             return;
         }
@@ -420,13 +435,29 @@ impl ProbeWindow {
             self.hold = 2;
         } else {
             self.previous = Some((self.width, rate));
+            // Timeouts alone do not distinguish slow profiles from a saturated link.
+            // Try more work on mixed lists and keep it only if valid replies arrive faster.
+            let mixed = valid > 0 && valid * 4 <= completed * 3;
+            let trial = if mixed {
+                let ramp = if remaining_headroom.is_some() { 4 } else { 2 };
+                ramp * self.width
+            } else if valid > 0
+                && remaining_headroom.is_none_or(|headroom| adaptive_skips == 0 && headroom > 0.15)
+            {
+                self.width + (self.width / 4).max(1)
+            } else {
+                self.width
+            };
             let growth_limit = self.best_headers.map_or(self.cap, |headers| {
-                // Add work at the observed completion rate to limit queueing
-                // on a slow link while leaving space for long round trips.
                 let horizon = (2.0 * headers as f64 / 1e6).max(0.30);
-                ((rate * horizon).ceil() as usize).max(self.width)
+                ((rate * horizon).ceil() as usize).max(trial)
             });
-            self.width = (4 * self.width).min(growth_limit).min(self.cap);
+            let growth = if remaining_headroom.is_none() {
+                4 * self.width
+            } else {
+                trial
+            };
+            self.width = growth.min(growth_limit).min(self.cap);
         }
     }
 }
@@ -471,8 +502,8 @@ impl RequestLimits {
     fn classify(self, mut failure: Failure) -> Failure {
         if failure.scope == Scope::Profile
             && failure.cause == Cause::Timeout
-            && ((failure.stage == Stage::GetHeaders && self.headers < FAST_HEADER_BUDGET)
-                || (failure.stage == Stage::GetBody && self.body < BODY_BUDGET))
+            && failure.stage == Stage::GetBody
+            && self.body < BODY_BUDGET
         {
             failure.cause = Cause::AdaptiveLimit;
         }
@@ -698,9 +729,8 @@ impl<I: ProbeIo> Run<I> {
 
     fn body_limit(&self, bytes: u64) -> Duration {
         self.best_body_us_per_mb.map_or(BODY_BUDGET, |best| {
-            let micros = 3 * u128::from(best) * u128::from(bytes) / 1_000_000;
-            Duration::from_micros(micros.try_into().unwrap_or(u64::MAX))
-                .clamp(FAST_BODY_FLOOR, BODY_BUDGET)
+            let micros = best as f64 * bytes as f64 / 1_000_000.0;
+            multiplied_budget(micros, self.plan.deadline_multipliers.body)
         })
     }
 
@@ -720,7 +750,9 @@ impl<I: ProbeIo> Run<I> {
                 .filter(|&value| value != 0)
                 .min()
         {
-            self.plan.telemetry.note_headers(headers);
+            self.plan
+                .telemetry
+                .note_headers(headers, self.plan.deadline_multipliers.headers);
         }
         let capacity = ProbeCapacity::new(self.plan.metered);
         let (mut downloads, pool) = self.discover(queue, capacity).await?;
@@ -763,7 +795,11 @@ impl<I: ProbeIo> Run<I> {
         mut pending: VecDeque<Candidate>,
         capacity: ProbeCapacity,
     ) -> Result<(VecDeque<Candidate>, Option<ProbeRoutes<I::Probes>>), Failure> {
-        let mut window = ProbeWindow::new(self.plan.metered, capacity.parallel);
+        let mut window = ProbeWindow::new(
+            self.plan.metered,
+            capacity.parallel,
+            self.plan.with_deadlines,
+        );
         let mut ready = Vec::new();
         let mut fallback = Vec::new();
         let keep_pool = !self.plan.probe_only && pending.len() <= capacity.listeners;
@@ -786,7 +822,8 @@ impl<I: ProbeIo> Run<I> {
             let mut work = work.into_iter();
             let mut tasks = JoinSet::new();
             let mut started = Instant::now();
-            let (mut completed, mut valid) = (0, 0);
+            let (mut completed, mut valid, mut adaptive_skips) = (0, 0, 0);
+            let mut longest_headers_us = 0;
             loop {
                 while tasks.len() < window.width
                     && let Some(probe) = work.next()
@@ -811,6 +848,7 @@ impl<I: ProbeIo> Run<I> {
                 match result {
                     Ok(headers) => {
                         valid += 1;
+                        longest_headers_us = longest_headers_us.max(headers);
                         window.best_headers = min_measurement(window.best_headers, headers);
                         self.plan.telemetry.update(|counts| {
                             counts.probe_valid += 1;
@@ -833,6 +871,7 @@ impl<I: ProbeIo> Run<I> {
                     }
                     Err(failure) if failure.scope == Scope::Profile => {
                         if self.plan.with_deadlines && failure.cause == Cause::AdaptiveLimit {
+                            adaptive_skips += 1;
                             self.skip_fall_short(&candidate, failure.stage).await;
                         } else if self.plan.probe_only {
                             self.emit_failure(&candidate, failure).await;
@@ -843,12 +882,23 @@ impl<I: ProbeIo> Run<I> {
                     Err(failure) => return Err(failure),
                 }
                 if completed >= window.width {
-                    window.observe(completed, valid, started.elapsed());
+                    let headroom =
+                        self.plan.telemetry.adaptive_header_budget().map(|limit| {
+                            1.0 - longest_headers_us as f64 / limit.as_micros() as f64
+                        });
+                    window.observe(
+                        completed,
+                        valid,
+                        adaptive_skips,
+                        headroom,
+                        started.elapsed(),
+                    );
                     self.plan
                         .telemetry
                         .update(|counts| counts.probe_window = window.width);
                     started = Instant::now();
-                    (completed, valid) = (0, 0);
+                    (completed, valid, adaptive_skips) = (0, 0, 0);
+                    longest_headers_us = 0;
                 }
             }
             sequence += count;
@@ -1069,7 +1119,9 @@ impl<I: ProbeIo> Run<I> {
                 .download_sample(candidate, route, bytes, limits)
                 .await?;
             if self.plan.with_deadlines {
-                self.plan.telemetry.note_headers(sample.headers_us);
+                self.plan
+                    .telemetry
+                    .note_headers(sample.headers_us, self.plan.deadline_multipliers.headers);
             }
             if sample.body_us >= MIN_SAMPLE_US || bytes == cap {
                 return Ok(sample);
@@ -1169,7 +1221,8 @@ impl<P: Send + Sync> PendingProbe<P> {
         if plan.with_deadlines
             && let Ok(headers) = result.as_ref()
         {
-            plan.telemetry.note_headers(*headers);
+            plan.telemetry
+                .note_headers(*headers, plan.deadline_multipliers.headers);
         }
         (self.ordinal, self.candidate, result)
     }
@@ -1182,6 +1235,10 @@ fn probe_worker_failure() -> Failure {
         Cause::ProcessExited,
         "speedtest probe worker stopped unexpectedly",
     )
+}
+
+fn multiplied_budget(micros: f64, multiplier: f64) -> Duration {
+    Duration::from_micros((micros * multiplier).ceil().max(1.0) as u64)
 }
 
 fn min_measurement(previous: Option<u64>, value: u64) -> Option<u64> {
@@ -1241,7 +1298,7 @@ async fn request(
             .wait_headers(
                 limits.headers,
                 plan.with_deadlines,
-                http::headers(request, limits.headers, Scope::Profile),
+                http::send_headers(request, Scope::Profile),
             )
             .await?;
         if response.status() == reqwest::StatusCode::SERVICE_UNAVAILABLE {
@@ -1326,17 +1383,17 @@ mod tests {
         };
         let adaptive = ScanTelemetry::new(100);
         assert_eq!(limits(&adaptive), (1500, 1500, 2000));
-        adaptive.note_headers(200_000);
-        assert_eq!(limits(&adaptive), (1050, 1050, 2000));
+        adaptive.note_headers(100_000, 2.0);
+        assert_eq!(limits(&adaptive), (200, 200, 2000));
         {
-            let _earlier_probe = adaptive.track_header_limit(Duration::from_millis(1050));
-            let _later_probe = adaptive.track_header_limit(FAST_HEADER_FLOOR);
-            adaptive.note_headers(40_000);
-            assert_eq!(limits(&adaptive), (650, 1050, 2000));
+            let _earlier_probe = adaptive.track_header_limit(Duration::from_millis(200));
+            let _later_probe = adaptive.track_header_limit(Duration::from_millis(80));
+            adaptive.note_headers(40_000, 2.0);
+            assert_eq!(limits(&adaptive), (80, 200, 2000));
         }
         adaptive.enter_download(true);
-        adaptive.note_headers(300_000);
-        assert_eq!(limits(&adaptive), (650, 650, 12000));
+        adaptive.note_headers(300_000, 2.0);
+        assert_eq!(limits(&adaptive), (80, 80, 12000));
 
         let regular = ScanTelemetry::new(100);
         assert_eq!(limits(&regular), (1500, 1500, 2000));
@@ -1364,13 +1421,13 @@ mod tests {
                     .await
                     .unwrap_err();
                 assert_eq!(failure.cause, Cause::AdaptiveLimit);
-                assert_eq!(started.elapsed(), FAST_HEADER_FLOOR);
+                assert_eq!(started.elapsed(), Duration::from_millis(80));
                 lag
             });
             expected.push(lag);
         }
         tokio::time::sleep(Duration::from_millis(40)).await;
-        telemetry.note_headers(40_000);
+        telemetry.note_headers(40_000, 2.0);
         let mut completed = Vec::new();
         while let Some(probe) = probes.join_next().await {
             completed.push(probe.unwrap());
@@ -1379,25 +1436,63 @@ mod tests {
         assert_eq!(completed, expected);
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn each_better_reply_tightens_the_running_timer() {
+        let telemetry = ScanTelemetry::new(1);
+        let started = Instant::now();
+        let (response, ()) = tokio::join!(
+            telemetry.wait_headers(
+                FAST_HEADER_BUDGET,
+                true,
+                std::future::pending::<Result<(), Failure>>()
+            ),
+            async {
+                for (wait_ms, sample_us) in [(25, 100_000), (25, 50_000), (20, 45_000)] {
+                    tokio::time::sleep(Duration::from_millis(wait_ms)).await;
+                    telemetry.note_headers(sample_us, 2.0);
+                }
+            }
+        );
+        assert_eq!(response.unwrap_err().cause, Cause::AdaptiveLimit);
+        assert_eq!(started.elapsed(), Duration::from_millis(90));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn first_header_sample_can_extend_an_in_flight_budget() {
+        let telemetry = ScanTelemetry::new(1);
+        let (response, ()) = tokio::join!(
+            telemetry.wait_headers(FAST_HEADER_BUDGET, true, async {
+                tokio::time::sleep(Duration::from_millis(1700)).await;
+                Ok(())
+            }),
+            async {
+                tokio::time::sleep(Duration::from_millis(800)).await;
+                telemetry.note_headers(800_000, 2.5);
+            }
+        );
+        assert!(response.is_ok());
+        assert_eq!(telemetry.counters().min_header_ms, 2000);
+    }
+
     #[test]
-    fn a_shortened_phase_is_skipped_independently_of_the_other_phase() {
+    fn only_a_shortened_body_timeout_is_classified_as_an_adaptive_skip() {
         let limits = RequestLimits {
-            headers: FAST_HEADER_FLOOR,
-            body: BODY_BUDGET,
+            headers: FAST_HEADER_BUDGET,
+            body: multiplied_budget(40_000.0, 1.5),
         };
+        assert_eq!(limits.body, Duration::from_millis(60));
+        assert_eq!(multiplied_budget(8_000_000.0, 2.0), Duration::from_secs(16));
         let expired = |stage| Failure::new(Scope::Profile, stage, Cause::Timeout, "expired");
         assert_eq!(
             limits.classify(expired(Stage::GetHeaders)).cause,
-            Cause::AdaptiveLimit
-        );
-        assert_eq!(
-            limits.classify(expired(Stage::GetBody)).cause,
             Cause::Timeout
         );
         assert_eq!(
-            RequestLimits::FULL
-                .classify(expired(Stage::GetHeaders))
-                .cause,
+            limits.classify(expired(Stage::GetBody)).cause,
+            Cause::AdaptiveLimit
+        );
+        assert_eq!(
+            RequestLimits::FULL.classify(expired(Stage::GetBody)).cause,
             Cause::Timeout
         );
     }

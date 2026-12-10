@@ -8,7 +8,7 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
 add_executable(minip main.cpp Backend.cpp Backend.h Desktop.cpp Desktop.h StatusIcon.cpp StatusIcon.h ProfileTable.cpp ProfileTable.h LogModel.cpp LogModel.h)
 target_link_libraries(minip PRIVATE Qt6::Network Qt6::Quick Qt6::QuickControls2 Qt6::Widgets)
-qt_add_resources(minip "ui" PREFIX "/" FILES Main.qml ProfileView.qml Operations.qml RoutingEditor.qml AdvancedSettings.qml MeasurementColors.js ConnectionDrawer.qml LogView.qml PixelListView.qml SpeedtestPage.qml)
+qt_add_resources(minip "ui" PREFIX "/" FILES Main.qml ProfileView.qml Operations.qml RoutingEditor.qml AdvancedSettings.qml ConfirmDialog.qml MeasurementColors.js ConnectionDrawer.qml LogView.qml PixelListView.qml SpeedtestPage.qml)
 install(TARGETS minip RUNTIME DESTINATION bin)
 
 option(MINIP_FRONTEND_TESTS "Build the Qt frontend regression checks" OFF)
@@ -21,7 +21,7 @@ if(MINIP_FRONTEND_TESTS)
     target_compile_definitions(minip_frontend_test PRIVATE APP_DIR="${CMAKE_CURRENT_SOURCE_DIR}")
     target_link_libraries(minip_frontend_test PRIVATE
                           Qt6::Quick Qt6::QuickControls2 Qt6::Widgets Qt6::Test)
-    add_test(NAME minip_frontend COMMAND minip_frontend_test essentialPaths stdoutClosure backgroundWindow connectionModes connectionTests subscriptionRemoval liveRanks)
+    add_test(NAME minip_frontend COMMAND minip_frontend_test essentialPaths columnFilters stdoutClosure backgroundWindow connectionModes connectionTests subscriptionRemoval dialogConfirmation liveRanks)
     set_tests_properties(minip_frontend PROPERTIES ENVIRONMENT
         "QT_QPA_PLATFORM=offscreen;MINIP_BACKEND=${CMAKE_CURRENT_SOURCE_DIR}/tests/mock_backend.py")
 endif()

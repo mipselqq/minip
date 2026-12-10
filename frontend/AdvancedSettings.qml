@@ -2,9 +2,10 @@ import QtQuick
 import QtQuick.Controls
 import QtQuick.Layouts
 
-Dialog {
+ConfirmDialog {
     id: dialog
     title: qsTr("Advanced Settings")
+    primaryButton: applyButton
 
     property var currentSettings: ({})
     property var defaultSettings: ({})
@@ -80,6 +81,23 @@ Dialog {
         stepSize: 60
         editable: true
         Layout.fillWidth: true
+    }
+
+    component MultiplierBox: SpinBox {
+        id: multiplier
+        from: 10
+        to: 1000
+        editable: true
+        Layout.fillWidth: true
+        validator: DoubleValidator {
+            bottom: 1
+            top: 100
+            decimals: 1
+            notation: DoubleValidator.StandardNotation
+            locale: multiplier.locale.name
+        }
+        textFromValue: (value, locale) => (value / 10).toLocaleString(locale, "f", 1)
+        valueFromText: (text, locale) => Math.round(Number.fromLocaleString(locale, text) * 10)
     }
 
     component FormDivider: ToolSeparator {
@@ -188,6 +206,28 @@ Dialog {
                             Layout.alignment: Qt.AlignLeft
                             text: qsTr("Restore Routing Defaults")
                             onClicked: dialog.restore(["routing_interval_secs"], {routing_interval_secs: 3600})
+                        }
+                        FormDivider { Layout.columnSpan: 2 }
+                        Label { text: qsTr("GET headers multiplier (×)"); wrapMode: Text.Wrap }
+                        MultiplierBox {
+                            value: Math.round((dialog.draft.deadline_multipliers?.headers ?? 2) * 10)
+                            Accessible.name: qsTr("GET headers deadline multiplier")
+                            onValueModified: dialog.update("deadline_multipliers", Object.assign(
+                                {}, dialog.draft.deadline_multipliers, {headers: value / 10}))
+                        }
+                        Label { text: qsTr("Download body multiplier (×)"); wrapMode: Text.Wrap }
+                        MultiplierBox {
+                            value: Math.round((dialog.draft.deadline_multipliers?.body ?? 2) * 10)
+                            Accessible.name: qsTr("Download body deadline multiplier")
+                            onValueModified: dialog.update("deadline_multipliers", Object.assign(
+                                {}, dialog.draft.deadline_multipliers, {body: value / 10}))
+                        }
+                        Button {
+                            Layout.columnSpan: 2
+                            Layout.alignment: Qt.AlignLeft
+                            text: qsTr("Restore Deadline Defaults")
+                            onClicked: dialog.restore(["deadline_multipliers"],
+                                                       {deadline_multipliers: {headers: 2, body: 2}})
                         }
                     }
                 }
@@ -404,6 +444,7 @@ Dialog {
 
     footer: DialogButtonBox {
         Button {
+            id: applyButton
             visible: tabs.currentIndex !== 3
             text: qsTr("Apply")
             enabled: backend.ready && dialog.requestId === 0

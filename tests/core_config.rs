@@ -13,7 +13,7 @@ fn real_core_config_checks() {
     let dir = std::fs::canonicalize(dir).unwrap();
     let data = tempfile::tempdir().unwrap();
     let policy =
-        Policy::parse("default direct\n[direct]\nkeyword:sub.example\n[proxy]\nkeyword:example")
+        Policy::parse("default direct\n[direct]\nkeyword:sub.example\nip:192.0.2.1\n[proxy]\nkeyword:example\nip:192.0.2.0/24\nip:2001:db8::/32")
             .unwrap();
     for core in Core::ALL {
         let mut links = vec![

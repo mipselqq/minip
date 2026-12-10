@@ -98,6 +98,73 @@ async fn real_cores_route_traffic_and_report_process_exit() {
     }
 }
 
+#[tokio::test]
+async fn real_cores_apply_destination_ip_rules_in_order() {
+    let Some(dir) = std::env::var_os("MINIP_TEST_CORE_DIR") else {
+        return;
+    };
+    let runner = Runner::new(std::fs::canonicalize(dir).unwrap());
+    let direct = hello_server(false).await;
+    let proxy = hello_server(true).await;
+    let profile = parse_link(&format!("socks5://{proxy}")).unwrap();
+    let policy = Policy::parse(
+        "default direct\n[direct]\nip:127.0.0.1\n[proxy]\nip:127.0.0.0/8\nip:2001:db8::/32\nkeyword:route.example",
+    )
+    .unwrap();
+    for core in Core::ALL {
+        let session = runner
+            .start(
+                &profile,
+                core,
+                &policy,
+                Some("lo"),
+                minip_backend::core_log::Context {
+                    source: Source::Active,
+                    session: None,
+                    operation: None,
+                    profile: None,
+                },
+            )
+            .await
+            .unwrap();
+        let user = minip_backend::http::client(Some(session.traffic), None).unwrap();
+        assert_eq!(
+            get(&user, &format!("http://{direct}/")).await,
+            "direct",
+            "{core:?}"
+        );
+        assert_eq!(
+            get(&user, "http://127.0.0.2:8080/").await,
+            "proxy",
+            "{core:?}"
+        );
+        assert_eq!(
+            get(&user, "http://[2001:db8::1234]:8080/").await,
+            "proxy",
+            "{core:?}"
+        );
+        let sniffed = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            user.get("http://127.0.0.2:8080/")
+                .header("Host", "unmatched.example")
+                .send()
+                .await
+                .unwrap()
+                .text()
+                .await
+                .unwrap()
+        })
+        .await
+        .unwrap();
+        assert_eq!(sniffed, "proxy", "{core:?}");
+        let gateway = minip_backend::http::client(Some(session.gateway), None).unwrap();
+        assert_eq!(
+            get(&gateway, &format!("http://{direct}/")).await,
+            "proxy",
+            "{core:?}"
+        );
+    }
+}
+
 async fn get(client: &reqwest::Client, url: &str) -> String {
     tokio::time::timeout(std::time::Duration::from_secs(2), async {
         client.get(url).send().await.unwrap().text().await.unwrap()

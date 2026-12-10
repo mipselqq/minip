@@ -32,6 +32,7 @@ QString activityLabel(const QString &command)
         {"save_routing", QT_TRANSLATE_NOOP("Backend", "Save routing policy")},
         {"apply_settings", QT_TRANSLATE_NOOP("Backend", "Apply settings")},
         {"speedtest", QT_TRANSLATE_NOOP("Backend", "Speedtest")},
+        {"clear_stats", QT_TRANSLATE_NOOP("Backend", "Clear Stats")},
         {"export", QT_TRANSLATE_NOOP("Backend", "Export application state")},
         {"preview_import", QT_TRANSLATE_NOOP("Backend", "Read application archive")},
         {"import", QT_TRANSLATE_NOOP("Backend", "Replace application state")},
