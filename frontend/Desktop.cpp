@@ -90,7 +90,12 @@ Desktop::~Desktop()
 
 QString Desktop::marker() const
 {
-    return Backend::marker(m_backend.connection());
+    return Backend::connectionIndicator(m_backend.connection()).marker;
+}
+
+QString Desktop::healthProfile() const
+{
+    return Backend::connectionIndicator(m_backend.connection()).profile;
 }
 
 QString Desktop::status() const
@@ -166,7 +171,8 @@ void Desktop::updateTray()
     }
     const auto connection = m_backend.connection();
     const auto active = connection.value("active").toMap();
-    const QString name = m_profileNames.value(active.value("profile").toString());
+    const auto indicator = Backend::connectionIndicator(connection);
+    const QString name = m_profileNames.value(indicator.profile);
     QString text = active.isEmpty() ? status() : healthTip();
     const QString phase = connection.value("phase").toString();
     if (!active.isEmpty() && phase == "starting")
@@ -176,7 +182,7 @@ void Desktop::updateTray()
         text += '\n' + Backend::failureText(failure);
     const QString title = name.isEmpty() ? tr("minip") : name;
     m_tray.setToolTip(title + '\n' + text);
-    const QString current = marker();
+    const QString &current = indicator.marker;
     if (!m_iconValid || current != m_marker) {
         m_iconValid = true;
         m_marker = current;

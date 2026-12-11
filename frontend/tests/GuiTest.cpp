@@ -362,10 +362,35 @@ void GuiTest::connectionModes()
     QVERIFY(button->isEnabled());
     click(button);
     QTRY_COMPARE(phase(), "starting");
+    backend.request("test_waiting_for_network");
+    QTRY_COMPARE(desktop.marker(), "verification_failed");
+    QCOMPARE(desktop.healthTip(), "Waiting for network");
     backend.request("test_started");
-    QTRY_COMPARE(phase(), "active");
+    QTRY_COMPARE(desktop.marker(), "checking");
+    backend.request("test_verified");
+    QTRY_COMPARE(desktop.marker(), "connected");
+
+    window->hide();
+    QTRY_VERIFY(!backend.foreground());
+    backend.request("test_waiting_for_network", {{"report_failure", true}});
+    QTRY_COMPARE(desktop.marker(), "verification_failed");
+    QVERIFY(backend.connection().value("active").toMap().isEmpty());
+    window->show();
+    auto *table = window->findChild<QObject *>("table");
+    QVERIFY(table);
+    const auto row = [&](const QString &id) {
+        return qvariant_cast<QQuickItem *>(evaluate(table, QString("itemAtIndex(%1)").arg(profiles.indexOf(id))));
+    };
+    QTRY_VERIFY(row("p1") && row("p2"));
+    QTRY_COMPARE(row("p1")->property("health").toString(), "verification_failed");
+    QVERIFY(row("p1")->property("hasTint").toBool());
+    QVERIFY(evaluate(row("p1"), "Accessible.description").toString().contains("Host network unavailable"));
+    QVERIFY(row("p2")->property("health").toString().isEmpty());
+    QCOMPARE(button->property("text").toString(), "Disconnect");
     stopShortcut();
     QTRY_COMPARE(phase(), "disconnected");
+    QVERIFY(desktop.marker().isEmpty());
+    QTRY_VERIFY(row("p1")->property("health").toString().isEmpty());
 }
 
 void GuiTest::essentialPaths()

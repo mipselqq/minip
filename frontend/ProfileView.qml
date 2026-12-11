@@ -612,16 +612,8 @@ Item {
                     required property bool missing
                     required property var rateValue
                     required property var headersValue
-                    readonly property bool activeProfile: !groupHeader && !!backend.connection.active
-                                                          && backend.connection.active.profile === profileId
-                    readonly property string health: {
-                        if (!activeProfile) return ""
-                        const state = desktop.marker
-                        if (state === "verification_failed"
-                                && backend.connection.active.health?.failure?.scope !== "profile")
-                            return "unavailable"
-                        return state
-                    }
+                    readonly property bool showsHealth: !groupHeader && desktop.healthProfile === profileId
+                    readonly property string health: showsHealth ? desktop.marker : ""
                     readonly property bool hasTint: health === "checking" || health === "connected"
                                                     || health === "verification_failed"
                     readonly property bool keyboardFocus: !groupHeader && table.activeFocus
@@ -634,7 +626,7 @@ Item {
                         : highlighted ? Colors.selectionSurface(stripe, palette.highlight)
                         : groupHeader ? palette.window
                         : hovered ? Colors.blend(stripe, palette.highlight, 0.10) : stripe
-                    readonly property string healthDescription: activeProfile ? desktop.healthTip : ""
+                    readonly property string healthDescription: showsHealth ? desktop.healthTip : ""
                     readonly property string missingDescription: missing ? qsTr("Missing from subscription") : ""
                     objectName: "profileRow"
                     width: table.contentWidth

@@ -59,7 +59,7 @@ hold_start = False
 def activate():
     intent = conn["intent"]
     modes = intent["modes"]
-    conn.update(phase="active", active=dict(profile=intent["selected"], core="sing_box", session=1,
+    conn.update(phase="active", failure=None, active=dict(profile=intent["selected"], core="sing_box", session=1,
                 routing=state["routing"], modes=modes, proxy="127.0.0.1:10808" if modes["proxy"] else None,
                 checking=True, health=dict(state="checking"), rx=4, tx=6))
 
@@ -67,7 +67,7 @@ def activate():
 def disconnect():
     conn["intent"]["requested"] = False
     conn.pop("active", None)
-    conn.update(phase="disconnected")
+    conn.update(phase="disconnected", failure=None)
 
 
 def core_entry(sequence, severity, message, source="active", instance="0a1b2c3d-test"):
@@ -167,6 +167,14 @@ for line in sys.stdin:
         assert conn["intent"]["requested"]
         conn.pop("active", None)
         conn.update(phase="recovering")
+        event("connection", connection=conn)
+        reply(msg)
+    elif cmd == "test_waiting_for_network":
+        assert conn["intent"]["requested"]
+        conn.pop("active", None)
+        failure = dict(scope="network", stage="setup", cause="host_network_unavailable",
+                       message="host network path is unavailable")
+        conn.update(phase="waiting_for_network", failure=failure if msg.get("report_failure") else None)
         event("connection", connection=conn)
         reply(msg)
     elif cmd == "test_restore_modes":

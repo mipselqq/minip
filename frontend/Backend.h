@@ -56,7 +56,11 @@ public:
     void start();
     static QString statusText(const QVariantMap &connection);
     static QString failureText(const QVariantMap &failure);
-    static QString marker(const QVariantMap &connection);
+    struct ConnectionIndicator {
+        QString profile;
+        QString marker;
+    };
+    static ConnectionIndicator connectionIndicator(const QVariantMap &connection);
 
 signals:
     void readyChanged();

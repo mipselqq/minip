@@ -650,17 +650,20 @@ QString Backend::statusText(const QVariantMap &connection)
     return tr("Checking");
 }
 
-QString Backend::marker(const QVariantMap &connection)
+Backend::ConnectionIndicator Backend::connectionIndicator(const QVariantMap &connection)
 {
     const auto active = connection.value("active").toMap();
-    if (active.isEmpty())
+    if (active.isEmpty()) {
+        if (connection.value("phase").toString() == "waiting_for_network")
+            return {connection.value("intent").toMap().value("selected").toString(), "verification_failed"};
         return {};
+    }
     const auto health = active.value("health").toMap();
-    const QString state = health.value("state").toString();
+    QString state = health.value("state").toString();
     if (state == "verification_failed") {
         const QString scope = health.value("failure").toMap().value("scope").toString();
         if (scope == "client" || scope == "network" || scope == "service")
-            return "unavailable";
+            state = "unavailable";
     }
-    return state;
+    return {active.value("profile").toString(), state};
 }

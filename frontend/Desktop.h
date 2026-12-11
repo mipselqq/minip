@@ -11,6 +11,7 @@ class Desktop final : public QObject
     Q_OBJECT
     Q_PROPERTY(bool trayAvailable READ trayAvailable CONSTANT)
     Q_PROPERTY(QString marker READ marker NOTIFY statusChanged)
+    Q_PROPERTY(QString healthProfile READ healthProfile NOTIFY statusChanged)
     Q_PROPERTY(QString status READ status NOTIFY statusChanged)
     Q_PROPERTY(QString healthTip READ healthTip NOTIFY statusChanged)
     Q_PROPERTY(QVariantList policies READ policies NOTIFY policiesChanged)
@@ -22,6 +23,7 @@ public:
 
     bool trayAvailable() const { return m_trayAvailable; }
     QString marker() const;
+    QString healthProfile() const;
     QString status() const;
     QString healthTip() const;
     QVariantList policies() const;
