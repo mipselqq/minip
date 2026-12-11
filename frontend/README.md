@@ -56,3 +56,19 @@ build/frontend/minip_frontend_test benchmark
 ```
 
 Full desktop PolicyKit authorization and live theme-change inspection remain to be verified on an installed build. The protocol provides the running core ID and the next-start adapter explanation. The UI presents both when they differ.
+
+### Interactive resizing on KDE Wayland
+
+On KWin 6.8.4 with Qt 6.12.1, the main window could swap at 144 Hz while showing a new size only every third refresh. Qt Wayland sent an immediate expose for the resize, Qt Quick rendered a queued update at the same size, and the next configure could trigger another synchronous render. The frontend now delivers the latest resize expose on the next window update. Initial exposure, hiding and same-size synchronization still run immediately.
+
+The measurements below used a Ryzen 7 8845HS with Radeon 780M Graphics, a 3440 × 1440 display at 144 Hz and a 2560 × 1600 panel at 120 Hz with 150% scaling. Three-second corner drags used 400 Hz pointer input through KWin and a release build with the real backend, 964 saved profiles, grouped rows and the filter fields open. Reconnect and automatic refresh were disabled in the isolated copy.
+
+| Drag | New sizes/s | Median interval | 95th percentile | Refreshes without a new size |
+|---|---:|---:|---:|---:|
+| 144 Hz, filtered, top left, before | 48.3 | 20.83 ms | 20.84 ms | 287 |
+| 144 Hz, filtered, top left, after | 144.0 | 6.94 ms | 6.95 ms | 0 |
+| 144 Hz, filtered, bottom right, after | 143.7 | 6.95 ms | 6.95 ms | 0 |
+| 144 Hz, unfiltered, bottom right, after | 143.0 | 6.94 ms | 6.95 ms | 2 |
+| 120 Hz, filtered, bottom right, after | 116.0 | 8.33 ms | 8.34 ms | 12 |
+
+For each frame, match the size at Qt Quick synchronization to Wayland `wp_presentation` feedback for that commit. Count only changes from the preceding presented size. Estimate skipped refreshes from the intervals between changes and cross-check against KWin's `frameGeometryChanged` signal during interactive resize. Counting `frameSwapped` alone misses repeated sizes.

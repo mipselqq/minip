@@ -12,9 +12,11 @@
 #include <QQmlApplicationEngine>
 #include <QQmlContext>
 #include <QQuickStyle>
+#include <QQuickWindow>
 #include <QStandardPaths>
 #include <QThread>
 #include <QTimer>
+#include <memory>
 
 static constexpr int activationTimeoutMs = 5000;
 static constexpr int maxActivationBytes = 4096;
@@ -88,6 +90,49 @@ static void receiveActivations(QLocalServer &server, Desktop &desktop, const Bac
     accept();
 }
 
+// Qt Wayland exposes the window synchronously for each new size. Qt Quick
+// then also renders the queued update, and the next configure can force a
+// further swap to finish that frame. Deliver just the latest resize expose
+// at the compositor-paced update, retaining Qt Quick's synchronous render.
+class WaylandResizeFilter final : public QObject
+{
+    QSize exposedSize;
+    std::unique_ptr<QEvent> pendingExpose;
+
+    bool eventFilter(QObject *target, QEvent *event) override
+    {
+        auto *window = static_cast<QQuickWindow *>(target);
+        switch (event->type()) {
+        case QEvent::Hide:
+            exposedSize = {};
+            pendingExpose.reset();
+            break;
+        case QEvent::Expose: {
+            const QSize size = window->isExposed() ? window->size() : QSize();
+            const bool resized = !exposedSize.isEmpty() && !size.isEmpty() && size != exposedSize;
+            exposedSize = size;
+            // First exposure, obscuring and same-size frame barriers must run immediately.
+            if (!resized) {
+                pendingExpose.reset();
+                break;
+            }
+            pendingExpose.reset(event->clone());
+            window->requestUpdate();
+            return true;
+        }
+        case QEvent::UpdateRequest:
+            if (auto expose = std::move(pendingExpose)) {
+                QCoreApplication::sendEvent(window, expose.get());
+                return true;
+            }
+            break;
+        default:
+            break;
+        }
+        return false;
+    }
+};
+
 static int runApplication(QApplication &app, QLocalServer &activation, bool &restartRequested)
 {
     Backend backend;
@@ -122,6 +167,11 @@ static int runApplication(QApplication &app, QLocalServer &activation, bool &res
     engine.load(QUrl("qrc:/Main.qml"));
     if (engine.rootObjects().isEmpty())
         return 1;
+    WaylandResizeFilter resizeFilter;
+    if (QGuiApplication::platformName().startsWith("wayland")) {
+        if (auto *window = qobject_cast<QQuickWindow *>(engine.rootObjects().first()))
+            window->installEventFilter(&resizeFilter);
+    }
     receiveActivations(activation, desktop, backend);
     backend.start();
     return app.exec();
