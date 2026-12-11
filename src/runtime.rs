@@ -667,11 +667,11 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg_attr(not(test_cores), ignore = "requires MINIP_TEST_CORE_DIR")]
     async fn shared_test_cores_route_concurrent_gets_to_the_selected_outbounds() {
-        let Some(dir) = std::env::var_os("MINIP_TEST_CORE_DIR") else {
-            return;
-        };
+        let dir = std::env::var_os("MINIP_TEST_CORE_DIR").expect("set MINIP_TEST_CORE_DIR");
         let runner = Runner::new(std::fs::canonicalize(dir).unwrap());
+        let network = crate::platform::snapshot().await;
         for core in Core::ALL {
             let (left, left_upstream) = probe_upstream(b'a').await;
             let (right, right_upstream) = probe_upstream(b'b').await;
@@ -682,7 +682,7 @@ mod tests {
                 .start_probes(
                     core,
                     &[&left, &right],
-                    None,
+                    network.interface.as_deref(),
                     core_log::Context {
                         source: Source::Test,
                         session: None,

@@ -13,6 +13,8 @@ use tokio::{
     sync::watch,
 };
 
+pub(crate) const LOOPBACK_INTERFACE: &str = "lo";
+
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
 pub struct Network {
     pub key: String,
@@ -36,7 +38,7 @@ pub async fn snapshot() -> Network {
     let route = v4.iter().chain(&v6).find(|route| {
         route["dev"]
             .as_str()
-            .is_some_and(|dev| dev != "lo" && !dev.starts_with("miniptun"))
+            .is_some_and(|dev| dev != LOOPBACK_INTERFACE && !dev.starts_with("miniptun"))
             && !route["flags"]
                 .as_array()
                 .is_some_and(|flags| flags.iter().any(|flag| flag == "linkdown"))

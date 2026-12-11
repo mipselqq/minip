@@ -17,16 +17,14 @@ ApplicationWindow {
     readonly property var pendingIntent: backend.connection.pending_intent || ({})
     readonly property var modes: pendingIntent.modes || intent.modes || ({})
     readonly property var active: backend.connection.active || ({})
-    readonly property bool canConnect: backend.ready && (!!modes.proxy || !!modes.tun)
-    readonly property bool canDisconnect: !!intent.requested || !!pendingIntent.requested || !!active.profile
+    readonly property bool canConnect: backend.ready && !!backend.connection.can_connect
+    readonly property bool canDisconnect: !!backend.connection.can_disconnect
     readonly property string enableModeHint: qsTr("Enable Proxy or TUN before connecting.")
     property var modeRequests: ({})
     readonly property var settings: acceptedSettings || backend.state.settings || ({})
-    readonly property bool canScan: backend.ready && (!!backend.capabilities.speedtest || backend.state.ranks !== undefined)
+    readonly property bool canScan: backend.ready && !!backend.capabilities.speedtest
     property var acceptedSettings: null
     property var pendingSettings: null
-    property var settingsDefaults: null
-    property int defaultsRequest: 0
     readonly property string selectedProfile: profiles.currentId || intent.selected || ""
     property bool loadedUi: false
     property int uiSaveRequest: 0
@@ -158,10 +156,11 @@ ApplicationWindow {
 
     function paste(group) {
         if (!backend.ready) return
+        clipboardDialog.cancelPreview()
         const text = backend.clipboard()
         if (!text.trim()) return
         if (!group) {
-            importClipboard(text)
+            clipboardDialog.inspect(text)
             return
         }
         const item = currentGroup(group)
@@ -170,15 +169,6 @@ ApplicationWindow {
             return
         }
         backend.request("paste", {group: group, text: text})
-    }
-
-    function importClipboard(text) {
-        if (!text.trim()) return
-        const lines = text.split("\n").map(line => line.trim()).filter(line => line.length > 0)
-        if (lines.length === 1 && /^https?:\/\/[^\s]+$/i.test(lines[0]))
-            subscriptionDialog.edit("", lines[0])
-        else
-            clipboardDialog.edit(text, lines.every(line => /^https?:\/\/[^\s]+$/i.test(line)) ? lines : [])
     }
 
     function share(group, kind) {
@@ -192,9 +182,6 @@ ApplicationWindow {
     }
 
     function editSettings() {
-        if (backend.capabilities.defaults || backend.state.ranks !== undefined)
-            defaultsRequest = backend.request("defaults")
-        advanced.happAgent = backend.happAgent()
         advanced.edit()
     }
 
@@ -310,11 +297,6 @@ ApplicationWindow {
                 window.pendingSettings = null
                 window.settingsRequest = 0
             }
-            if (id === window.defaultsRequest) {
-                window.defaultsRequest = 0
-                if (ok) window.settingsDefaults = data
-                return
-            }
             if (command === "session_traffic" || command === "subscribe_core_logs") return
             if (clipboardDialog.handleReply(id, command, ok, data, failure)) return
             operations.cancelReply(id, ok)
@@ -348,7 +330,7 @@ ApplicationWindow {
                 return
             }
             if (advanced.acceptsReply(id)) {
-                advanced.handleReply(id, ok, failure)
+                advanced.handleReply(id, ok, data, failure)
                 return
             }
             if (!ok) {
@@ -805,6 +787,7 @@ ApplicationWindow {
         standardButtons: Dialog.Ok | Dialog.Cancel
         confirmOnEnter: backend.ready && groupName.text.trim() !== ""
         function edit() {
+            clipboardDialog.cancelPreview()
             groupName.clear()
             open()
             groupName.forceActiveFocus()
@@ -823,6 +806,7 @@ ApplicationWindow {
         standardButtons: Dialog.Ok | Dialog.Cancel
         confirmOnEnter: backend.ready && url.text.trim() !== ""
         function edit(id, initial) {
+            clipboardDialog.cancelPreview()
             group = id
             url.text = initial || ""
             open()
@@ -855,73 +839,82 @@ ApplicationWindow {
         primaryButton: clipboardImportButton
         property int request: 0
         property string importedText: ""
-        property string target: ""
-        property var urls: []
+        property int preview: 0
+        property int subscriptions: 0
         property string detail: ""
 
-        function edit(text, standaloneUrls) {
+        function cancelPreview() {
+            if (!preview) return
+            preview = 0
+            importedText = ""
+        }
+
+        function inspect(text) {
+            preview = backend.request("inspect_paste", {text: text})
+            importedText = preview ? text : ""
+        }
+
+        function edit(text, count) {
+            cancelPreview()
             importedText = text
-            urls = standaloneUrls
-            target = ""
+            subscriptions = count
             detail = ""
             importGroupName.text = qsTr("Imported profiles")
             open()
-            if (!urls.length) importGroupName.forceActiveFocus()
+            if (!count) importGroupName.forceActiveFocus()
         }
 
         function submit() {
-            if (urls.length) {
-                for (const address of urls)
-                    backend.request("add_subscription", {url: address})
-                close()
-            } else if (target) {
-                request = backend.request("paste", {group: target, text: importedText})
-            } else if (importGroupName.text.trim()) {
-                request = backend.request("create_group", {name: importGroupName.text.trim()})
-            }
+            if (request) return
+            const payload = {text: importedText}
+            if (!subscriptions) payload.name = importGroupName.text.trim()
+            request = backend.request("import_text", payload)
         }
 
         function handleReply(id, command, ok, data, failure) {
-            if (!request || request !== id) return false
-            request = 0
-            if (!ok) {
-                detail = desktop.explain(failure) || qsTr("Import failed")
+            if (command === "inspect_paste") {
+                if (preview !== id) return true
+                preview = 0
+                const text = importedText
+                importedText = ""
+                if (!ok) window.problem = desktop.explain(failure)
+                else if (data.subscriptions === 1) subscriptionDialog.edit("", text.trim())
+                else edit(text, data.subscriptions)
                 return true
             }
-            if (command === "create_group") {
-                target = data.group
-                submit()
-            } else {
+            if (!request || request !== id) return false
+            request = 0
+            if (ok) {
                 operations.acknowledged(command, data)
                 close()
+            } else {
+                detail = desktop.explain(failure) || qsTr("Import failed")
             }
             return true
         }
 
         function unavailable(message) {
-            if (!request) return
+            preview = 0
+            if (!visible) importedText = ""
             request = 0
             detail = message
         }
 
-        onClosed: {
-            importedText = ""
-            urls = []
-        }
+        onClosed: importedText = ""
 
         contentItem: ColumnLayout {
             Label {
                 Layout.fillWidth: true
                 wrapMode: Text.Wrap
-                text: clipboardDialog.urls.length
-                    ? qsTr("Add %1 subscriptions as separate groups?").arg(clipboardDialog.urls.length)
+                text: clipboardDialog.subscriptions
+                    ? qsTr("Add %1 subscriptions as separate groups?").arg(clipboardDialog.subscriptions)
                     : qsTr("Import the clipboard into a new manual group.")
             }
             TextField {
                 id: importGroupName
                 Layout.fillWidth: true
-                visible: !clipboardDialog.urls.length
-                enabled: !clipboardDialog.request && !clipboardDialog.target
+                visible: !clipboardDialog.subscriptions
+                enabled: !clipboardDialog.request
                 placeholderText: qsTr("Group name")
             }
             Label {
@@ -938,7 +931,7 @@ ApplicationWindow {
                 id: clipboardImportButton
                 text: qsTr("Import")
                 enabled: backend.ready && !clipboardDialog.request
-                         && (clipboardDialog.urls.length > 0 || importGroupName.text.trim() !== "")
+                         && (clipboardDialog.subscriptions > 0 || importGroupName.text.trim() !== "")
                 DialogButtonBox.buttonRole: DialogButtonBox.ActionRole
                 onClicked: clipboardDialog.submit()
             }
@@ -1136,7 +1129,6 @@ ApplicationWindow {
         width: Math.min(780, window.width - 32)
         height: Math.min(660, window.height - 32)
         currentSettings: window.settings
-        defaultSettings: window.settingsDefaults || backend.state.settings_defaults || ({})
         onApply: update => { advanced.requestId = window.applySettings(update) }
         onOpenArchive: function(save) {
             advanced.close()

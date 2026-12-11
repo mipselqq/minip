@@ -2,7 +2,6 @@
 
 #include <QApplication>
 #include <QClipboard>
-#include <QDateTime>
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QMap>
@@ -13,8 +12,7 @@
 #include <unistd.h>
 #include <utility>
 
-namespace {
-QString activityLabel(const QString &command)
+QString Backend::activityLabel(const QString &command) const
 {
     static const QHash<QString, const char *> labels {
         {"connect", QT_TRANSLATE_NOOP("Backend", "Connect")},
@@ -40,10 +38,11 @@ QString activityLabel(const QString &command)
         {"import", QT_TRANSLATE_NOOP("Backend", "Replace application state")},
         {"cancel", QT_TRANSLATE_NOOP("Backend", "Cancel operation")}
     };
-    const char *label = labels.value(command, nullptr);
+    const char *label = labels.value(command == "import_text" ? "paste" : command, nullptr);
     return label ? QCoreApplication::translate("Backend", label) : QString();
 }
 
+namespace {
 QString operationPhase(const QString &phase)
 {
     static const QHash<QString, const char *> phases {
@@ -135,7 +134,19 @@ int Backend::request(const QString &command, const QVariantMap &fields)
     m_requests.insert(id, command);
     if (command == "apply_routing")
         m_requestedRoutes.insert(id, fields.value("route").toString());
-    m_process.write(QJsonDocument(message).toJson(QJsonDocument::Compact) + '\n');
+    const auto line = QJsonDocument(message).toJson(QJsonDocument::Compact) + '\n';
+    if (line.size() <= m_maxRequestBytes) {
+        m_process.write(line);
+    } else {
+        // Callers record the request id before receiving a reply.
+        QTimer::singleShot(0, this, [this, id] {
+            if (!m_requests.contains(id))
+                return;
+            const QJsonObject failure{{"scope", "operation"}, {"stage", "validation"},
+                                      {"cause", "invalid_input"}, {"message", tr("Request exceeds the size limit.")}};
+            handle({{"reply", id}, {"ok", false}, {"failure", failure}});
+        });
+    }
     return id;
 }
 
@@ -228,21 +239,6 @@ void Backend::copy(const QString &text)
 QString Backend::clipboard() const
 {
     return QApplication::clipboard()->text();
-}
-
-QString Backend::happAgent() const
-{
-    const QString advertised = m_state.value("happ_user_agent").toString();
-    if (!advertised.isEmpty())
-        return advertised;
-    const auto identity = m_state.value("settings").toMap().value("identity").toMap();
-    if (identity.value("preset").toString() == "happ_linux")
-        return m_state.value("user_agent").toString();
-
-    // Protocol 1 returns the effective identity, which can be a custom value.
-    const int day = QDateTime::currentDateTimeUtc().addSecs(3 * 3600).date().day();
-    return day % 2 ? QStringLiteral("Happ/4.8.3/Linux/2611171047514")
-                   : QStringLiteral("Happ/4.8.3/Linux/2611171047614");
 }
 
 QString Backend::localPath(const QUrl &url) const
@@ -347,14 +343,23 @@ void Backend::handle(const QJsonObject &message)
 {
     const QString name = message.value("event").toString();
     if (!m_ready) {
-        if (name != "hello" || message.value("protocol").toInt() != 1) {
-            loseBackend(tr("The VPN backend uses an incompatible protocol."));
+        m_maxRequestBytes = message.value("max_request_bytes").toInteger();
+        const auto catalog = message.value("catalog").toObject();
+        if (name != "hello" || message.value("protocol").toInt() != 1 || m_maxRequestBytes <= 0
+            || catalog.value("cores").toArray().isEmpty() || catalog.value("routes").toArray().isEmpty()
+            || !catalog.value("new_route_text").isString() || !catalog.value("routing_help").isString()) {
+            loseBackend(tr("The VPN backend is incompatible. Install matching versions of minip and its backend."));
             m_process.kill();
             return;
         }
         m_deadline.stop();
         m_ready = true;
-        m_proxy = message.value("proxy").toString();
+        m_catalog = catalog.toVariantMap();
+        const auto cores = m_catalog.value("cores").toList();
+        for (const auto &item : cores) {
+            const auto core = item.toMap();
+            m_coreNames.insert(core.value("value").toString(), core.value("name").toString());
+        }
         const auto capabilities = message.value("capabilities");
         m_capabilities = capabilities.toObject().toVariantMap();
         for (const auto &capability : capabilities.toArray()) {
@@ -529,10 +534,7 @@ bool Backend::logRejections(const QJsonObject &data)
 
 QString Backend::proxy() const
 {
-    const auto active = m_connection.value("active").toMap();
-    if (active.contains("proxy"))
-        return active.value("proxy").toString();
-    return active.value("mode").toString() == "proxy" ? m_proxy : QString();
+    return m_connection.value("active").toMap().value("proxy").toString();
 }
 
 void Backend::setConnection(const QVariantMap &connection)
@@ -560,7 +562,6 @@ void Backend::loseBackend(const QString &message)
     m_lost = true;
     m_coreLogsEnabled = false;
     m_ready = false;
-    m_proxy.clear();
     m_capabilities.clear();
     m_requests.clear();
     m_requestedRoutes.clear();
@@ -640,35 +641,20 @@ QString Backend::statusText(const QVariantMap &connection)
         return tr("Waiting for network");
     if (active.isEmpty())
         return tr("Disconnected");
-    const QString state = health.value("state").toString();
+    const auto state = connectionIndicator(connection).marker;
     if (state == "connected")
         return tr("Connected");
-    if (state == "verification_failed") {
-        const auto checkFailure = health.value("failure").toMap();
-        const QString scope = checkFailure.value("scope").toString();
-        if (scope == "client" || scope == "network" || scope == "service") {
-            const QString detail = failureText(checkFailure);
-            return detail.isEmpty() ? tr("Verification unavailable") : detail;
-        }
-        return tr("Verification failed");
+    if (state == "unavailable") {
+        const auto detail = failureText(health.value("failure").toMap());
+        return detail.isEmpty() ? tr("Verification unavailable") : detail;
     }
+    if (state == "verification_failed")
+        return tr("Verification failed");
     return tr("Checking");
 }
 
 Backend::ConnectionIndicator Backend::connectionIndicator(const QVariantMap &connection)
 {
-    const auto active = connection.value("active").toMap();
-    if (active.isEmpty()) {
-        if (connection.value("phase").toString() == "waiting_for_network")
-            return {connection.value("intent").toMap().value("selected").toString(), "verification_failed"};
-        return {};
-    }
-    const auto health = active.value("health").toMap();
-    QString state = health.value("state").toString();
-    if (state == "verification_failed") {
-        const QString scope = health.value("failure").toMap().value("scope").toString();
-        if (scope == "client" || scope == "network" || scope == "service")
-            state = "unavailable";
-    }
-    return {active.value("profile").toString(), state};
+    const auto indicator = connection.value("indicator").toMap();
+    return {indicator.value("profile").toString(), indicator.value("state").toString()};
 }

@@ -1,5 +1,5 @@
 use crate::{
-    adapter::{Core, native_profile, select},
+    adapter::{Core, native_profile, provider, select},
     redaction,
     xray_pool::Pool,
 };
@@ -73,14 +73,14 @@ impl Profile {
 
     pub(crate) fn measurement_revision(&self, background_balancing: bool) -> String {
         let revision = self.revision();
-        if self.is_xray_pool() {
+        if self.supports_background_balancing() {
             digest(format!("xray-pool/{background_balancing}/{revision}").as_bytes())
         } else {
             revision
         }
     }
 
-    pub(crate) fn is_xray_pool(&self) -> bool {
+    pub(crate) fn supports_background_balancing(&self) -> bool {
         matches!(&self.config, Configuration::XrayPool(_))
     }
 
@@ -88,20 +88,10 @@ impl Profile {
     pub fn source_identity(&self) -> Option<String> {
         let endpoint = match &self.config {
             Configuration::Share(share) => (&share.host[..], u64::from(share.port)),
-            Configuration::Native {
-                core: Core::Xray,
-                outbound,
-            } => xray_endpoint(outbound)?,
-            Configuration::Native { core, outbound } => (
-                outbound["server"].as_str()?,
-                outbound[if *core == Core::Mihomo {
-                    "port"
-                } else {
-                    "server_port"
-                }]
-                .as_u64()?,
-            ),
-            Configuration::XrayPool(pool) => xray_endpoint(pool.fallback_outbound()?)?,
+            Configuration::Native { core, outbound } => provider::endpoint(*core, outbound)?,
+            Configuration::XrayPool(pool) => {
+                provider::endpoint(Core::Xray, pool.fallback_outbound()?)?
+            }
         };
         let key = (
             &self.name,
@@ -205,13 +195,6 @@ fn vmess_url_key(option: &str) -> Option<&str> {
     })
 }
 
-fn xray_endpoint(outbound: &Value) -> Option<(&str, u64)> {
-    let settings = &outbound["settings"];
-    [&settings["vnext"][0], &settings["servers"][0], settings]
-        .into_iter()
-        .find_map(|server| Some((server["address"].as_str()?, server["port"].as_u64()?)))
-}
-
 pub fn digest(value: &[u8]) -> String {
     format!("{:x}", Sha256::digest(value))
 }
@@ -232,9 +215,14 @@ pub struct Import {
 }
 
 impl Import {
-    fn push(&mut self, entry: usize, input: Option<&str>, profile: Result<Profile, &'static str>) {
+    pub(crate) fn push(
+        &mut self,
+        entry: usize,
+        input: Option<&str>,
+        profile: Result<Profile, &'static str>,
+    ) {
         let reason = match &profile {
-            Ok(profile) => select(profile, Core::Xray).err(),
+            Ok(profile) => select(profile, Core::default()).err(),
             Err(reason) => Some((*reason).to_owned()),
         };
         if let Some(reason) = reason {
@@ -272,6 +260,26 @@ pub fn decode_base64(input: &str) -> Option<Vec<u8>> {
     .find_map(|engine| engine.decode(&compact).ok())
 }
 
+pub(crate) fn parse_document(input: &str) -> Option<Import> {
+    let input = input.trim().trim_start_matches('\u{feff}').trim_start();
+    // Let YAML decode mapping keys, including quoted and escaped spellings.
+    // A standalone URL ending in a colon can itself be a valid YAML mapping.
+    let value: Value = if input.starts_with(['[', '{']) {
+        serde_json::from_str(input)
+            .or_else(|_| serde_yaml::from_str(input))
+            .ok()?
+    } else {
+        let mapping: Value = serde_yaml::from_str(input).ok()?;
+        if mapping.get("proxies").is_none() && mapping.get("outbounds").is_none() {
+            return None;
+        }
+        mapping
+    };
+    let mut result = Import::default();
+    provider::parse_structured(value, &mut result);
+    Some(result)
+}
+
 pub fn parse(input: &[u8]) -> Import {
     let Ok(input) = std::str::from_utf8(input) else {
         return Import::default();
@@ -283,19 +291,10 @@ pub fn parse(input: &[u8]) -> Import {
         .and_then(|input| String::from_utf8(input).ok());
     let input = decoded.as_deref().unwrap_or(input).trim();
     let mut result = Import::default();
-    let structured = if input.starts_with(['[', '{']) {
-        serde_json::from_str(input).ok()
-    } else if input
-        .lines()
-        .any(|line| line.trim_start().starts_with("proxies:"))
-    {
-        serde_yaml::from_str(input).ok()
-    } else {
-        None
-    };
-    if let Some(value) = structured {
-        parse_structured(value, &mut result);
-    } else if input.contains("://") && !input.starts_with('<') {
+    if let Some(document) = parse_document(input) {
+        return document;
+    }
+    if input.contains("://") && !input.starts_with('<') {
         result.recognized = true;
         for (index, entry) in input
             .lines()
@@ -307,87 +306,6 @@ pub fn parse(input: &[u8]) -> Import {
         }
     }
     result
-}
-
-fn parse_structured(value: Value, result: &mut Import) {
-    if let Some(entries) = value["proxies"].as_array() {
-        result.recognized = true;
-        for (index, outbound) in entries.iter().enumerate() {
-            result.push(
-                index + 1,
-                None,
-                native(Core::Mihomo, outbound.clone(), outbound["name"].as_str()),
-            );
-        }
-        return;
-    }
-    let entries = match value {
-        Value::Array(entries) => entries,
-        value if value["outbounds"].is_array() => vec![value],
-        _ => return,
-    };
-    result.recognized = true;
-    for (index, row) in entries.into_iter().enumerate() {
-        match row {
-            Value::String(link) => result.push(index + 1, Some(&link), parse_link(&link)),
-            row => result.push(index + 1, None, native_row(row)),
-        }
-    }
-}
-
-fn native_row(row: Value) -> Result<Profile, &'static str> {
-    let outbounds = row["outbounds"]
-        .as_array()
-        .ok_or("expected an outbound configuration")?;
-    let core = if outbounds.iter().any(|o| o["protocol"].is_string()) {
-        Core::Xray
-    } else {
-        Core::SingBox
-    };
-    let mut candidates = outbounds.iter().filter(|outbound| {
-        let kind = outbound["protocol"].as_str().or(outbound["type"].as_str());
-        !matches!(
-            kind,
-            Some("freedom" | "direct" | "blackhole" | "block" | "dns")
-        )
-    });
-    let outbound = candidates.next().ok_or("no server outbound")?;
-    if candidates.next().is_some() || !row["routing"]["balancers"].is_null() {
-        if core == Core::Xray {
-            let pool = Pool::from_provider(&row, outbounds)?;
-            return Ok(Profile {
-                name: row["remarks"]
-                    .as_str()
-                    .or(row["name"].as_str())
-                    .unwrap_or("Xray server pool")
-                    .to_owned(),
-                original_link: None,
-                config: Configuration::XrayPool(pool),
-            });
-        }
-        return Err(
-            "multiple dependent outbounds or routing balancers require a provider configuration graph",
-        );
-    }
-    native(
-        core,
-        outbound.clone(),
-        row["remarks"].as_str().or(row["name"].as_str()),
-    )
-}
-
-fn native(core: Core, outbound: Value, name: Option<&str>) -> Result<Profile, &'static str> {
-    if !outbound.is_object() {
-        return Err("expected a server object");
-    }
-    Ok(Profile {
-        original_link: None,
-        name: name
-            .or(outbound["tag"].as_str())
-            .unwrap_or("Imported server")
-            .to_owned(),
-        config: Configuration::Native { core, outbound },
-    })
 }
 
 fn decoded(input: &str) -> Result<String, &'static str> {

@@ -24,10 +24,9 @@ use tokio_rustls::{
 };
 
 #[tokio::test]
+#[cfg_attr(not(test_cores), ignore = "requires MINIP_TEST_CORE_DIR")]
 async fn routing_changes_keep_open_streams_when_the_core_supports_live_reload() {
-    let Some(cores) = std::env::var_os("MINIP_TEST_CORE_DIR") else {
-        return;
-    };
+    let cores = std::env::var_os("MINIP_TEST_CORE_DIR").expect("set MINIP_TEST_CORE_DIR");
     let cores = std::fs::canonicalize(cores).unwrap();
     let target = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let destination = target.local_addr().unwrap();
@@ -94,14 +93,13 @@ async fn routing_changes_keep_open_streams_when_the_core_supports_live_reload() 
             assert_eq!(result["data"]["session"], *session);
             assert_eq!(echo_reply(&mut original).await, b'd');
             let diagnostics = wire.command(json!({"command":"session_traffic"})).await;
+            let rows = diagnostics["connections"].as_array().unwrap();
+            assert!(rows.len() >= 2, "expected the original and new streams");
             assert!(
-                diagnostics["connections"]
-                    .as_array()
-                    .unwrap()
-                    .iter()
-                    .all(|row| row["route"].is_null())
+                rows.iter()
+                    .all(|row| row.get("route") == Some(&Value::Null))
             );
-            assert!(diagnostics["proxy"]["rx"].is_null());
+            assert_eq!(diagnostics["proxy"].get("rx"), Some(&Value::Null));
         }
 
         let route = wire
@@ -131,7 +129,7 @@ async fn routing_changes_keep_open_streams_when_the_core_supports_live_reload() 
             }))
             .await["route"]
             .clone();
-        let result = apply_route(&mut wire, invalid).await;
+        let result = apply_route(&mut wire, invalid.clone()).await;
         assert_eq!(result["phase"], "failed", "{core}: {result}");
         assert_eq!(
             wire.command(json!({"command":"snapshot"})).await["routing"],
@@ -216,13 +214,9 @@ async fn routing_changes_keep_open_streams_when_the_core_supports_live_reload() 
         assert_eq!(current["routing"], "proxy_all");
         assert_eq!(current["connection"]["active"]["routing"], "proxy_all");
         assert_eq!(current["connection"]["intent"], *intent);
-        assert!(
-            current["rules"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .all(|rule| rule["id"] != route)
-        );
+        let rules = current["rules"].as_array().unwrap();
+        assert_eq!(rules.len(), 1);
+        assert_eq!(rules[0]["id"], invalid);
         assert_eq!(
             echo_reply(&mut open_echo(proxy, destination).await).await,
             b'p'
@@ -288,10 +282,9 @@ async fn routing_profiles_require_unique_names_and_can_be_deleted() {
 }
 
 #[tokio::test]
+#[cfg_attr(not(test_cores), ignore = "requires MINIP_TEST_CORE_DIR")]
 async fn switch_profiles_and_preferred_core_with_the_applied_routing_policy() {
-    let Some(cores) = std::env::var_os("MINIP_TEST_CORE_DIR") else {
-        return;
-    };
+    let cores = std::env::var_os("MINIP_TEST_CORE_DIR").expect("set MINIP_TEST_CORE_DIR");
     let cores = std::fs::canonicalize(cores).unwrap();
     let temp = tempfile::tempdir().unwrap();
     let core_dir = delayed_xray_cli(&cores, temp.path());
@@ -561,10 +554,9 @@ else:
 }
 
 #[tokio::test]
+#[cfg_attr(not(test_cores), ignore = "requires MINIP_TEST_CORE_DIR")]
 async fn rulesets_block_startup_and_refresh_atomically() {
-    let Some(cores) = std::env::var_os("MINIP_TEST_CORE_DIR") else {
-        return;
-    };
+    let cores = std::env::var_os("MINIP_TEST_CORE_DIR").expect("set MINIP_TEST_CORE_DIR");
     let temp = tempfile::tempdir().unwrap();
     let compile = |suffix: &str, pattern: &str| {
         let input = temp.path().join("rules.json");
@@ -881,6 +873,214 @@ async fn native_profile_url_is_available_without_leaking_credentials_in_snapshot
 }
 
 #[tokio::test]
+async fn oversized_request_does_not_close_the_command_stream() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut wire = Wire::open(temp.path(), temp.path().as_os_str()).await;
+    let chunk = [b'x'; 65536];
+    for _ in 0..minip_backend::control::MAX_REQUEST_BYTES / chunk.len() {
+        wire.input.write_all(&chunk).await.unwrap();
+    }
+    wire.input.write_all(b"more\n").await.unwrap();
+    let failure = wire
+        .wait(|event| {
+            event["event"] == "diagnostic" && event["failure"]["cause"] == "invalid_input"
+        })
+        .await;
+    assert_eq!(failure["failure"]["message"], "request exceeds size limit");
+    assert_eq!(
+        wire.command(json!({"command":"snapshot"})).await["profiles"],
+        json!([])
+    );
+}
+
+#[tokio::test]
+async fn folded_yaml_urls_are_configuration_and_never_fetch_targets() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut wire = Wire::open(temp.path(), temp.path().as_os_str()).await;
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/fixture", listener.local_addr().unwrap());
+    for (index, key) in [
+        "proxies:",
+        "\"proxies\":",
+        "proxies :",
+        "'proxies':",
+        r#""\x70roxies":"#,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let text = format!(
+            "{key}
+  - name: Local
+    type: vmess
+    server: 127.0.0.1
+    port: 1080
+    uuid: 11111111-2222-4333-8444-555555555555
+    alterId: 0
+    cipher: auto
+    network: ws
+    ws-opts:
+      headers:
+        Origin: >-
+          {url}"
+        );
+        let result = wire
+            .command(json!({"command":"import_text","name":"Group","text":text}))
+            .await;
+        assert_eq!(result["rejected"], json!([]));
+        assert_eq!(result["operations"], json!([]));
+        let state: Value =
+            serde_json::from_slice(&std::fs::read(temp.path().join("state/state.json")).unwrap())
+                .unwrap();
+        assert_eq!(
+            state["profiles"].as_array().unwrap().len(),
+            index + 1,
+            "{key}"
+        );
+        assert_eq!(
+            state["profiles"][index]["profile"]["config"]["outbound"]["ws-opts"]["headers"]["Origin"],
+            url
+        );
+    }
+}
+
+#[tokio::test]
+async fn clipboard_preserves_multiline_yaml_in_new_and_existing_groups() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut wire = Wire::open(temp.path(), temp.path().as_os_str()).await;
+    let text = "proxies:\n  - name: Local\n    type: socks5\n    server: 127.0.0.1\n    port: 1080";
+    let import = wire
+        .command(json!({"command":"import_text","name":"Group","text":text}))
+        .await;
+    assert_eq!(import["rejected"], json!([]));
+    let state = wire.command(json!({"command":"snapshot"})).await;
+    assert_eq!(state["profiles"][0]["name"], "Local");
+    let group = &state["groups"][0]["id"];
+    let result = wire
+        .command(json!({"command":"paste","group":group,"text":text.replace("Local","Second")}))
+        .await;
+    assert_eq!(result["rejected"], json!([]));
+    let state = wire.command(json!({"command":"snapshot"})).await;
+    assert_eq!(state["profiles"][1]["name"], "Second");
+    assert_eq!(state["profiles"][1]["group"], *group);
+}
+
+#[tokio::test]
+async fn clipboard_preview_is_read_only_and_manual_import_commits_once() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut wire = Wire::open(temp.path(), temp.path().as_os_str()).await;
+    let before = wire.command(json!({"command":"snapshot"})).await;
+    // A standalone HTTP URL still belongs in the editable subscription
+    // dialog when a fragment makes it invalid for downloading.
+    for (text, count) in [
+        (" HTTPS://example.invalid/a#name\n", 1),
+        ("https://example.invalid/a b", 0),
+        ("http-proxy://example.invalid:8000", 0),
+    ] {
+        assert_eq!(
+            wire.command(json!({"command":"inspect_paste","text":text}))
+                .await,
+            json!({"subscriptions":count})
+        );
+    }
+    let urls = " https://example.invalid/a?token=private\n\nhttps://example.invalid/b  ";
+    assert_eq!(
+        wire.command(json!({"command":"inspect_paste","text":urls}))
+            .await,
+        json!({"subscriptions":2})
+    );
+    let text =
+        "socks5://127.0.0.1:1010#one\nvless://invalid@localhost:443\nsocks5://127.0.0.1:1020#two";
+    assert_eq!(
+        wire.command(json!({"command":"inspect_paste","text":format!("{urls}\n{text}")}))
+            .await,
+        json!({"subscriptions":0})
+    );
+    for name in [Value::Null, json!("   ")] {
+        assert_eq!(
+            wire.request(json!({"command":"import_text","text":text,"name":name}))
+                .await["ok"],
+            false
+        );
+    }
+    let unchanged = wire.command(json!({"command":"snapshot"})).await;
+    assert_eq!(unchanged["revision"], before["revision"]);
+    assert_eq!(unchanged["groups"], json!([]));
+    let result = wire
+        .command(json!({"command":"import_text","text":text,"name":"My group"}))
+        .await;
+    assert_eq!(result["rejected"][0]["entry"], 2);
+    let after = wire.command(json!({"command":"snapshot"})).await;
+    assert_eq!(after["revision"], before["revision"].as_u64().unwrap() + 1);
+    assert_eq!(after["groups"][0]["profile_count"], 2);
+    assert_eq!(after["profiles"][0]["name"], "one");
+    assert_eq!(after["profiles"][1]["name"], "two");
+    assert_eq!(after["profiles"][1]["group"], after["groups"][0]["id"]);
+}
+
+#[tokio::test]
+async fn clipboard_fetches_are_independent_and_cancellable() {
+    let temp = tempfile::tempdir().unwrap();
+    let fixture = Fixture::new(temp.path()).await;
+    let mut wire = Wire::open(temp.path(), temp.path().as_os_str()).await;
+    let url = fixture.url("/list");
+    fixture.delay_list.store(true, Ordering::Relaxed);
+    let added = wire
+        .command(json!({"command":"import_text", "name":"Mixed",
+        "text":format!("socks5://127.0.0.1:1010#manual\n{url}")}))
+        .await;
+    let id = added["operations"][0].as_u64().unwrap();
+    fixture.wait_for_lists(1).await;
+    wire.command(json!({"command":"cancel", "operation":id}))
+        .await;
+    assert_eq!(wire.operation(id).await["phase"], "cancelled");
+    let manual = wire.command(json!({"command":"snapshot"})).await;
+    assert_eq!(manual["groups"][0]["profile_count"], 1);
+    assert_eq!(manual["profiles"][0]["name"], "manual");
+    assert_eq!(manual["sources"], json!([]));
+
+    fixture.delay_list.store(false, Ordering::Relaxed);
+    let standalone = wire
+        .command(json!({"command":"import_text", "text":format!("{url}#invalid\n{url}")}))
+        .await;
+    assert_eq!(standalone["rejected"][0]["entry"], 1);
+    let id = standalone["operations"][0].as_u64().unwrap();
+    assert_eq!(wire.operation(id).await["phase"], "completed");
+    let after = wire.command(json!({"command":"snapshot"})).await;
+    assert_eq!(after["groups"][0], manual["groups"][0]);
+    assert_eq!(after["groups"][1]["managed_by"], after["sources"][0]["id"]);
+    assert_eq!(after["groups"][1]["profile_count"], 1);
+}
+
+#[tokio::test]
+async fn settings_context_previews_the_preset_even_with_a_custom_identity() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut wire = Wire::open(temp.path(), temp.path().as_os_str()).await;
+    let mut settings = wire.command(json!({"command":"snapshot"})).await["settings"].clone();
+    settings["identity"]["preset"] = json!("custom");
+    settings["identity"]["custom_user_agent"] = json!("Example/1");
+    settings["identity"]["hwid"] = json!("persistent-device");
+    wire.command(json!({"command":"apply_settings","settings":settings}))
+        .await;
+    let context = wire.command(json!({"command":"settings_context"})).await;
+    assert_eq!(
+        context["defaults"],
+        wire.command(json!({"command":"defaults"})).await
+    );
+    assert_eq!(context["defaults"]["identity"]["hwid"], "persistent-device");
+    assert!(
+        context["happ_user_agent"]
+            .as_str()
+            .unwrap()
+            .starts_with("Happ/4.8.3/Linux/")
+    );
+    assert_eq!(
+        wire.command(json!({"command":"snapshot"})).await["user_agent"],
+        "Example/1"
+    );
+}
+
+#[tokio::test]
 async fn disconnected_modes_are_gated_persisted_and_restored_from_archive() {
     let temp = tempfile::tempdir().unwrap();
     let occupied = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -895,6 +1095,9 @@ async fn disconnected_modes_are_gated_persisted_and_restored_from_archive() {
         .await;
     let initial = wire.command(json!({"command":"snapshot"})).await;
     let profile = initial["profiles"][0]["id"].clone();
+    assert_eq!(initial["connection"]["can_connect"], false);
+    assert_eq!(initial["connection"]["can_disconnect"], false);
+    assert!(initial["connection"]["indicator"].is_null());
     assert_eq!(initial["profiles"][0]["has_profile_url"], true);
     assert_eq!(
         wire.command(json!({"command":"profile_url","profile":profile}))
@@ -926,6 +1129,8 @@ async fn disconnected_modes_are_gated_persisted_and_restored_from_archive() {
         .await;
     let connection = wire.command(json!({"command":"snapshot"})).await["connection"].clone();
     assert_eq!(connection["phase"], "disconnected");
+    assert_eq!(connection["can_connect"], true);
+    assert_eq!(connection["can_disconnect"], false);
     assert_eq!(connection["intent"]["selected"], profile);
     assert_eq!(
         connection["intent"]["modes"],
@@ -963,10 +1168,9 @@ async fn disconnected_modes_are_gated_persisted_and_restored_from_archive() {
 }
 
 #[tokio::test]
+#[cfg_attr(not(test_cores), ignore = "requires MINIP_TEST_CORE_DIR")]
 async fn speedtest_confirms_on_slow_and_fast_links_and_cancels_live_ranks() {
-    let Some(cores) = std::env::var_os("MINIP_TEST_CORE_DIR") else {
-        return;
-    };
+    let cores = std::env::var_os("MINIP_TEST_CORE_DIR").expect("set MINIP_TEST_CORE_DIR");
     let temp = tempfile::tempdir().unwrap();
     let fixture = Fixture::new(temp.path()).await;
     let stalled = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1183,10 +1387,9 @@ async fn speedtest_confirms_on_slow_and_fast_links_and_cancels_live_ranks() {
 }
 
 #[tokio::test]
+#[cfg_attr(not(test_cores), ignore = "requires MINIP_TEST_CORE_DIR")]
 async fn subscription_refresh_retains_only_the_active_profile() {
-    let Some(cores) = std::env::var_os("MINIP_TEST_CORE_DIR") else {
-        return;
-    };
+    let cores = std::env::var_os("MINIP_TEST_CORE_DIR").expect("set MINIP_TEST_CORE_DIR");
     let temp = tempfile::tempdir().unwrap();
     let fixture = Fixture::new(temp.path()).await;
     let both = format!("{}\nsocks5://127.0.0.1:1#inactive", fixture.profile);
@@ -1261,10 +1464,9 @@ async fn subscription_refresh_retains_only_the_active_profile() {
 }
 
 #[tokio::test]
+#[cfg_attr(not(test_cores), ignore = "requires MINIP_TEST_CORE_DIR")]
 async fn frontend_protocol_with_real_core_and_local_https() {
-    let Some(cores) = std::env::var_os("MINIP_TEST_CORE_DIR") else {
-        return;
-    };
+    let cores = std::env::var_os("MINIP_TEST_CORE_DIR").expect("set MINIP_TEST_CORE_DIR");
     let temp = tempfile::tempdir().unwrap();
     let fixture = Fixture::new(temp.path()).await;
     let mut wire = Wire::open(temp.path(), &cores).await;
@@ -1442,6 +1644,11 @@ async fn frontend_protocol_with_real_core_and_local_https() {
     assert_eq!(check["failure"]["scope"], "service");
     let shared = wire.command(json!({"command":"snapshot"})).await;
     assert_eq!(shared["connection"]["active"]["profile"], managed);
+    assert_eq!(
+        shared["connection"]["indicator"],
+        json!({"profile":managed,"state":"unavailable"})
+    );
+    assert_eq!(shared["connection"]["can_disconnect"], true);
 
     fixture.probe_status.store(403, Ordering::Relaxed);
     let check = wire.command(json!({"command":"verify"})).await["operation"]
@@ -1564,6 +1771,25 @@ impl Wire {
         };
         let hello = wire.wait(|event| event["event"] == "hello").await;
         assert!(hello["proxy"].is_null());
+        assert_eq!(
+            hello["max_request_bytes"],
+            minip_backend::control::MAX_REQUEST_BYTES
+        );
+        let catalog = &hello["catalog"];
+        let cores = minip_backend::adapter::Core::ALL;
+        assert_eq!(catalog["cores"].as_array().unwrap().len(), cores.len());
+        for (index, core) in cores.iter().enumerate() {
+            assert_eq!(catalog["cores"][index]["value"], json!(core));
+            assert!(catalog["cores"][index]["name"].is_string());
+        }
+        assert_eq!(catalog["routes"][0]["text"], "default direct");
+        assert_eq!(catalog["routes"][1]["text"], "default proxy");
+        assert!(
+            catalog["routing_help"]
+                .as_str()
+                .unwrap()
+                .ends_with("\nCurrent configuration:\n")
+        );
         wire
     }
 
@@ -1719,6 +1945,9 @@ impl Fixture {
                             .parse::<usize>()
                             .unwrap();
                         assert!(count <= 8_000_000);
+                        // Give every candidate the same simulated network latency. On bare
+                        // loopback a single scheduler tick can exceed twice the best GET.
+                        tokio::time::sleep(Duration::from_millis(25)).await;
                         status = download_status.load(Ordering::Relaxed);
                         vec![b'x'; count]
                     };

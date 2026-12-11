@@ -6,6 +6,21 @@ import time
 import threading
 from pathlib import Path
 
+def connection_view():
+    view = dict(conn)
+    intent = conn["intent"]
+    active = conn.get("active")
+    view.update(can_connect=any(intent["modes"].values()),
+                can_disconnect=bool(intent["requested"] or active), indicator=None)
+    if active:
+        health = active["health"]
+        marker = "unavailable" if health.get("failure", {}).get("scope") == "service" else health["state"]
+        view["indicator"] = dict(profile=active["profile"], state=marker)
+    elif conn["phase"] == "waiting_for_network":
+        view["indicator"] = dict(profile=intent["selected"], state="verification_failed")
+    return view
+
+
 def emit(**obj):
     print(json.dumps(obj), flush=True)
 
@@ -32,6 +47,7 @@ groups = [dict(id="a", name="Manual"), dict(id="b", name="Imported", managed_by=
 settings = dict(preferred_core="xray", autostart=False, auto_refresh=False, background_balancing=False,
     honor_source_interval=True, refresh_interval_secs=3600, auto_refresh_rulesets=False,
     ruleset_refresh_interval_secs=3600,
+    deadline_multipliers=dict(headers=2, body=2),
     probes=[dict(url="https://example.invalid/", expect=dict(type="ip"))],
     identity=dict(preset="happ_linux", device_headers=True, model="Desktop", os="Linux", os_version="Linux",
     hwid="mock", http="auto", tls="auto"), speed_endpoint="https://example.invalid/test")
@@ -80,8 +96,19 @@ def core_batch(entries, cursor, missed=0, dropped=0):
     event("core_logs", data=dict(entries=entries, cursor=cursor, missed=missed, dropped_total=dropped))
 
 
-event("hello", protocol=1, proxy=None,
-      capabilities=["speedtest", "defaults", "session_traffic", "core_logs", "connection_modes"])
+catalog = dict(
+    cores=[dict(value="xray", name="Xray", description="Choose for XHTTP or Xray server pools."),
+           dict(value="sing_box", name="sing-box", description="Choose for Hysteria 2 or TUIC."),
+           dict(value="mihomo", name="Mihomo", description="Choose for Snell, Mieru, or live reload with SOCKS5.")],
+    routes=[dict(id="direct_all", name="Direct All", text="default direct"),
+            dict(id="proxy_all", name="Proxy All", text="default proxy")],
+    new_route_text="default direct\n", routing_help="Guide from backend\nCurrent configuration:\n")
+if os.getenv("MINIP_TEST_LEGACY"):
+    event("hello", protocol=1, proxy=None, capabilities=["speedtest"])
+    sys.stdin.read()
+    sys.exit(0)
+event("hello", protocol=1, proxy=None, catalog=catalog, max_request_bytes=1048576,
+      capabilities=["speedtest", "defaults", "settings_context", "session_traffic", "core_logs", "connection_modes"])
 for line in sys.stdin:
     msg = json.loads(line)
     cmd = msg["command"]
@@ -91,7 +118,7 @@ for line in sys.stdin:
         for profile in state["profiles"]:
             group_id = profile["group"]
             counts[group_id] = counts.get(group_id, 0) + 1
-        reply(msg, dict(state, groups=[
+        reply(msg, dict(state, connection=connection_view(), groups=[
             dict(group, profile_count=counts.get(group["id"], 0)) for group in state["groups"]
         ]))
     elif cmd == "test_counters":
@@ -113,7 +140,7 @@ for line in sys.stdin:
         for domain in ["profiles", "routing", "settings"]:
             changed(domain)
         conn.update(phase="recovering", failure=None)
-        event("connection", connection=conn)
+        event("connection", connection=connection_view())
         reply(msg, {"revision": state["revision"]})
     elif cmd == "test_activity_burst":
         for number in range(540):
@@ -126,11 +153,13 @@ for line in sys.stdin:
             core_batch([core_entry(sequence, "info", f"retained event {sequence}")
                         for sequence in range(start, end)], end - 1, dropped=3)
         reply(msg)
+    elif cmd == "settings_context":
+        reply(msg, dict(defaults=settings, happ_user_agent="Happ/mock-preview"))
     elif cmd == "defaults":
         reply(msg, settings)
     elif cmd == "select":
         conn["intent"]["selected"] = msg["profile"]
-        event("connection", connection=conn)
+        event("connection", connection=connection_view())
         reply(msg)
     elif cmd == "connect":
         modes = (dict(proxy=msg["mode"] == "proxy", tun=msg["mode"] == "tun")
@@ -141,7 +170,7 @@ for line in sys.stdin:
             conn.update(phase="starting")
         else:
             activate()
-        event("connection", connection=conn)
+        event("connection", connection=connection_view())
         reply(msg)
     elif cmd == "set_modes":
         modes = dict(conn["intent"]["modes"], **{key: msg[key] for key in ["proxy", "tun"] if key in msg})
@@ -150,11 +179,11 @@ for line in sys.stdin:
             disconnect()
         elif conn.get("active"):
             conn["active"].update(modes=modes, proxy="127.0.0.1:10808" if modes["proxy"] else None)
-        event("connection", connection=conn)
+        event("connection", connection=connection_view())
         reply(msg)
     elif cmd == "disconnect":
         disconnect()
-        event("connection", connection=conn)
+        event("connection", connection=connection_view())
         reply(msg)
     elif cmd == "test_hold_start":
         hold_start = True
@@ -162,13 +191,13 @@ for line in sys.stdin:
     elif cmd == "test_started":
         assert conn["intent"]["requested"]
         activate()
-        event("connection", connection=conn)
+        event("connection", connection=connection_view())
         reply(msg)
     elif cmd == "test_recovering":
         assert conn["intent"]["requested"]
         conn.pop("active", None)
         conn.update(phase="recovering")
-        event("connection", connection=conn)
+        event("connection", connection=connection_view())
         reply(msg)
     elif cmd == "test_waiting_for_network":
         assert conn["intent"]["requested"]
@@ -176,7 +205,7 @@ for line in sys.stdin:
         failure = dict(scope="network", stage="setup", cause="host_network_unavailable",
                        message="host network path is unavailable")
         conn.update(phase="waiting_for_network", failure=failure if msg.get("report_failure") else None)
-        event("connection", connection=conn)
+        event("connection", connection=connection_view())
         reply(msg)
     elif cmd == "test_restore_modes":
         conn["intent"] = dict(requested=False, selected="p1", modes=dict(proxy=True, tun=True))
@@ -223,22 +252,22 @@ for line in sys.stdin:
         failure = dict(scope="service", stage="get_headers", cause="http_status", message="Controlled service unavailable")
         op(20, "verifying")
         conn["active"].update(checking=False, health=dict(state="verification_failed", failure=failure))
-        event("connection", connection=conn)
+        event("connection", connection=connection_view())
         op(20, "failed", failure=failure)
         reply(msg, {"operation": 20})
     elif cmd == "test_rechecking":
         conn["active"]["checking"] = True
-        event("connection", connection=conn)
+        event("connection", connection=connection_view())
         reply(msg)
     elif cmd == "test_profile_failure":
         failure = dict(scope="profile", stage="get_headers", cause="timeout", message="Controlled profile GET timeout")
         conn["active"].update(checking=False, health=dict(state="verification_failed", failure=failure))
-        event("connection", connection=conn)
+        event("connection", connection=connection_view())
         reply(msg)
     elif cmd == "test_verified":
         conn["active"].update(checking=False, health=dict(state="connected",
             result=dict(ip="192.0.2.1", headers_us=5000)))
-        event("connection", connection=conn)
+        event("connection", connection=connection_view())
         reply(msg)
     elif cmd == "test_scan_failure":
         op(26, "scanning", total=2, network_generation=1)
@@ -346,7 +375,7 @@ for line in sys.stdin:
             disconnect()
         if conn["intent"]["selected"] in removed:
             conn["intent"]["selected"] = None
-        event("connection", connection=conn)
+        event("connection", connection=connection_view())
         changed("sources")
         reply(msg)
     elif cmd == "preview_import":
@@ -407,19 +436,22 @@ for line in sys.stdin:
         reply(msg, {"operation": operation})
         state["translated_rules"] = "suffix:youtube.com\nip:192.0.2.0/24"
         op(operation, "completed")
-    elif cmd == "create_group":
-        assert msg["name"] == "Imported profiles"
+    elif cmd == "inspect_paste" and msg["text"] == "https://example.invalid/delayed":
+        delayed_preview = msg
+    elif cmd == "test_release_preview":
+        reply(delayed_preview, {"subscriptions": 1})
+        reply(msg)
+    elif cmd == "inspect_paste":
+        reply(msg, {"subscriptions": 1 if msg["text"] == "https://example.invalid/subscription" else 0})
+    elif cmd == "import_text":
+        assert msg["name"] == "Imported profiles" and msg["text"] == "vless://synthetic"
         state["groups"] = state["groups"] + [{"id": "clipboard-test", "name": msg["name"]}]
         changed("groups")
-        reply(msg, {"group": "clipboard-test"})
+        reply(msg, {"rejected": [], "operations": []})
     elif cmd == "paste":
-        if msg["text"] == "vless://synthetic":
-            assert msg["group"] == "clipboard-test"
-            reply(msg, {"rejected": [], "operations": []})
-        else:
-            assert msg["group"] == "a"
-            reply(msg, {"rejected": [{"entry": 2, "link": "vless://example.invalid:443",
-                                      "reason": "Unsupported option"}], "operations": []})
+        assert msg["group"] == "a"
+        reply(msg, {"rejected": [{"entry": 2, "link": "vless://example.invalid:443",
+                                  "reason": "Unsupported option"}], "operations": []})
     elif cmd == "set_ui":
         state["ui"] = msg["value"]
         if ui_file:

@@ -5,6 +5,32 @@ use url::Url;
 
 pub const DIRECT: &str = "default direct";
 pub const PROXY: &str = "default proxy";
+pub(crate) const COPY_HELP: &str = include_str!("routing_help.txt");
+pub(crate) const DEFAULT_ROUTE: &str = "proxy_all";
+
+#[derive(Serialize)]
+pub(crate) struct Builtin {
+    pub id: &'static str,
+    pub name: &'static str,
+    pub text: &'static str,
+}
+
+pub(crate) const BUILTINS: [Builtin; 2] = [
+    Builtin {
+        id: "direct_all",
+        name: "Direct All",
+        text: DIRECT,
+    },
+    Builtin {
+        id: DEFAULT_ROUTE,
+        name: "Proxy All",
+        text: PROXY,
+    },
+];
+
+pub(crate) fn builtin(id: &str) -> Option<&'static Builtin> {
+    BUILTINS.iter().find(|rule| rule.id == id)
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

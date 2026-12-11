@@ -8,21 +8,19 @@ ConfirmDialog {
     primaryButton: applyButton
 
     property var currentSettings: ({})
-    property var defaultSettings: ({})
-    property string happAgent: ""
+    property int contextRequest: 0
+    property var context: null
+    readonly property string happAgent: context?.happ_user_agent || ""
     property var draft: ({})
     property int requestId: 0
     property string error: ""
     readonly property var identity: draft.identity || ({})
-    readonly property var defaultProbes: [
-        {url: "https://api64.ipify.org/", expect: {type: "ip"}},
-        {url: "https://api.ipify.org/?format=json", expect: {type: "json_ip", value: "ip"}}
-    ]
-
     signal apply(var patch)
     signal openArchive(bool save)
 
     function edit() {
+        context = null
+        contextRequest = backend.request("settings_context")
         draft = Object.assign({}, currentSettings)
         error = ""
         requestId = 0
@@ -49,18 +47,28 @@ ConfirmDialog {
         update("probes", probes)
     }
 
-    function restore(keys, defaults) {
-        const advertised = defaultSettings
-        const patch = {}
-        for (const key of keys)
-            patch[key] = advertised[key] === undefined ? defaults[key] : advertised[key]
-        draft = Object.assign({}, draft, patch)
+    component RestoreButton: Button {
+        required property var keys
+        enabled: !!dialog.context && keys.every(key => dialog.context.defaults[key] !== undefined)
+        onClicked: {
+            if (!enabled) return
+            const patch = {}
+            for (const key of keys)
+                patch[key] = dialog.context.defaults[key]
+            dialog.draft = Object.assign({}, dialog.draft, patch)
+        }
     }
 
-    function acceptsReply(id) { return id !== 0 && id === requestId }
+    function acceptsReply(id) { return id !== 0 && (id === requestId || id === contextRequest) }
 
-    function handleReply(id, ok, failure) {
+    function handleReply(id, ok, data, failure) {
         if (!acceptsReply(id)) return
+        if (id === contextRequest) {
+            contextRequest = 0
+            if (ok) context = data
+            else error = desktop.explain(failure) || qsTr("Could not load default settings.")
+            return
+        }
         requestId = 0
         if (ok) close()
         else error = desktop.explain(failure) || qsTr("Settings could not be applied.")
@@ -148,18 +156,8 @@ ConfirmDialog {
                             id: preferredCore
                             objectName: "preferredCore"
                             Layout.fillWidth: true
-                            value: dialog.draft.preferred_core || "xray"
-                            model: [
-                                {name: "Xray", value: "xray",
-                                 recommendation: qsTr("Choose for XHTTP or Xray server pools."),
-                                 feature: qsTr("Live reload for compatible profiles. Lowest RAM use in local benchmarks.")},
-                                {name: "sing-box", value: "sing_box",
-                                 recommendation: qsTr("Choose for Hysteria 2 or TUIC."),
-                                 feature: qsTr("Lowest CPU use per GiB in local Hysteria 2 tests.")},
-                                {name: "Mihomo", value: "mihomo",
-                                 recommendation: qsTr("Choose for Snell, Mieru, or live reload with SOCKS5."),
-                                 feature: qsTr("Used less CPU per GiB than Xray in local VLESS + TLS and SOCKS5 tests.")}
-                            ]
+                            value: dialog.draft.preferred_core || ""
+                            model: backend.catalog.cores || []
                             Accessible.name: qsTr("Preferred core")
                             onValueEdited: value => dialog.update("preferred_core", value)
 
@@ -173,7 +171,7 @@ ConfirmDialog {
                                 font: preferredCore.font
                                 highlighted: index === preferredCore.highlightedIndex
                                 hoverEnabled: true
-                                Accessible.description: modelData.recommendation + "\n" + modelData.feature
+                                Accessible.description: modelData.description
 
                                 ToolTip {
                                     id: coreTip
@@ -215,12 +213,11 @@ ConfirmDialog {
                             ToolTip.visible: hovered
                             ToolTip.text: qsTr("Probe servers in Xray pools. When off, use the pool’s configured fallback server. Applying this change reconnects an active pool.")
                         }
-                        Button {
+                        RestoreButton {
                             Layout.columnSpan: 2
                             Layout.alignment: Qt.AlignLeft
                             text: qsTr("Restore General Defaults")
-                            onClicked: dialog.restore(["autostart", "preferred_core", "background_balancing"],
-                                                       {autostart: false, preferred_core: "xray", background_balancing: false})
+                            keys: ["autostart", "preferred_core", "background_balancing"]
                         }
                         FormDivider { Layout.columnSpan: 2 }
                         CheckBox {
@@ -237,16 +234,15 @@ ConfirmDialog {
                         }
                         Label { text: qsTr("Subscription refresh interval (seconds)"); wrapMode: Text.Wrap }
                         IntervalBox {
-                            value: dialog.draft.refresh_interval_secs || 3600
+                            value: dialog.draft.refresh_interval_secs ?? from
                             onValueModified: dialog.update("refresh_interval_secs", value)
                             Accessible.name: qsTr("Subscription refresh interval in seconds")
                         }
-                        Button {
+                        RestoreButton {
                             Layout.columnSpan: 2
                             Layout.alignment: Qt.AlignLeft
                             text: qsTr("Restore Subscription Defaults")
-                            onClicked: dialog.restore(["auto_refresh", "honor_source_interval", "refresh_interval_secs"],
-                                                       {auto_refresh: false, honor_source_interval: true, refresh_interval_secs: 3600})
+                            keys: ["auto_refresh", "honor_source_interval", "refresh_interval_secs"]
                         }
                         FormDivider { Layout.columnSpan: 2 }
                         CheckBox {
@@ -259,39 +255,37 @@ ConfirmDialog {
                         Label { text: qsTr("Ruleset refresh interval (seconds)"); wrapMode: Text.Wrap }
                         IntervalBox {
                             objectName: "rulesetRefreshInterval"
-                            value: dialog.draft.ruleset_refresh_interval_secs || 3600
+                            value: dialog.draft.ruleset_refresh_interval_secs ?? from
                             onValueModified: dialog.update("ruleset_refresh_interval_secs", value)
                             Accessible.name: qsTr("Ruleset refresh interval in seconds")
                         }
-                        Button {
+                        RestoreButton {
                             objectName: "restoreRoutingDefaults"
                             Layout.columnSpan: 2
                             Layout.alignment: Qt.AlignLeft
                             text: qsTr("Restore Routing Defaults")
-                            onClicked: dialog.restore(["auto_refresh_rulesets", "ruleset_refresh_interval_secs"],
-                                                       {auto_refresh_rulesets: false, ruleset_refresh_interval_secs: 3600})
+                            keys: ["auto_refresh_rulesets", "ruleset_refresh_interval_secs"]
                         }
                         FormDivider { Layout.columnSpan: 2 }
                         Label { text: qsTr("GET headers multiplier (×)"); wrapMode: Text.Wrap }
                         MultiplierBox {
-                            value: Math.round((dialog.draft.deadline_multipliers?.headers ?? 2) * 10)
+                            value: Math.round((dialog.draft.deadline_multipliers?.headers ?? 1) * 10)
                             Accessible.name: qsTr("GET headers deadline multiplier")
                             onValueModified: dialog.update("deadline_multipliers", Object.assign(
                                 {}, dialog.draft.deadline_multipliers, {headers: value / 10}))
                         }
                         Label { text: qsTr("Download body multiplier (×)"); wrapMode: Text.Wrap }
                         MultiplierBox {
-                            value: Math.round((dialog.draft.deadline_multipliers?.body ?? 2) * 10)
+                            value: Math.round((dialog.draft.deadline_multipliers?.body ?? 1) * 10)
                             Accessible.name: qsTr("Download body deadline multiplier")
                             onValueModified: dialog.update("deadline_multipliers", Object.assign(
                                 {}, dialog.draft.deadline_multipliers, {body: value / 10}))
                         }
-                        Button {
+                        RestoreButton {
                             Layout.columnSpan: 2
                             Layout.alignment: Qt.AlignLeft
                             text: qsTr("Restore Deadline Defaults")
-                            onClicked: dialog.restore(["deadline_multipliers"],
-                                                       {deadline_multipliers: {headers: 2, body: 2}})
+                            keys: ["deadline_multipliers"]
                         }
                     }
                 }
@@ -362,9 +356,9 @@ ConfirmDialog {
                                 {url: "", expect: {type: "ip"}}
                             ]))
                         }
-                        Button {
+                        RestoreButton {
                             text: qsTr("Restore Verification Defaults")
-                            onClicked: dialog.restore(["probes"], {probes: dialog.defaultProbes})
+                            keys: ["probes"]
                         }
                     }
                 }
@@ -461,12 +455,9 @@ ConfirmDialog {
                             onValueEdited: value => dialog.updateIdentity("tls", value)
                         }
                     }
-                    Button {
+                    RestoreButton {
                         text: qsTr("Restore Identity Defaults")
-                        onClicked: dialog.restore(["identity"], {identity: Object.assign({}, dialog.identity, {
-                            preset: "happ_linux", custom_user_agent: "", device_headers: true,
-                            model: "Desktop", os: "Linux", os_version: "Linux", http: "auto", tls: "auto"
-                        })})
+                        keys: ["identity"]
                     }
                 }
             }

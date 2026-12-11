@@ -1,6 +1,5 @@
 use super::{
-    Core, bind_xray_outbound, mihomo_rules, needs_sniffing, outbound, sniff_captured_traffic,
-    xray_rules,
+    Core, bind_outbound, mihomo_rules, needs_sniffing, outbound, sniff_captured_traffic, xray_rules,
 };
 use crate::{
     failure::{Cause, Failure, Scope, Stage},
@@ -142,17 +141,17 @@ impl LiveReload {
             Driver::Mihomo { .. } => Core::Mihomo,
         };
         let outbound = if let Some(profile) = replacement {
-            if !self.can_replace_outbound || (profile.is_xray_pool() && background_balancing) {
+            if !self.can_replace_outbound
+                || (profile.supports_background_balancing() && background_balancing)
+            {
                 return None;
             }
             let mut outbound = outbound(profile, core).ok()?;
             if outbound["type"] == "wireguard" || outbound["protocol"] == "wireguard" {
                 return None;
             }
-            if core == Core::Xray
-                && let Some(interface) = &self.interface
-            {
-                bind_xray_outbound(&mut outbound, interface);
+            if let Some(interface) = &self.interface {
+                bind_outbound(core, &mut outbound, interface);
             }
             Some(outbound)
         } else {

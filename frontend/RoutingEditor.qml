@@ -35,22 +35,13 @@ ConfirmDialog {
     readonly property var previewEntry: rulesets.find(entry => entry.line === previewLine) || null
     property bool applyAfterSave: false
     property string feedback: ""
-    property bool builtin: routeId === "direct_all" || routeId === "proxy_all"
+    readonly property bool builtin: (backend.catalog.routes || []).some(route => route.id === routeId)
     readonly property bool busy: requestId !== 0 || deleteOperation !== 0
     readonly property string saveRouteId: routeId === desktop.appliedPolicy ? "" : routeId
     readonly property string profileName: routeName.text.trim()
     readonly property bool duplicateName: profileName !== "" && choices.some(item =>
         item.id && item.id !== saveRouteId && item.name.trim().toLowerCase() === profileName.toLowerCase())
     readonly property bool canSave: backend.ready && !busy && (builtin || (profileName !== "" && !duplicateName))
-    readonly property string guide: "Apply the requested edits to the current configuration below. Preserve unrelated rules and their order. Return the complete updated profile as plain text.\n"
-           + "Start with \"default direct\" (host network) or \"default proxy\" (selected VPN server).\n"
-           + "For exceptions, use [proxy] or [direct], then one rule per line.\n"
-           + "Use keyword:TEXT for a case-insensitive hostname substring, domain:NAME for an exact match, suffix:NAME for a domain and its subdomains, or suffix:.NAME for subdomains only. Use regex:PATTERN for a Go regular expression.\n"
-           + "ip: matches a destination IPv4 or IPv6 address or CIDR range without triggering DNS resolution.\n"
-           + "srs:URL inserts portable destination rules from a binary sing-box ruleset at that line. Use its HTTP(S) URL.\n"
-           + "Sections may repeat. The first matching rule wins. Unmatched destinations use the default.\n"
-           + "Blank lines are allowed. A default alone is a complete profile.\n\n"
-           + "Example:\ndefault direct\n[proxy]\nkeyword:youtube.com\nkeyword:googlevideo.com\nip:192.0.2.0/24\n"
     readonly property var choices: [{id: "", name: qsTr("New profile")}].concat(desktop.policies)
 
     function edit() {
@@ -65,9 +56,7 @@ ConfirmDialog {
         closePreview()
         routeId = profile.id
         routeName.text = routeId ? profile.name : ""
-        draft.text = profile.text !== undefined ? profile.text
-                   : routeId === "direct_all" ? "default direct"
-                   : routeId === "proxy_all" ? "default proxy" : "default direct\n"
+        draft.text = profile.text ?? backend.catalog.new_route_text ?? ""
         feedback = ""
         rulesets = []
     }
@@ -291,9 +280,10 @@ ConfirmDialog {
                 onActivated: editor.choose(currentIndex)
             }
             Button {
+                objectName: "copyRoutingHelp"
                 text: qsTr("Copy Help")
                 onClicked: {
-                    backend.copy(editor.guide + "\nCurrent configuration:\n" + draft.text)
+                    backend.copy(backend.catalog.routing_help + draft.text)
                     editor.feedback = qsTr("Help and current draft copied")
                 }
             }

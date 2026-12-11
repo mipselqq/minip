@@ -44,27 +44,6 @@ Item {
         }
     }
 
-    function operationLabel(command) {
-        switch (command) {
-        case "connect": return qsTr("Connect")
-        case "set_modes": return qsTr("Change connection modes")
-        case "authorize_tun": return qsTr("Authorize TUN")
-        case "verify": return qsTr("Verify connection")
-        case "apply_routing": return qsTr("Change routing policy")
-        case "remove_routing": return qsTr("Delete routing profile")
-        case "apply_settings": return qsTr("Apply settings")
-        case "refresh": return qsTr("Refresh subscription")
-        case "refresh_rulesets": return qsTr("Refresh routing rulesets")
-        case "add_subscription": return qsTr("Add subscription")
-        case "remove_source": return qsTr("Remove subscription")
-        case "paste": return qsTr("Paste")
-        case "preview_import": return qsTr("Preview archive")
-        case "export": return qsTr("Export application state")
-        case "speedtest": return qsTr("Speedtest")
-        default: return qsTr("Operation")
-        }
-    }
-
     function observe(event) {
         const previous = running[event.operation] || {}
         if (finished[event.operation]) return
@@ -99,7 +78,7 @@ Item {
         if (data.remaining) problem(data.remaining)
         const operations = data.operations || (data.operation ? [data.operation] : [])
         for (const id of operations) {
-            if (!finished[id]) observe({operation: id, label: operationLabel(command), command: command})
+            if (!finished[id]) observe({operation: id, label: (backend.activityLabel(command) || qsTr("Operation")), command: command})
         }
     }
 

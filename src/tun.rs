@@ -838,10 +838,9 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(not(test_cores), ignore = "requires MINIP_TEST_CORE_DIR")]
     fn capture_configuration_passes_core_check() {
-        let Some(dir) = std::env::var_os("MINIP_TEST_CORE_DIR") else {
-            return;
-        };
+        let dir = std::env::var_os("MINIP_TEST_CORE_DIR").expect("set MINIP_TEST_CORE_DIR");
         let bin = std::fs::canonicalize(Path::new(&dir).join("sing-box")).unwrap();
         for ipv6 in [false, true] {
             let data = tempfile::tempdir().unwrap();
@@ -860,10 +859,15 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg_attr(
+        not(test_tun_namespace),
+        ignore = "requires isolated network namespace and installed cores"
+    )]
     async fn namespace_capture_routes_and_cleans_up() {
-        if std::env::var("MINIP_TEST_TUN_NETWORK").as_deref() != Ok("isolated") {
-            return;
-        }
+        assert_eq!(
+            std::env::var("MINIP_TEST_TUN_NETWORK").as_deref(),
+            Ok("isolated")
+        );
         assert!(Uid::effective().is_root());
         let links = std::process::Command::new(IP)
             .args(["-j", "link", "show"])

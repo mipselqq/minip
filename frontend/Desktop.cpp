@@ -40,7 +40,8 @@ Desktop::Desktop(Backend &backend, QObject *parent)
             const auto profile = row.toMap();
             m_profileNames.insert(profile.value("id").toString(), profile.value("name").toString());
         }
-        const auto rules = state.value("rules").toList();
+        auto rules = m_backend.catalog().value("routes").toList();
+        rules.append(state.value("rules").toList());
         if (m_rules != rules) {
             m_rules = rules;
             emit policiesChanged();
@@ -126,12 +127,7 @@ QString Desktop::healthTip() const
 
 QVariantList Desktop::policies() const
 {
-    QVariantList list {
-        QVariantMap{{"id", "direct_all"}, {"name", tr("Direct All")}},
-        QVariantMap{{"id", "proxy_all"}, {"name", tr("Proxy All")}}
-    };
-    list.append(m_rules);
-    return list;
+    return m_rules;
 }
 
 QString Desktop::appliedPolicy() const
@@ -191,7 +187,6 @@ void Desktop::updateTray()
     QString menuStatus = phase == "active" && !failure.isEmpty()
         ? Backend::failureText(failure) : status();
     m_statusAction->setText(menuStatus.replace("&", "&&"));
-    m_disconnectAction->setEnabled(connection.value("intent").toMap().value("requested").toBool()
-                                   || !active.isEmpty());
+    m_disconnectAction->setEnabled(connection.value("can_disconnect").toBool());
     m_policyMenu->setEnabled(m_backend.ready());
 }

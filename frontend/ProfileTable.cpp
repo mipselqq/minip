@@ -10,18 +10,6 @@
 namespace {
 enum Role { Header = Qt::UserRole + 1, ProfileId, GroupId, GroupName, Cells, Reason, Estimate, Missing, MeasurementTip, RateValue, HeadersValue };
 
-QString coreName(const QVariant &core)
-{
-    const QString name = core.toString();
-    if (name == "xray")
-        return QStringLiteral("Xray");
-    if (name == "sing_box")
-        return QStringLiteral("sing-box");
-    if (name == "mihomo")
-        return QStringLiteral("Mihomo");
-    return name;
-}
-
 QString displayNumber(const QVariant &value, int precision, const QString &unit = {})
 {
     if (value.isNull())
@@ -152,7 +140,7 @@ ProfileTable::ProfileTable(Backend &backend, QObject *parent)
         const auto active = connection.value("active").toMap();
         const QVariant network = connection.value("network");
         const QVariantList values = {network, active.value("profile"), active.value("core"),
-                                     active.value("adapter_reason"), active.value("rx"), active.value("tx"),
+                                     active.value("rx"), active.value("tx"),
                                      active.value("health").toMap().value("result").toMap().value("headers_us")};
         if (m_liveValues == values)
             return;
@@ -557,14 +545,11 @@ ProfileTable::Row ProfileTable::makeRow(const QVariantMap &item, int number) con
     const auto adapter = item.value("adapter").toMap();
     const bool running = row.id == activeId;
     const QVariant core = running ? active.value("core") : adapter.value("core");
-    row.reason = running ? active.value("adapter_reason").toString() : QString();
-    if (row.reason.isEmpty()) {
-        if (running && core != adapter.value("core"))
-            row.reason = tr("This session is running %1. The next activation would use %2. %3")
-                .arg(coreName(core), coreName(adapter.value("core")), adapter.value("reason").toString());
-        else
-            row.reason = adapter.value("reason").toString();
-    }
+    row.reason = adapter.value("reason").toString();
+    const auto coreName = m_backend.coreName(core.toString());
+    if (running && core != adapter.value("core"))
+        row.reason = tr("This session is running %1. The next activation would use %2. %3")
+            .arg(coreName, m_backend.coreName(adapter.value("core").toString()), row.reason);
     const auto rank = m_ranks.value(row.id);
     const auto committed = m_outcomes.value(row.id).toMap();
     const auto progress = m_provisional.value(row.id);
@@ -600,7 +585,7 @@ ProfileTable::Row ProfileTable::makeRow(const QVariantMap &item, int number) con
         if (health.value("state").toString() == "connected" && !verified.isNull())
             headers = verified.toDouble() / 1000.0;
     }
-    row.values = {number, item.value("protocol"), coreName(core), item.value("name"),
+    row.values = {number, item.value("protocol"), coreName, item.value("name"),
                   headers, rate, place, item.value("rx"), item.value("tx")};
     if (running) {
         row.values[Rx] = addTraffic(row.values[Rx], active.value("rx"));

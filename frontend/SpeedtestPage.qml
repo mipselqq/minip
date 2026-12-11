@@ -174,7 +174,7 @@ ColumnLayout {
         }
         DetailLabel {
             id: valueLabel
-            Layout.maximumWidth: metric.width * 0.62
+            Layout.maximumWidth: Math.max(0, sections.sectionWidth * 0.62)
             horizontalAlignment: Text.AlignRight
             tip: metric.explanation ? text + "\n" + metric.explanation : text
         }

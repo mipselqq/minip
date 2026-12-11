@@ -16,10 +16,23 @@ struct Record {
 
 #[test]
 fn parses_each_successful_response_offline() {
+    let policy = Policy::parse(PROXY).unwrap();
+    let configuration = |server: &minip_backend::profile::Profile, core| {
+        render(
+            server,
+            core,
+            &policy,
+            Listeners {
+                traffic: 1080,
+                gateway: 1081,
+            },
+            true,
+        )
+        .unwrap()
+    };
     let mut bodies = 0;
     let mut accepted = 0;
     let mut rejected = 0;
-    let mut total = 0;
     let mut replies = Vec::new();
     let mut generated_links = 0;
     let mut translated = std::collections::BTreeMap::new();
@@ -42,7 +55,6 @@ fn parses_each_successful_response_offline() {
         bodies += 1;
         accepted += report.profiles.len();
         rejected += report.rejected.len();
-        total += report.profiles.len() + report.rejected.len();
         replies.push((report.profiles.len(), report.rejected.len()));
         assert!(report.recognized);
         assert!(!report.profiles.is_empty());
@@ -51,19 +63,7 @@ fn parses_each_successful_response_offline() {
         }
         for profile in report.profiles {
             let choice = select(&profile, Core::SingBox).expect("select a capable adapter");
-            assert!(
-                render(
-                    &profile,
-                    choice.core,
-                    &Policy::parse(PROXY).unwrap(),
-                    Listeners {
-                        traffic: 1080,
-                        gateway: 1081
-                    },
-                    true,
-                )
-                .is_ok()
-            );
+            configuration(&profile, choice.core);
             if let Configuration::Native { core, .. } = profile.config {
                 if select(&profile, Core::Mihomo).unwrap().core != core {
                     *translated.entry(profile.protocol().to_owned()).or_insert(0) += 1;
@@ -81,6 +81,25 @@ fn parses_each_successful_response_offline() {
                             .map(|entry| &entry.reason)
                             .collect::<Vec<_>>()
                     );
+                    let copied = &imported.profiles[0];
+                    assert_eq!(copied.name, profile.name);
+                    // Compare the two representations through an independent
+                    // adapter so the native fast path cannot bypass translation.
+                    let other = Core::ALL.into_iter().find(|&target| {
+                        target != core && select(&profile, target).unwrap().core == target
+                    });
+                    if let Some(other) = other {
+                        assert!(
+                            configuration(&profile, other) == configuration(copied, other),
+                            "configuration changed on link round trip at response {bodies}, link {generated_links}"
+                        );
+                    } else {
+                        assert_eq!(
+                            copied.source_identity().unwrap(),
+                            profile.source_identity().unwrap()
+                        );
+                        assert_eq!(select(copied, core).unwrap().core, core);
+                    }
                     generated_links += 1;
                 }
             }
@@ -101,11 +120,18 @@ fn parses_each_successful_response_offline() {
     );
     assert_eq!(translated.get("hysteria"), Some(&401));
     assert!(translated.get("vless").copied().unwrap_or_default() >= 143);
-    assert_eq!(accepted + rejected, total);
+    assert_eq!(generated_links, 546);
     eprintln!("offline corpus: {accepted} accepted, {rejected} rejected ({reasons:?})");
     eprintln!(
         "per response: {replies:?}; generated links: {generated_links}; translated: {translated:?}"
     );
+}
+
+#[test]
+fn link_names_ending_in_a_colon_are_not_yaml_mappings() {
+    let report = parse(b"socks5://example.invalid:1080#Office:");
+    assert_eq!(report.profiles.len(), 1);
+    assert_eq!(report.profiles[0].name, "Office:");
 }
 
 #[test]

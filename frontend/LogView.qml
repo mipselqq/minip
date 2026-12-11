@@ -76,15 +76,6 @@ Item {
         if (lines.length) backend.copy(lines.join("\n"))
     }
 
-    function coreName(core) {
-        switch (core) {
-        case "xray": return "Xray"
-        case "sing_box": return "sing-box"
-        case "mihomo": return "Mihomo"
-        default: return qsTr("Unknown core")
-        }
-    }
-
     function sourceName(source) {
         switch (source) {
         case "active": return qsTr("Profile")
@@ -123,7 +114,7 @@ Item {
     }
 
     function context(entry) {
-        let text = qsTr("%1 · %2 · %3").arg(coreName(entry.core))
+        let text = qsTr("%1 · %2 · %3").arg(backend.coreName(entry.core || "") || qsTr("Unknown core"))
                     .arg(sourceName(entry.source)).arg(entry.stream || "—")
         if (entry.session !== undefined && entry.session !== null)
             text += qsTr(" · Session %1").arg(entry.session)
@@ -231,7 +222,7 @@ Item {
             }
 
             Shortcut {
-                sequence: StandardKey.Copy
+                sequences: [StandardKey.Copy]
                 enabled: log.activeFocus && view.selectionAnchor !== 0
                 onActivated: view.copySelection()
             }

@@ -1,6 +1,6 @@
 use anyhow::{Context, Result, bail};
 use minip_backend::{
-    control::{Control, Request},
+    control::{Control, MAX_REQUEST_BYTES, Request},
     core_log::Subscriber,
     platform,
     runtime::Runner,
@@ -8,15 +8,13 @@ use minip_backend::{
 };
 use serde_json::json;
 use std::{
-    io::{self, BufRead},
+    io::{self, BufRead, Read},
     net::SocketAddr,
 };
 use tokio::{
     io::AsyncWriteExt,
     sync::{mpsc, watch},
 };
-
-const MAX_REQUEST: usize = 32 * 1024 * 1024;
 
 #[tokio::main]
 async fn main() {
@@ -70,32 +68,40 @@ async fn run() -> Result<()> {
         let mut reader = io::stdin().lock();
         let mut line = Vec::new();
         loop {
-            let count = bounded_line(&mut reader, &mut line)?;
-            if !count {
+            line.clear();
+            let count = reader
+                .by_ref()
+                .take(MAX_REQUEST_BYTES as u64 + 1)
+                .read_until(b'\n', &mut line)?;
+            if count == 0 {
                 break;
             }
-            match serde_json::from_slice::<Request>(&line) {
-                Ok(request) => {
-                    if command.blocking_send(request).is_err() {
-                        break;
-                    }
+            let (id, message) = if count > MAX_REQUEST_BYTES {
+                if !line.ends_with(b"\n") {
+                    reader.skip_until(b'\n')?;
                 }
-                Err(_) => {
-                    let id = serde_json::from_slice::<serde_json::Value>(&line)
-                        .ok()
-                        .and_then(|value| value["id"].as_u64());
-                    let failure = json!({"scope":"operation","stage":"validation","cause":"invalid_input","message":"invalid request"});
-                    let event = id.map_or_else(
-                        || json!({"event":"diagnostic","failure":failure}),
-                        |id| json!({"reply":id,"ok":false,"failure":failure}),
-                    );
-                    let Some(errors) = errors.upgrade() else {
-                        break;
-                    };
-                    if errors.blocking_send(event).is_err() {
-                        break;
-                    }
+                (None, "request exceeds size limit")
+            } else if let Ok(request) = serde_json::from_slice::<Request>(&line) {
+                if command.blocking_send(request).is_err() {
+                    break;
                 }
+                continue;
+            } else {
+                let id = serde_json::from_slice::<serde_json::Value>(&line)
+                    .ok()
+                    .and_then(|value| value["id"].as_u64());
+                (id, "invalid request")
+            };
+            let failure = json!({"scope":"operation","stage":"validation","cause":"invalid_input","message":message});
+            let event = id.map_or_else(
+                || json!({"event":"diagnostic","failure":failure}),
+                |id| json!({"reply":id,"ok":false,"failure":failure}),
+            );
+            let Some(errors) = errors.upgrade() else {
+                break;
+            };
+            if errors.blocking_send(event).is_err() {
+                break;
             }
         }
         Ok::<(), io::Error>(())
@@ -121,24 +127,4 @@ async fn run() -> Result<()> {
     monitor.abort();
     writer.await??;
     result
-}
-
-fn bounded_line(reader: &mut impl BufRead, line: &mut Vec<u8>) -> io::Result<bool> {
-    line.clear();
-    loop {
-        let chunk = reader.fill_buf()?;
-        if chunk.is_empty() {
-            return Ok(!line.is_empty());
-        }
-        let end = chunk.iter().position(|byte| *byte == b'\n');
-        let count = end.map_or(chunk.len(), |index| index + 1);
-        if count > MAX_REQUEST - line.len() {
-            return Err(io::Error::other("request exceeds size limit"));
-        }
-        line.extend_from_slice(&chunk[..count]);
-        reader.consume(count);
-        if end.is_some() {
-            return Ok(true);
-        }
-    }
 }

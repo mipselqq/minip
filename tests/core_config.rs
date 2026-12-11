@@ -6,10 +6,9 @@ use minip_backend::{
 use std::process::{Command, Stdio};
 
 #[test]
+#[cfg_attr(not(test_cores), ignore = "requires MINIP_TEST_CORE_DIR")]
 fn real_core_config_checks() {
-    let Some(dir) = std::env::var_os("MINIP_TEST_CORE_DIR") else {
-        return;
-    };
+    let dir = std::env::var_os("MINIP_TEST_CORE_DIR").expect("set MINIP_TEST_CORE_DIR");
     let dir = std::fs::canonicalize(dir).unwrap();
     let data = tempfile::tempdir().unwrap();
     let policy =

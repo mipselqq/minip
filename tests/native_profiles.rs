@@ -183,10 +183,9 @@ fn unsupported_required_options_keep_native_behavior() {
 }
 
 #[test]
+#[cfg_attr(not(test_cores), ignore = "requires MINIP_TEST_CORE_DIR")]
 fn installed_cores_validate_translated_configs_offline() {
-    let Some(dir) = std::env::var_os("MINIP_TEST_CORE_DIR") else {
-        return;
-    };
+    let dir = std::env::var_os("MINIP_TEST_CORE_DIR").expect("set MINIP_TEST_CORE_DIR");
     let dir = std::fs::canonicalize(dir).unwrap();
     let temp = tempfile::tempdir().unwrap();
     let vless = from_xray(xray_vless());
@@ -211,4 +210,28 @@ fn installed_cores_validate_translated_configs_offline() {
             );
         }
     }
+}
+
+#[test]
+fn refresh_identity_keeps_native_endpoint_and_name_across_adapters() {
+    let link = parse_link("socks5://example.test:1080#Local").unwrap();
+    let identity = link.source_identity().unwrap();
+    for body in [
+        json!({"remarks":"Local", "outbounds":[{"protocol":"freedom"}, {"protocol":"socks",
+            "settings":{"servers":[{"address":"EXAMPLE.test","port":1080}]}}]}),
+        json!({"name":"Local", "outbounds":[{"type":"socks","server":"example.test","server_port":1080}]}),
+    ] {
+        let profile = import(body);
+        assert_eq!(profile.source_identity().unwrap(), identity);
+        assert_eq!(profile.protocol(), "socks");
+    }
+    let mihomo = |port| {
+        import(json!({"proxies":[{"type":"socks5","name":"Local",
+        "server":"example.test","port":port}]}))
+    };
+    assert_eq!(mihomo(1080).protocol(), "socks5");
+    assert_ne!(
+        mihomo(1080).source_identity().unwrap(),
+        mihomo(1081).source_identity().unwrap()
+    );
 }

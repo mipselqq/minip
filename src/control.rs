@@ -1,3 +1,6 @@
+mod paste;
+use paste::ManualGroup;
+
 use crate::{
     adapter::{Core, select, select_with_profile},
     connections::Connections,
@@ -6,11 +9,14 @@ use crate::{
     http::{self, Verified},
     platform::{self, Network},
     profile::{Import, parse},
-    routing::{Action, Document, Matcher, RulesetRef, Rulesets},
+    routing::{self, Action, Document, Matcher, RulesetRef, Rulesets},
     ruleset,
     runtime::{ConfiguredCore, CoreRequest, Proxy, Runner, Session, Traffic},
-    speed::{self, Candidate, Plan, Progress, ResultSet, ScanCounters, ScanTelemetry, Status},
-    state::{self, Id, Intent, Measurement, Mode, Modes, Routing, Settings, State, Store},
+    speed::{
+        self, Candidate, History, Plan, Progress, Rank, ResultSet, ScanCounters, ScanTelemetry,
+        Status,
+    },
+    state::{self, Id, Intent, Mode, Modes, Routing, Settings, State, Store},
     tun::{Launcher, Tun},
 };
 use anyhow::{Context, Result, ensure};
@@ -30,6 +36,8 @@ use tokio::{
 };
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
+
+pub const MAX_REQUEST_BYTES: usize = 32 * 1024 * 1024;
 
 #[derive(Debug, Deserialize)]
 pub struct Request {
@@ -55,6 +63,7 @@ pub enum Command {
         after: u64,
     },
     Defaults,
+    SettingsContext,
     Select {
         profile: Option<Id>,
     },
@@ -84,6 +93,13 @@ pub enum Command {
     },
     ReorderGroups {
         groups: Vec<Id>,
+    },
+    InspectPaste {
+        text: String,
+    },
+    ImportText {
+        text: String,
+        name: Option<String>,
     },
     Paste {
         group: Id,
@@ -154,6 +170,41 @@ enum Health {
     Checking,
     Connected { result: Verified },
     VerificationFailed { failure: Failure },
+}
+
+impl Health {
+    fn indicator(&self) -> &'static str {
+        match self {
+            Self::Checking => "checking",
+            Self::Connected { .. } => "connected",
+            Self::VerificationFailed { failure }
+                if matches!(
+                    failure.scope,
+                    Scope::Client | Scope::Network | Scope::Service
+                ) =>
+            {
+                "unavailable"
+            }
+            Self::VerificationFailed { .. } => "verification_failed",
+        }
+    }
+}
+
+fn profile_failure_key(outcome: &Value) -> Option<&Value> {
+    match outcome["outcome"].as_str() {
+        Some("probe_failed" | "failed") if outcome["failure"]["scope"] == "profile" => {
+            outcome.get("key")
+        }
+        Some("deferred" | "screening") => outcome.get("last_failure_key"),
+        _ => None,
+    }
+}
+
+struct Verification {
+    core: Core,
+    revision: String,
+    passed: bool,
+    completed_at: Instant,
 }
 
 struct Active {
@@ -326,11 +377,11 @@ enum Completion {
 
 struct ActiveScan {
     task: Task,
-    includes_pool: bool,
+    uses_balancing_setting: bool,
     started: Instant,
     with_deadlines: bool,
     probe_only: bool,
-    outcomes: BTreeMap<Id, Status>,
+    outcomes: BTreeMap<Id, Progress>,
     cleared: HashSet<Id>,
     telemetry: Arc<ScanTelemetry>,
     ranks: LiveRanks,
@@ -338,15 +389,6 @@ struct ActiveScan {
 
 const RANK_INTERVAL: Duration = Duration::from_millis(100);
 const RANK_CHUNK_SIZE: usize = 128;
-
-#[derive(Clone, PartialEq, Serialize)]
-struct Rank {
-    profile: Id,
-    place: f64,
-    estimated_ms: f64,
-    headers_us: u64,
-    mbps: f64,
-}
 
 struct LiveRanks {
     rows: Vec<Rank>,
@@ -436,7 +478,7 @@ pub struct Control {
     archive: Option<Task>,
     scan: Option<ActiveScan>,
     preview: Option<(Id, State)>,
-    health_by_profile: HashMap<Id, bool>,
+    health_by_profile: HashMap<Id, Verification>,
     closing: usize,
     closing_tun: usize,
     cleanup: mpsc::UnboundedSender<bool>,
@@ -500,7 +542,16 @@ impl Control {
         mut commands: mpsc::Receiver<Request>,
         mut network: watch::Receiver<Network>,
     ) -> Result<()> {
-        self.emit(json!({"event":"hello", "protocol":1, "proxy":null, "capabilities":["core_logs","connection_modes","session_traffic"]}))
+        self.emit(json!({
+            "event":"hello", "protocol":1, "proxy":null, "max_request_bytes":MAX_REQUEST_BYTES,
+            "capabilities":["core_logs","connection_modes","session_traffic","speedtest","defaults","settings_context"],
+            "catalog":{
+                "cores":Core::ALL.map(Core::description),
+                "routes":routing::BUILTINS,
+                "new_route_text":format!("{}\n", routing::DIRECT),
+                "routing_help":routing::COPY_HELP,
+            }
+        }))
             .await;
         if platform::autostart(self.store.state.settings.autostart).is_err() {
             self.emit(json!({"event":"diagnostic","failure":io_failure(Stage::Setup, "could not reconcile desktop autostart")})).await;
@@ -629,7 +680,8 @@ impl Control {
     }
 
     fn connection_json(&self) -> Value {
-        let active = self.active.as_ref().filter(|active| active.usable()).map(|active| {
+        let usable = self.active.as_ref().filter(|active| active.usable());
+        let active = usable.map(|active| {
             let until = self.next_check.map(|when| when.saturating_duration_since(Instant::now()).as_millis());
             let proxy = self.proxy.as_ref().map(|proxy| proxy.endpoint);
             let modes = Modes { proxy: proxy.is_some(), tun: active.capture.is_some() };
@@ -648,7 +700,22 @@ impl Control {
         } else {
             "disconnected"
         };
-        json!({"intent":self.store.state.intent,"network":self.network,"pending":self.transition.as_ref().map(|pending| pending.task.id),
+        let intent = &self.store.state.intent;
+        let desired = self.desired_intent();
+        let indicator = match usable {
+            Some(active) => {
+                Some(json!({"profile":active.profile,"state":active.health.indicator()}))
+            }
+            None if phase == "waiting_for_network" => intent
+                .selected
+                .as_ref()
+                .map(|id| json!({"profile":id,"state":"verification_failed"})),
+            None => None,
+        };
+        json!({"intent":intent,"network":self.network,"pending":self.transition.as_ref().map(|pending| pending.task.id),
+            "can_connect":desired.modes.enabled(),
+            "can_disconnect":intent.requested || desired.requested || usable.is_some(),
+            "indicator":indicator,
             "pending_intent":self.transition.as_ref().map(|pending| &pending.intent),
             "phase":phase,"active":active,"failure":self.connection_error,"cleanup":self.closing,
             "retry_in_ms":self.recover.map(|when| when.saturating_duration_since(Instant::now()).as_millis())})
@@ -692,6 +759,40 @@ impl Control {
             .await;
     }
 
+    fn matches_measurement(&self, entry: &state::Entry, core: Core, key: &Value) -> bool {
+        let settings = &self.store.state.settings;
+        key["profile"] == entry.id
+            && key["network"] == self.network.key
+            && key["endpoint"] == settings.speed_endpoint
+            && key["core"] == json!(core)
+            && key["revision"]
+                == entry
+                    .profile
+                    .measurement_revision(settings.background_balancing)
+    }
+
+    fn current_outcome(&self, entry: &state::Entry, core: Option<Core>) -> Option<&Value> {
+        let outcome = self.store.state.scan_outcomes.get(&entry.id)?;
+        let key = outcome.get("key").or_else(|| outcome.get("measurement"))?;
+        self.matches_measurement(entry, core?, key)
+            .then_some(outcome)
+    }
+
+    fn known_failure(&self, entry: &state::Entry, core: Core) -> bool {
+        if let Some(check) = self.health_by_profile.get(&entry.id)
+            && check.core == core
+            && check.revision == entry.profile.revision()
+        {
+            return !check.passed;
+        }
+        self.store
+            .state
+            .scan_outcomes
+            .get(&entry.id)
+            .and_then(profile_failure_key)
+            .is_some_and(|key| self.matches_measurement(entry, core, key))
+    }
+
     fn snapshot(&self) -> Value {
         let state = &self.store.state;
         let mut scan_outcomes = BTreeMap::new();
@@ -701,17 +802,8 @@ impl Control {
             let portable = entry.profile.portable();
             let portable = portable.as_deref().map_err(|&error| error);
             let adapter = select_with_profile(&entry.profile, portable, state.settings.preferred_core).ok();
-            if let Some(outcome) = state.scan_outcomes.get(&entry.id) {
-                let kind = outcome["outcome"].as_str();
-                let key = &outcome["key"];
-                if !matches!(kind, Some("probed" | "probe_failed"))
-                    || (key["network"] == self.network.key.as_str()
-                        && key["endpoint"] == state.settings.speed_endpoint.as_str()
-                        && key["revision"] == entry.profile.measurement_revision(state.settings.background_balancing).as_str()
-                        && adapter.as_ref().is_some_and(|choice| key["core"] == json!(choice.core)))
-                {
-                    scan_outcomes.insert(&entry.id, outcome);
-                }
+            if let Some(outcome) = self.current_outcome(entry, adapter.as_ref().map(|choice| choice.core)) {
+                scan_outcomes.insert(&entry.id, outcome);
             }
             json!({
                 "id":entry.id,"group":entry.group,"source":entry.source,"name":entry.profile.name,"protocol":entry.profile.protocol(),
@@ -781,9 +873,15 @@ impl Control {
             Command::SubscribeCoreLogs { enabled, after } => {
                 self.log_subscription.send_replace(enabled.then_some(after));
             }
-            Command::Defaults => {
+            Command::Defaults | Command::SettingsContext => {
                 let mut defaults = Settings::default();
                 defaults.identity.hwid = self.store.state.settings.identity.hwid.clone();
+                if matches!(command, Command::SettingsContext) {
+                    return Ok(json!({
+                        "defaults":defaults,
+                        "happ_user_agent":defaults.identity.user_agent(http::happ_day()),
+                    }));
+                }
                 return Ok(serde_json::to_value(defaults)?);
             }
             Command::Select { profile } => {
@@ -842,10 +940,7 @@ impl Control {
                         .await?;
                     return Ok(json!({"operation":id}));
                 } else {
-                    let routing = self.transition.as_ref().map_or_else(
-                        || self.store.state.routing.clone(),
-                        |pending| pending.routing.clone(),
-                    );
+                    let routing = self.desired_routing().clone();
                     self.validate_launch(&intent, &routing)?;
                     self.stop_transition(true).await?;
                     self.recovery_attempts = 0;
@@ -926,47 +1021,15 @@ impl Control {
                 self.store.commit(state)?;
                 self.changed("groups").await;
             }
+            Command::InspectPaste { text } => {
+                return Ok(json!({"subscriptions":paste::subscription_count(&text)}));
+            }
+            Command::ImportText { text, name } => {
+                let target = name.map(ManualGroup::New);
+                return self.paste(&text, target).await;
+            }
             Command::Paste { group, text } => {
-                ensure!(
-                    self.store
-                        .state
-                        .groups
-                        .iter()
-                        .any(|entry| entry.id == group && entry.managed_by.is_none()),
-                    "expected a manual group"
-                );
-                let (urls, links): (Vec<_>, Vec<_>) = text
-                    .lines()
-                    .map(str::trim)
-                    .partition(|line| state::subscription_url(line).is_ok());
-                let Import {
-                    profiles, rejected, ..
-                } = parse(links.join("\n").as_bytes());
-                let mut state = self.store.state.clone();
-                state.profiles.extend(
-                    profiles
-                        .into_iter()
-                        .map(|profile| state::new_entry(group.clone(), None, profile)),
-                );
-                self.store.commit(state)?;
-                self.changed("profiles").await;
-                let mut operations = Vec::new();
-                for url in urls {
-                    if let Ok(id) = self
-                        .start_fetch(FetchTarget::Add {
-                            url: url.into(),
-                            group: Some(group.clone()),
-                        })
-                        .await
-                    {
-                        operations.push(id);
-                    } else {
-                        return Ok(
-                            json!({"rejected":rejected,"operations":operations,"remaining":"subscription fetch limit reached"}),
-                        );
-                    }
-                }
-                return Ok(json!({"rejected":rejected,"operations":operations}));
+                return self.paste(&text, Some(ManualGroup::Existing(group))).await;
             }
             Command::AddSubscription { url, group } => {
                 let id = self.start_fetch(FetchTarget::Add { url, group }).await?;
@@ -995,7 +1058,9 @@ impl Control {
                 let normalized = name.to_lowercase();
                 let mut state = self.store.state.clone();
                 ensure!(
-                    !matches!(normalized.as_str(), "direct all" | "proxy all")
+                    !routing::BUILTINS
+                        .iter()
+                        .any(|rule| rule.name.to_lowercase() == normalized)
                         && !state.rules.iter().any(|item| {
                             Some(&item.id) != route.as_ref()
                                 && item.name.trim().to_lowercase() == normalized
@@ -1004,7 +1069,7 @@ impl Control {
                 );
                 let key = if let Some(key) = route {
                     ensure!(
-                        !matches!(key.as_str(), "proxy_all" | "direct_all"),
+                        routing::builtin(&key).is_none(),
                         "built-in policies are read-only"
                     );
                     let item = state
@@ -1086,8 +1151,7 @@ impl Control {
             Command::ApplySettings { settings } => {
                 settings.validate()?;
                 let mut state = self.store.state.clone();
-                let verify_changed = serde_json::to_value(&settings.probes)?
-                    != serde_json::to_value(&state.settings.probes)?;
+                let verify_changed = settings.probes != state.settings.probes;
                 let balancing_changed =
                     settings.background_balancing != state.settings.background_balancing;
                 let autostart_changed = settings.autostart != state.settings.autostart;
@@ -1110,12 +1174,16 @@ impl Control {
                         self.store
                             .state
                             .entry(id)
-                            .is_some_and(|entry| !entry.profile.is_xray_pool())
+                            .is_some_and(|entry| !entry.profile.supports_background_balancing())
                     });
-                    if self.scan.as_ref().is_some_and(|scan| scan.includes_pool) {
+                    if self
+                        .scan
+                        .as_ref()
+                        .is_some_and(|scan| scan.uses_balancing_setting)
+                    {
                         self.stop_scan(Failure::cancelled()).await;
                     }
-                    operation = self.restart_pool_session().await?;
+                    operation = self.restart_balancing_session().await?;
                 }
                 if preferred_changed && operation.is_none() {
                     operation = self.apply_preferred_core().await?;
@@ -1241,12 +1309,12 @@ impl Control {
         self.connect(intent, route).await.map(Some)
     }
 
-    async fn restart_pool_session(&mut self) -> Result<Option<u64>> {
+    async fn restart_balancing_session(&mut self) -> Result<Option<u64>> {
         let is_pool = |id: &str| {
             self.store
                 .state
                 .entry(id)
-                .is_some_and(|entry| entry.profile.is_xray_pool())
+                .is_some_and(|entry| entry.profile.supports_background_balancing())
         };
         let active_pool = self
             .active
@@ -1258,10 +1326,7 @@ impl Control {
         if !active_pool && !pending_pool {
             return Ok(None);
         }
-        let routing = self.transition.as_ref().map_or_else(
-            || self.store.state.routing.clone(),
-            |pending| pending.routing.clone(),
-        );
+        let routing = self.desired_routing().clone();
         let previous = self
             .transition
             .as_ref()
@@ -1413,7 +1478,7 @@ impl Control {
 
     async fn remove_routing(&mut self, route: Id) -> Result<Option<u64>> {
         ensure!(
-            !matches!(route.as_str(), "proxy_all" | "direct_all"),
+            routing::builtin(&route).is_none(),
             "built-in policies are read-only"
         );
         ensure!(
@@ -1429,7 +1494,7 @@ impl Control {
         let selected = self.store.state.routing == route;
         if selected && self.active.as_ref().is_some_and(Active::usable) {
             let operation = self
-                .apply_routing("proxy_all".into())
+                .apply_routing(routing::DEFAULT_ROUTE.into())
                 .await?
                 .expect("an active connection applies routing through a transition");
             self.transition
@@ -1449,7 +1514,7 @@ impl Control {
             state.intent.clone_from(previous);
         }
         if selected {
-            state.routing = "proxy_all".into();
+            state.routing = routing::DEFAULT_ROUTE.into();
         }
         state.rules.retain(|item| item.id != route);
         self.store.commit(state)?;
@@ -2161,7 +2226,15 @@ impl Control {
             }
         };
         if passed || profile_failure {
-            self.health_by_profile.insert(id.clone(), passed);
+            self.health_by_profile.insert(
+                id.clone(),
+                Verification {
+                    core: active.session.core,
+                    revision: active.profile_revision.clone(),
+                    passed,
+                    completed_at,
+                },
+            );
         }
         self.next_check = Some(completed_at + retry_delay(active.failures));
         self.connection().await;
@@ -2187,45 +2260,28 @@ impl Control {
         use rand::seq::IndexedRandom;
         let state = &self.store.state;
         let modes = state.intent.modes;
+        let history = History::new(state, &self.network.key);
         let mut choices: Vec<_> = state
             .profiles
             .iter()
-            .filter(|entry| {
-                entry.id != id
-                    && entry.missing_since_revision.is_none()
-                    && self.health_by_profile.get(&entry.id) != Some(&false)
-                    && select(&entry.profile, state.settings.preferred_core)
-                        .is_ok_and(|choice| self.runner.require(choice.core).is_ok())
+            .filter(|entry| entry.id != id && entry.missing_since_revision.is_none())
+            .filter_map(|entry| {
+                let core = select(&entry.profile, state.settings.preferred_core)
+                    .ok()?
+                    .core;
+                if self.known_failure(entry, core) {
+                    return None;
+                }
+                self.runner.require(core).ok()?;
+                Some((entry, history.get(entry, core).map(speed::estimate)))
             })
             .collect();
-        let estimate = |id: &str| -> Option<_> {
-            let entry = state.entry(id)?;
-            let chosen = select(&entry.profile, state.settings.preferred_core)
-                .ok()?
-                .core;
-            let revision = entry
-                .profile
-                .measurement_revision(state.settings.background_balancing);
-            state
-                .measurements
-                .iter()
-                .rev()
-                .find(|sample| {
-                    sample.profile == id
-                        && sample.revision == revision
-                        && sample.core == chosen
-                        && sample.network == self.network.key
-                        && sample.endpoint == state.settings.speed_endpoint
-                })
-                .map(crate::speed::estimate)
-        };
-        let best = choices.iter().filter_map(|entry| estimate(&entry.id)).min();
-        if let Some(best) = best {
-            choices.retain(|entry| estimate(&entry.id) == Some(best));
+        if let Some(best) = choices.iter().filter_map(|(_, estimate)| *estimate).min() {
+            choices.retain(|(_, estimate)| *estimate == Some(best));
         }
         let replacement = choices
             .choose(&mut rand::rng())
-            .map(|entry| (entry.id.clone(), entry.profile.name.clone()));
+            .map(|(entry, _)| (entry.id.clone(), entry.profile.name.clone()));
         let mut state = self.store.state.clone();
         let Some(entry) = state.profiles.iter_mut().find(|entry| entry.id == id) else {
             return;
@@ -2335,15 +2391,9 @@ impl Control {
         let url = match &target {
             FetchTarget::Add { url, group } => {
                 state::subscription_url(url)?;
-                ensure!(
-                    group.as_ref().is_none_or(|id| self
-                        .store
-                        .state
-                        .groups
-                        .iter()
-                        .any(|group| group.id == *id && group.managed_by.is_none())),
-                    "expected a manual group"
-                );
+                if let Some(id) = group {
+                    self.store.state.require_manual_group(id)?;
+                }
                 url.clone()
             }
             FetchTarget::Refresh { source } => {
@@ -2636,24 +2686,7 @@ impl Control {
             .iter()
             .map(|entry| (&entry.id, entry))
             .collect();
-        let histories: HashMap<_, _> = state
-            .measurements
-            .iter()
-            .filter(|sample| {
-                sample.network == self.network.key
-                    && sample.endpoint == state.settings.speed_endpoint
-            })
-            .map(|sample| {
-                (
-                    (
-                        sample.profile.as_str(),
-                        sample.core,
-                        sample.revision.as_str(),
-                    ),
-                    sample,
-                )
-            })
-            .collect();
+        let histories = History::new(state, &self.network.key);
         let mut unique = HashSet::new();
         let mut candidates = Vec::new();
         for id in profiles {
@@ -2664,12 +2697,7 @@ impl Control {
             let core = select(&entry.profile, state.settings.preferred_core)
                 .map_err(anyhow::Error::msg)?
                 .core;
-            let revision = entry
-                .profile
-                .measurement_revision(state.settings.background_balancing);
-            let history = histories
-                .get(&(id.as_str(), core, revision.as_str()))
-                .map(|sample| (*sample).clone());
+            let history = histories.get(entry, core).cloned();
             candidates.push(Candidate {
                 id,
                 profile: entry.profile.clone(),
@@ -2678,9 +2706,9 @@ impl Control {
             });
         }
         let total = candidates.len();
-        let includes_pool = candidates
+        let uses_balancing_setting = candidates
             .iter()
-            .any(|candidate| candidate.profile.is_xray_pool());
+            .any(|candidate| candidate.profile.supports_background_balancing());
         let telemetry = ScanTelemetry::new(total);
         let plan = Plan {
             operation: id,
@@ -2734,7 +2762,7 @@ impl Control {
         });
         self.scan = Some(ActiveScan {
             task: Task { id, handle },
-            includes_pool,
+            uses_balancing_setting,
             started: Instant::now(),
             with_deadlines,
             probe_only,
@@ -2801,7 +2829,7 @@ impl Control {
         &mut self,
         id: u64,
         result: ResultSet,
-        mut outcomes: BTreeMap<Id, Status>,
+        mut outcomes: BTreeMap<Id, Progress>,
     ) {
         let mut state = self.store.state.clone();
         let profiles: HashSet<_> = state.profiles.iter().map(|entry| &entry.id).collect();
@@ -2813,24 +2841,40 @@ impl Control {
             .map(|sample| (sample.profile.clone(), sample))
             .collect();
         state.measurements.retain(|old| {
-            !matches!(outcomes.get(&old.profile), Some(Status::Failed { key, .. }) if key.matches(old))
-                && !samples.get(&old.profile).is_some_and(|sample| same_measurement_scope(old, sample))
+            !matches!(outcomes.get(&old.profile).map(|p| &p.status), Some(Status::Failed { key, .. }) if key.matches(old))
+                && !samples.get(&old.profile).is_some_and(|sample| old.key() == sample.key())
         });
         state.measurements.extend(samples.into_values());
         let data = json!({"coverage":result.coverage});
         state.scan_coverage = Some(result.coverage);
-        state.scan_outcomes = outcomes
-            .into_iter()
-            .map(|(profile, status)| {
-                let value = json!(Progress {
-                    profile: profile.clone(),
-                    status
-                });
-                (profile, value)
-            })
-            .collect();
+        // A partial scan leaves other profiles' keyed results intact.
+        // An inconclusive scan reports its skip without declaring recovery.
+        for (profile, progress) in &outcomes {
+            let mut value = json!(progress);
+            if matches!(
+                progress.status,
+                Status::Deferred { .. } | Status::Screening { .. }
+            ) && let Some(previous) = state.scan_outcomes.get(profile)
+                && let Some(key) = profile_failure_key(previous)
+            {
+                value["last_failure_key"] = key.clone();
+            }
+            state.scan_outcomes.insert(profile.clone(), value);
+        }
         let status = match self.store.commit(state) {
             Ok(()) => {
+                // Publication order can differ from actual observation order.
+                for entry in &self.store.state.profiles {
+                    if let Some(check) = self.health_by_profile.get(&entry.id)
+                        && let Some(progress) = outcomes.get(&entry.id)
+                        && progress.completed_at > check.completed_at
+                        && let Some(outcome) = self.current_outcome(entry, Some(check.core))
+                        && (matches!(outcome["outcome"].as_str(), Some("probed" | "confirmed"))
+                            || outcome["failure"]["scope"] == "profile")
+                    {
+                        self.health_by_profile.remove(&entry.id);
+                    }
+                }
                 if let Some(failure) = result.failure {
                     self.emit(json!({"event":"operation","operation":id,"phase":"failed","failure":failure,"data":data})).await;
                 } else {
@@ -2861,78 +2905,12 @@ impl Control {
         }
     }
 
-    fn ranks(&self, live: Option<&BTreeMap<Id, Status>>) -> Vec<Rank> {
-        let state = &self.store.state;
-        let entries: HashMap<_, _> = state
-            .profiles
-            .iter()
-            .map(|entry| (&entry.id, entry))
-            .collect();
-        let comparable = |sample: &&Measurement| {
-            sample.network == self.network.key
-                && sample.endpoint == state.settings.speed_endpoint
-                && entries.get(&sample.profile).is_some_and(|entry| {
-                    let actual = self
-                        .active
-                        .as_ref()
-                        .filter(|active| active.profile == entry.id)
-                        .map(|active| active.session.core);
-                    let core = actual.or_else(|| {
-                        select(&entry.profile, state.settings.preferred_core)
-                            .ok()
-                            .map(|choice| choice.core)
-                    });
-                    core == Some(sample.core)
-                        && entry
-                            .profile
-                            .measurement_revision(state.settings.background_balancing)
-                            == sample.revision
-                })
-        };
-        let mut current: HashMap<_, _> = state
-            .measurements
-            .iter()
-            .filter(comparable)
-            .map(|sample| (&sample.profile, sample))
-            .collect();
-        for (profile, status) in live.into_iter().flatten() {
-            match status {
-                Status::Confirmed { measurement } if comparable(&measurement) => {
-                    current.insert(profile, measurement);
-                }
-                Status::Failed { key, .. }
-                    if current
-                        .get(profile)
-                        .is_some_and(|sample| key.matches(sample)) =>
-                {
-                    current.remove(profile);
-                }
-                _ => {}
-            }
-        }
-        let mut samples: Vec<_> = state
-            .profiles
-            .iter()
-            .filter_map(|entry| current.get(&entry.id).copied())
-            .map(|sample| (speed::estimate(sample), sample))
-            .collect();
-        samples.sort_by_key(|(estimate, _)| *estimate);
-        let mut ranks = Vec::new();
-        let mut previous = 0;
-        for group in samples.chunk_by(|(left, _), (right, _)| left == right) {
-            let place = (2 * previous + group.len() + 1) as f64 / 2.0;
-            for (estimate, sample) in group {
-                ranks.push(Rank {
-                    profile: sample.profile.clone(),
-                    place,
-                    estimated_ms: estimate.millis(),
-                    headers_us: sample.headers_us,
-                    mbps: 8.0 * sample.bytes as f64 / sample.body_us as f64,
-                });
-            }
-            previous += group.len();
-        }
-        ranks
+    fn ranks(&self, live: Option<&BTreeMap<Id, Progress>>) -> Vec<Rank> {
+        let active = self
+            .active
+            .as_ref()
+            .map(|active| (active.profile.as_str(), active.session.core));
+        History::new(&self.store.state, &self.network.key).ranks(active, live)
     }
 
     async fn start_archive(&mut self, path: PathBuf, preview: bool) -> Result<u64> {
@@ -3126,10 +3104,10 @@ impl Control {
                     _ => false,
                 };
                 let event = json!({"event":"scan_progress","operation":id,"network_generation":generation,"result":progress});
-                let previous = outcomes.insert(progress.profile, progress.status);
+                let previous = outcomes.insert(progress.profile.clone(), progress);
                 if rank_changed
                     || matches!(
-                        previous,
+                        previous.map(|p| p.status),
                         Some(Status::Confirmed { .. } | Status::Failed { .. })
                     )
                 {
@@ -3350,14 +3328,6 @@ async fn forward_user_traffic(
     }
 }
 
-fn same_measurement_scope(left: &Measurement, right: &Measurement) -> bool {
-    left.profile == right.profile
-        && left.revision == right.revision
-        && left.core == right.core
-        && left.endpoint == right.endpoint
-        && left.network == right.network
-}
-
 fn operation_failure(stage: Stage, message: impl Into<String>) -> Failure {
     Failure::new(Scope::Operation, stage, Cause::InvalidInput, message)
 }
@@ -3523,6 +3493,265 @@ mod tests {
         assert!(reopened.state.intent.selected.is_none());
     }
 
+    fn scan_fixture(
+        temp: &tempfile::TempDir,
+    ) -> (Control, mpsc::Receiver<Value>, Vec<state::Measurement>) {
+        let mut store = Store::open(&temp.path().join("state")).unwrap();
+        let state = &mut store.state;
+        let group = state.group("Group".into());
+        let network = Network {
+            key: "wifi".into(),
+            ..Network::default()
+        };
+        let mut samples = Vec::new();
+        for port in [1080, 1081, 1082] {
+            let profile = parse(format!("socks5://example.invalid:{port}").as_bytes())
+                .profiles
+                .remove(0);
+            let entry = state::new_entry(group.clone(), None, profile);
+            samples.push(state::Measurement {
+                profile: entry.id.clone(),
+                revision: entry.profile.revision(),
+                core: state.settings.preferred_core,
+                endpoint: state.settings.speed_endpoint.clone(),
+                network: network.key.clone(),
+                headers_us: 1000,
+                body_us: 2000,
+                bytes: 100_000,
+            });
+            state.profiles.push(entry);
+        }
+        let (events, output) = mpsc::channel(16);
+        let (logs, _subscription) = watch::channel(None);
+        let control = Control::new(
+            store,
+            Runner::new(temp.path().into()),
+            "127.0.0.1:0".parse().unwrap(),
+            network,
+            events,
+            logs,
+        );
+        (control, output, samples)
+    }
+
+    fn probe_failure(sample: &state::Measurement) -> Value {
+        json!({
+            "profile":sample.profile, "outcome":"probe_failed",
+            "key":sample.key(), "failure":{"scope":"profile"}
+        })
+    }
+
+    #[tokio::test]
+    async fn failover_excludes_only_matching_profile_failures_without_erasing_ranks() {
+        for mismatch in [
+            "none", "profile", "network", "endpoint", "revision", "core", "scope",
+        ] {
+            let temp = tempfile::tempdir().unwrap();
+            let (mut control, mut output, samples) = scan_fixture(&temp);
+            let best = &samples[1];
+            // Selection requires the executable to be present. The test stops
+            // at the notification, before the replacement session starts.
+            fs::write(temp.path().join(best.core.binary()), []).unwrap();
+            let mut outcome = probe_failure(best);
+            match mismatch {
+                "none" => (),
+                "scope" => outcome["failure"]["scope"] = json!("service"),
+                field => outcome["key"][field] = json!("different"),
+            }
+            let state = &mut control.store.state;
+            state.scan_outcomes.insert(best.profile.clone(), outcome);
+            state.measurements.push(best.clone());
+            assert_eq!(control.ranks(None)[0].profile, best.profile);
+            control.failover(samples[0].profile.clone()).await;
+            let notification = output.try_recv().unwrap();
+            assert_eq!(notification["kind"], "missing_profile_verification_failed");
+            let expected = if mismatch == "none" {
+                &samples[2]
+            } else {
+                best
+            };
+            assert_eq!(
+                notification["replacement"]["id"], expected.profile,
+                "{mismatch}"
+            );
+        }
+    }
+
+    fn begin_scan(control: &mut Control, id: u64) {
+        control.scan = Some(ActiveScan {
+            task: Task {
+                id,
+                handle: tokio::spawn(std::future::pending()),
+            },
+            uses_balancing_setting: false,
+            started: Instant::now(),
+            with_deadlines: false,
+            probe_only: false,
+            outcomes: BTreeMap::new(),
+            cleared: HashSet::new(),
+            telemetry: ScanTelemetry::new(1),
+            ranks: LiveRanks::new(control.ranks(None)),
+        });
+    }
+
+    #[tokio::test]
+    async fn deferral_and_retained_failure_have_independent_networks() {
+        let temp = tempfile::tempdir().unwrap();
+        let (mut control, _output, samples) = scan_fixture(&temp);
+        let sample = &samples[0];
+        let id = sample.profile.clone();
+        let state = &mut control.store.state;
+        let mut outcome = json!({
+            "profile":id, "outcome":"deferred","stage":"get_headers",
+            "key":sample.key(), "last_failure_key":sample.key(),
+        });
+        outcome["key"]["network"] = json!("other");
+        state.scan_outcomes.insert(id.clone(), outcome);
+        let entry = &control.store.state.profiles[0];
+        assert!(control.known_failure(entry, sample.core));
+        assert!(control.snapshot()["scan_outcomes"].get(&id).is_none());
+        control.network.key = "other".into();
+        assert!(!control.known_failure(entry, sample.core));
+        assert_eq!(
+            control.snapshot()["scan_outcomes"][&id]["outcome"],
+            "deferred"
+        );
+    }
+
+    #[tokio::test]
+    async fn deferral_preserves_failure_until_a_conclusive_result() {
+        let temp = tempfile::tempdir().unwrap();
+        let (mut control, _output, samples) = scan_fixture(&temp);
+        let sample = &samples[0];
+        let id = sample.profile.clone();
+        control
+            .store
+            .state
+            .scan_outcomes
+            .insert(id.clone(), probe_failure(sample));
+        for operation in 1..=3 {
+            let confirmed = operation == 3;
+            let status = if confirmed {
+                Status::Confirmed {
+                    measurement: sample.clone(),
+                }
+            } else {
+                Status::Deferred {
+                    key: sample.clone().into(),
+                    stage: Stage::GetHeaders,
+                }
+            };
+            control
+                .publish_scan(
+                    operation,
+                    ResultSet {
+                        samples: if confirmed {
+                            vec![sample.clone()]
+                        } else {
+                            vec![]
+                        },
+                        coverage: state::ScanCoverage {
+                            total: 1,
+                            attempted: 1,
+                            confirmed: usize::from(confirmed),
+                            skipped: usize::from(!confirmed),
+                            stop: "completed".into(),
+                        },
+                        failure: None,
+                    },
+                    BTreeMap::from([(
+                        id.clone(),
+                        Progress {
+                            profile: id.clone(),
+                            completed_at: Instant::now(),
+                            status,
+                        },
+                    )]),
+                )
+                .await;
+            assert_eq!(
+                control.known_failure(&control.store.state.profiles[0], sample.core),
+                !confirmed
+            );
+            assert_eq!(
+                control.snapshot()["scan_outcomes"][&id]["outcome"],
+                if confirmed { "confirmed" } else { "deferred" }
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn partial_scan_preserves_other_failures_and_newer_session_checks() {
+        let temp = tempfile::tempdir().unwrap();
+        let (mut control, _output, samples) = scan_fixture(&temp);
+        let untouched = &samples[0];
+        let state = &mut control.store.state;
+        state
+            .scan_outcomes
+            .insert(untouched.profile.clone(), probe_failure(untouched));
+        state.measurements.push(untouched.clone());
+        let measured = Instant::now();
+        let failed_check = |sample: &state::Measurement, completed_at| Verification {
+            core: sample.core,
+            revision: sample.revision.clone(),
+            passed: false,
+            completed_at,
+        };
+        let generation = control.network.generation;
+        begin_scan(&mut control, 30);
+        control.health_by_profile.insert(
+            samples[1].profile.clone(),
+            failed_check(&samples[1], measured - Duration::from_secs(1)),
+        );
+        // Both replies are delivered late. Only the first check predates the measurements.
+        control.health_by_profile.insert(
+            samples[2].profile.clone(),
+            failed_check(&samples[2], measured + Duration::from_secs(1)),
+        );
+        for sample in &samples[1..] {
+            control
+                .complete(Completion::ScanProgress(
+                    30,
+                    generation,
+                    Progress {
+                        completed_at: measured,
+                        profile: sample.profile.clone(),
+                        status: Status::Confirmed {
+                            measurement: sample.clone(),
+                        },
+                    },
+                ))
+                .await;
+        }
+        control
+            .complete(Completion::ScanCompleted(
+                30,
+                generation,
+                ResultSet {
+                    samples: samples[1..].to_vec(),
+                    coverage: state::ScanCoverage {
+                        total: 2,
+                        attempted: 2,
+                        confirmed: 2,
+                        skipped: 0,
+                        stop: "completed".into(),
+                    },
+                    failure: None,
+                },
+            ))
+            .await;
+        let failures: Vec<_> = control
+            .store
+            .state
+            .profiles
+            .iter()
+            .zip(&samples)
+            .map(|(entry, sample)| control.known_failure(entry, sample.core))
+            .collect();
+        assert_eq!(failures, [true, false, true]);
+        assert_eq!(control.ranks(None).len(), 3);
+    }
+
     #[test]
     fn live_rank_chunks_are_bounded_and_include_removals() {
         let rank = |i| Rank {
@@ -3576,7 +3805,7 @@ mod tests {
             let core = select(&entry.profile, state.settings.preferred_core)
                 .unwrap()
                 .core;
-            samples.push(Measurement {
+            samples.push(state::Measurement {
                 profile: entry.id.clone(),
                 revision: entry.profile.revision(),
                 core,
@@ -3597,27 +3826,12 @@ mod tests {
         let proxy_addr = "127.0.0.1:0".parse().unwrap();
         let runner = Runner::new(temp.path().into());
         let mut control = Control::new(store, runner, proxy_addr, network, events, logs);
-        let begin = |control: &mut Control, id| {
-            control.scan = Some(ActiveScan {
-                task: Task {
-                    id,
-                    handle: tokio::spawn(std::future::pending()),
-                },
-                includes_pool: false,
-                started: Instant::now(),
-                with_deadlines: false,
-                probe_only: false,
-                outcomes: BTreeMap::new(),
-                cleared: HashSet::new(),
-                telemetry: ScanTelemetry::new(1),
-                ranks: LiveRanks::new(control.ranks(None)),
-            });
-        };
         let progress = |id, generation| {
             Completion::ScanProgress(
                 id,
                 generation,
                 Progress {
+                    completed_at: Instant::now(),
                     profile: samples[1].profile.clone(),
                     status: Status::Confirmed {
                         measurement: samples[1].clone(),
@@ -3626,7 +3840,27 @@ mod tests {
             )
         };
 
-        begin(&mut control, 41);
+        // Later samples outside the scope must not hide a matching result.
+        for field in ["network", "endpoint", "revision", "core"] {
+            let mut other = samples[0].clone();
+            other.headers_us = 1;
+            match field {
+                "network" => other.network.push('2'),
+                "endpoint" => other.endpoint.push('2'),
+                "revision" => other.revision.push('2'),
+                _ => other.core = Core::Mihomo,
+            }
+            control.store.state.measurements.push(other);
+        }
+        let ranks = control.ranks(None);
+        assert_eq!(ranks.len(), 2);
+        assert_eq!(ranks[0].headers_us, samples[0].headers_us);
+        let history = History::new(&control.store.state, &control.network.key);
+        let running = history.ranks(Some((&samples[0].profile, Core::Mihomo)), None);
+        assert_eq!(running[0].headers_us, 1);
+        control.store.state.measurements.truncate(2);
+
+        begin_scan(&mut control, 41);
         control.complete(progress(41, 2)).await;
         assert!(control.scan.as_ref().unwrap().ranks.due.is_none());
         assert!(output.try_recv().is_err());
@@ -3666,7 +3900,7 @@ mod tests {
         assert_eq!(output.try_recv().unwrap()["phase"], "cancelled");
         assert!(control.command(checkpoint(41, 3)).await.unwrap().is_null());
         assert_eq!(control.ranks(None)[1].place, 2.0);
-        begin(&mut control, 42);
+        begin_scan(&mut control, 42);
         control.complete(progress(41, 3)).await;
         assert!(control.scan.as_ref().unwrap().outcomes.is_empty());
         control.complete(progress(42, 3)).await;
@@ -3704,7 +3938,7 @@ mod tests {
             control.command(Command::Snapshot).await.unwrap()["ui"],
             geometry
         );
-        begin(&mut control, 43);
+        begin_scan(&mut control, 43);
         control.complete(progress(43, 3)).await;
         assert_eq!(output.try_recv().unwrap()["event"], "scan_progress");
         let cleared = samples[1].profile.clone();
@@ -3788,9 +4022,7 @@ mod tests {
         client
     }
 
-    #[tokio::test]
-    async fn changing_entrypoints_preserves_the_applied_session_on_failure_and_cancel() {
-        let temp = tempfile::tempdir().unwrap();
+    async fn connected_proxy(temp: &tempfile::TempDir) -> Control {
         let mut store = Store::open(&temp.path().join("state")).unwrap();
         let mut state = store.state.clone();
         state.settings.probes[0].url = "https://127.0.0.1:1/".into();
@@ -3837,16 +4069,26 @@ while True:
         let (logs, _subscription) = watch::channel(None);
         let runner = Runner::new(temp.path().into()).with_proxy_port(proxy_addr.port());
         let mut control = Control::new(store, runner, proxy_addr, network, events, logs);
-        control.tun.helper = Some(helper.clone());
+        control.tun.helper = Some(helper);
 
         control
             .command(Command::Connect {
-                profile: profile.clone(),
+                profile,
                 mode: None,
             })
             .await
             .unwrap();
         finish_transition(&mut control).await;
+        control
+    }
+
+    #[tokio::test]
+    async fn changing_entrypoints_preserves_the_applied_session_on_failure_and_cancel() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut control = connected_proxy(&temp).await;
+        let proxy_addr = control.proxy.as_ref().unwrap().endpoint;
+        let helper = control.tun.helper.clone().unwrap();
+        let profile = control.active.as_ref().unwrap().profile.clone();
         let active = control.active.as_ref().unwrap();
         let original = active.epoch;
         let mut public = socks_client(control.proxy.as_ref().unwrap(), active).await;
@@ -4044,18 +4286,69 @@ while True:
         assert!(TcpStream::connect(proxy_addr).await.is_err());
     }
 
-    #[tokio::test(start_paused = true)]
+    #[tokio::test]
     async fn verification_delay_schedule_reaches_cap_and_restarts_after_success() {
-        let expected = [1, 1, 1, 2, 4, 8, 16, 30, 30, 30, 30, 1];
-        let failures = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 0, 1];
-        for (failures, seconds) in failures.into_iter().zip(expected) {
-            let time = Instant::now();
-            let check = tokio::spawn(deadline(Some(time + retry_delay(failures))));
-            advance(Duration::from_secs(seconds) - Duration::from_millis(1)).await;
-            assert!(!check.is_finished());
-            advance(Duration::from_millis(1)).await;
-            check.await.unwrap();
-            assert_eq!(time.elapsed(), Duration::from_secs(seconds));
+        let temp = tempfile::tempdir().unwrap();
+        let mut control = connected_proxy(&temp).await;
+        tokio::time::pause();
+        let session = control.active.as_ref().unwrap().epoch;
+        let network = control.network.generation;
+        let revision = control.store.state.revision;
+        let failures = [1, 1, 1, 2, 4, 8, 16, 30, 30, 30].map(|delay| (false, delay));
+        for (passed, seconds) in failures.into_iter().chain([(true, 30), (false, 1)]) {
+            control.start_check().await;
+            let check = control.checking.as_ref().unwrap().id;
+            let completed = Instant::now();
+            let success = || {
+                Ok(Verified {
+                    service: 0,
+                    ip: None,
+                    headers_us: Some(3000),
+                })
+            };
+            for (stale_session, stale_network) in [(session + 1, network), (session, network + 1)] {
+                control
+                    .verification(
+                        check,
+                        stale_session,
+                        stale_network,
+                        revision,
+                        completed,
+                        success(),
+                    )
+                    .await;
+                assert_eq!(control.checking.as_ref().unwrap().id, check);
+                assert!(control.next_check.is_none());
+            }
+            let result = if passed {
+                success()
+            } else {
+                Err(Failure::new(
+                    Scope::Profile,
+                    Stage::GetHeaders,
+                    Cause::Timeout,
+                    "expired",
+                ))
+            };
+            // Delayed processing must not move the next check past its deadline.
+            advance(Duration::from_millis(100)).await;
+            control
+                .verification(check, session, network, revision, completed, result)
+                .await;
+            assert!(control.checking.is_none());
+            assert_eq!(
+                control.next_check,
+                Some(completed + Duration::from_secs(seconds))
+            );
+            assert_eq!(
+                control.connection_json()["indicator"]["state"],
+                if passed {
+                    "connected"
+                } else {
+                    "verification_failed"
+                }
+            );
+            deadline(control.next_check).await;
         }
     }
 }

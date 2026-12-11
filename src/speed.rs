@@ -1,3 +1,6 @@
+mod history;
+pub(crate) use history::{History, Rank};
+
 use crate::{
     adapter::Core,
     core_log::{self, Source},
@@ -113,6 +116,7 @@ pub enum Status {
         key: MeasurementKey,
     },
     Screening {
+        key: MeasurementKey,
         headers_us: u64,
         body_us: u64,
         bytes: u64,
@@ -125,31 +129,63 @@ pub enum Status {
         key: MeasurementKey,
     },
     Deferred {
+        key: MeasurementKey,
         stage: Stage,
     },
 }
 
-#[derive(Debug, Serialize)]
-pub struct MeasurementKey {
-    profile: Id,
-    revision: String,
+#[derive(Debug, Eq, Hash, PartialEq, Serialize)]
+pub struct MeasurementKey<T = String> {
+    profile: T,
+    revision: T,
     core: Core,
-    endpoint: String,
-    network: String,
+    endpoint: T,
+    network: T,
+}
+
+impl Measurement {
+    pub(crate) fn key(&self) -> MeasurementKey<&str> {
+        MeasurementKey {
+            profile: &self.profile,
+            revision: &self.revision,
+            core: self.core,
+            endpoint: &self.endpoint,
+            network: &self.network,
+        }
+    }
+}
+
+impl From<Measurement> for MeasurementKey {
+    fn from(sample: Measurement) -> Self {
+        Self {
+            profile: sample.profile,
+            revision: sample.revision,
+            core: sample.core,
+            endpoint: sample.endpoint,
+            network: sample.network,
+        }
+    }
 }
 
 impl MeasurementKey {
     pub fn matches(&self, sample: &Measurement) -> bool {
-        self.profile == sample.profile
-            && self.revision == sample.revision
-            && self.core == sample.core
-            && self.endpoint == sample.endpoint
-            && self.network == sample.network
+        sample.key()
+            == MeasurementKey {
+                profile: &self.profile,
+                revision: &self.revision,
+                core: self.core,
+                endpoint: &self.endpoint,
+                network: &self.network,
+            }
     }
 }
 
 #[derive(Debug, Serialize)]
 pub struct Progress {
+    // Observation time precedes channel delivery and may precede publication
+    // of a finalist's median by several other downloads.
+    #[serde(skip)]
+    pub completed_at: Instant,
     pub profile: Id,
     #[serde(flatten)]
     pub status: Status,
@@ -694,17 +730,18 @@ struct Run<I> {
 }
 
 impl<I: ProbeIo> Run<I> {
-    async fn emit(&self, candidate: &Candidate, status: Status) {
+    async fn emit(&self, candidate: &Candidate, completed_at: Instant, status: Status) {
         let _ = self
             .progress
             .send(Progress {
+                completed_at,
                 profile: candidate.id.clone(),
                 status,
             })
             .await;
     }
 
-    async fn emit_failure(&self, candidate: &Candidate, failure: Failure) {
+    async fn emit_failure(&self, candidate: &Candidate, completed_at: Instant, failure: Failure) {
         self.plan.telemetry.update(|counts| counts.failed += 1);
         let key = self.measurement_key(candidate);
         let status = if self.plan.probe_only {
@@ -712,7 +749,7 @@ impl<I: ProbeIo> Run<I> {
         } else {
             Status::Failed { failure, key }
         };
-        self.emit(candidate, status).await;
+        self.emit(candidate, completed_at, status).await;
     }
 
     fn measurement_key(&self, candidate: &Candidate) -> MeasurementKey {
@@ -739,7 +776,15 @@ impl<I: ProbeIo> Run<I> {
         self.plan
             .telemetry
             .update(|counts| counts.fall_short_skipped = self.fall_short_skipped);
-        self.emit(candidate, Status::Deferred { stage }).await;
+        self.emit(
+            candidate,
+            Instant::now(),
+            Status::Deferred {
+                stage,
+                key: self.measurement_key(candidate),
+            },
+        )
+        .await;
     }
 
     async fn execute(&mut self, queue: VecDeque<Candidate>) -> Result<(), Failure> {
@@ -839,7 +884,8 @@ impl<I: ProbeIo> Run<I> {
                 let Some(result) = tasks.join_next().await else {
                     break;
                 };
-                let (ordinal, candidate, result) = result.map_err(|_| probe_worker_failure())?;
+                let (ordinal, candidate, completed_at, result) =
+                    result.map_err(|_| probe_worker_failure())?;
                 let ordinal = ordinal + sequence;
                 completed += 1;
                 self.plan
@@ -859,6 +905,7 @@ impl<I: ProbeIo> Run<I> {
                         if self.plan.probe_only {
                             self.emit(
                                 &candidate,
+                                completed_at,
                                 Status::Probed {
                                     headers_us: headers,
                                     key: self.measurement_key(&candidate),
@@ -874,7 +921,7 @@ impl<I: ProbeIo> Run<I> {
                             adaptive_skips += 1;
                             self.skip_fall_short(&candidate, failure.stage).await;
                         } else if self.plan.probe_only {
-                            self.emit_failure(&candidate, failure).await;
+                            self.emit_failure(&candidate, completed_at, failure).await;
                         } else {
                             fallback.push((ordinal, candidate));
                         }
@@ -966,7 +1013,7 @@ impl<I: ProbeIo> Run<I> {
                 self.skip_fall_short(candidate, failure.stage).await
             }
             Err(failure) if failure.scope == Scope::Profile => {
-                self.emit_failure(candidate, failure).await
+                self.emit_failure(candidate, Instant::now(), failure).await
             }
             Err(failure) => return Err(failure),
         }
@@ -994,7 +1041,7 @@ impl<I: ProbeIo> Run<I> {
                 self.finalists.insert(candidate.id.clone(), candidate);
             }
             Err(failure) if failure.scope == Scope::Profile => {
-                self.emit_failure(&candidate, failure).await
+                self.emit_failure(&candidate, Instant::now(), failure).await
             }
             Err(failure) => return Err(failure),
         }
@@ -1004,6 +1051,7 @@ impl<I: ProbeIo> Run<I> {
     async fn confirm(&mut self, candidate: &Candidate, measurement: Measurement) {
         self.emit(
             candidate,
+            Instant::now(),
             Status::Confirmed {
                 measurement: measurement.clone(),
             },
@@ -1051,7 +1099,7 @@ impl<I: ProbeIo> Run<I> {
         self.plan
             .telemetry
             .update(|counts| counts.phase = "confirming");
-        let mut confirmations = HashMap::<usize, Vec<Measurement>>::new();
+        let mut confirmations = HashMap::<usize, (Vec<Measurement>, Instant)>::new();
         // Alternate the order so a change in network capacity does not consistently favor one finalist.
         for index in close.iter().rev().chain(&close).copied() {
             let candidate = &self.finalists[&self.samples[index].profile];
@@ -1064,12 +1112,19 @@ impl<I: ProbeIo> Run<I> {
                 )
                 .await
             {
-                Ok(measurement) => confirmations.entry(index).or_default().push(measurement),
+                Ok(measurement) => {
+                    let now = Instant::now();
+                    let (samples, completed_at) = confirmations
+                        .entry(index)
+                        .or_insert_with(|| (Vec::new(), now));
+                    samples.push(measurement);
+                    *completed_at = now;
+                }
                 Err(failure) if failure.scope == Scope::Profile => {}
                 Err(failure) => return Err(failure),
             }
         }
-        for (index, mut samples) in confirmations {
+        for (index, (mut samples, completed_at)) in confirmations {
             if samples.len() == 2 {
                 samples.push(self.samples[index].clone());
                 samples.sort_by_key(estimate);
@@ -1077,6 +1132,7 @@ impl<I: ProbeIo> Run<I> {
                 let candidate = &self.finalists[&measurement.profile];
                 self.emit(
                     candidate,
+                    completed_at,
                     Status::Confirmed {
                         measurement: measurement.clone(),
                     },
@@ -1135,10 +1191,12 @@ impl<I: ProbeIo> Run<I> {
             resized = true;
             self.emit(
                 candidate,
+                Instant::now(),
                 Status::Screening {
                     headers_us: sample.headers_us,
                     body_us: sample.body_us,
                     bytes: sample.bytes,
+                    key: sample.into(),
                 },
             )
             .await;
@@ -1162,14 +1220,13 @@ impl<I: ProbeIo> Run<I> {
             .await
             .map_err(|failure| limits.classify(failure))?;
         let headers_us = http::micros(headers);
+        let key = self.measurement_key(candidate);
         Ok(Measurement {
-            profile: candidate.id.clone(),
-            revision: candidate
-                .profile
-                .measurement_revision(self.plan.runner.background_balancing()),
-            core: candidate.core,
-            endpoint: self.plan.endpoint.clone(),
-            network: self.plan.network.clone(),
+            profile: key.profile,
+            revision: key.revision,
+            core: key.core,
+            endpoint: key.endpoint,
+            network: key.network,
             headers_us,
             body_us: http::micros(body).max(1),
             bytes,
@@ -1210,7 +1267,7 @@ impl<P: Send + Sync> PendingProbe<P> {
         self,
         plan: Plan,
         io: impl ProbeIo<Probes = P>,
-    ) -> (usize, Candidate, Result<u64, Failure>) {
+    ) -> (usize, Candidate, Instant, Result<u64, Failure>) {
         let limits = RequestLimits {
             headers: FAST_HEADER_BUDGET,
             body: PROBE_BODY_LIMIT,
@@ -1224,7 +1281,7 @@ impl<P: Send + Sync> PendingProbe<P> {
             plan.telemetry
                 .note_headers(*headers, plan.deadline_multipliers.headers);
         }
-        (self.ordinal, self.candidate, result)
+        (self.ordinal, self.candidate, Instant::now(), result)
     }
 }
 

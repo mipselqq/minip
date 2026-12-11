@@ -1,0 +1,17 @@
+Apply the requested edits to the current configuration below. Preserve unrelated rules and their order. Return the complete updated profile as plain text.
+Start with "default direct" (host network) or "default proxy" (selected VPN server).
+For exceptions, use [proxy] or [direct], then one rule per line.
+Use keyword:TEXT for a case-insensitive hostname substring, domain:NAME for an exact match, suffix:NAME for a domain and its subdomains, or suffix:.NAME for subdomains only. Use regex:PATTERN for a Go regular expression.
+ip: matches a destination IPv4 or IPv6 address or CIDR range without triggering DNS resolution.
+srs:URL inserts portable destination rules from a binary sing-box ruleset at that line. Use its HTTP(S) URL.
+Sections may repeat. The first matching rule wins. Unmatched destinations use the default.
+Blank lines are allowed. A default alone is a complete profile.
+
+Example:
+default direct
+[proxy]
+keyword:youtube.com
+keyword:googlevideo.com
+ip:192.0.2.0/24
+
+Current configuration:

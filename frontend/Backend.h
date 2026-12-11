@@ -18,6 +18,7 @@ class Backend final : public QObject
     Q_PROPERTY(QVariantMap state READ state NOTIFY stateChanged)
     Q_PROPERTY(QVariantMap connection READ connection NOTIFY connectionChanged)
     Q_PROPERTY(QString proxy READ proxy NOTIFY connectionChanged)
+    Q_PROPERTY(QVariantMap catalog READ catalog NOTIFY readyChanged)
     Q_PROPERTY(QVariantMap capabilities READ capabilities NOTIFY readyChanged)
     Q_PROPERTY(QAbstractItemModel *applicationLog READ applicationLog CONSTANT)
     Q_PROPERTY(QAbstractItemModel *coreLog READ coreLog CONSTANT)
@@ -36,6 +37,7 @@ public:
     QVariantMap state() const { return m_state; }
     QVariantMap connection() const { return m_connection; }
     QString proxy() const;
+    QVariantMap catalog() const { return m_catalog; }
     QVariantMap capabilities() const { return m_capabilities; }
     QAbstractItemModel *applicationLog() { return &m_applicationLog; }
     QAbstractItemModel *coreLog() { return &m_coreLog; }
@@ -46,11 +48,12 @@ public:
     Q_INVOKABLE void setApplicationLogVisible(bool visible) { m_applicationLog.setPresent(visible); }
     Q_INVOKABLE void logNotice(const QString &text) { m_applicationLog.append(text); }
 
+    Q_INVOKABLE QString activityLabel(const QString &command) const;
     Q_INVOKABLE int request(const QString &command, const QVariantMap &fields = {});
     Q_INVOKABLE void shutdown(bool restart);
     Q_INVOKABLE void copy(const QString &text);
     Q_INVOKABLE QString clipboard() const;
-    Q_INVOKABLE QString happAgent() const;
+    Q_INVOKABLE QString coreName(const QString &id) const { return m_coreNames.value(id, id); }
     Q_INVOKABLE QString localPath(const QUrl &url) const;
 
     void start();
@@ -109,7 +112,8 @@ private:
     QHash<int, QString> m_requestedRoutes;
     QVariantMap m_state;
     QVariantMap m_connection;
-    QString m_proxy;
+    QVariantMap m_catalog;
+    QHash<QString, QString> m_coreNames;
     QVariantMap m_capabilities;
     int m_serial = 0;
     int m_snapshot = 0;
@@ -117,6 +121,7 @@ private:
     bool m_foreground = true;
     bool m_discardSnapshot = false;
     bool m_haveSnapshot = false;
+    qsizetype m_maxRequestBytes = 0;
     bool m_ready = false;
     bool m_stopping = false;
     bool m_restart = false;

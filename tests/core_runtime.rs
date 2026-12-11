@@ -16,10 +16,9 @@ use tokio::{
 };
 
 #[tokio::test]
+#[cfg_attr(not(test_cores), ignore = "requires MINIP_TEST_CORE_DIR")]
 async fn real_cores_route_traffic_and_report_process_exit() {
-    let Some(dir) = std::env::var_os("MINIP_TEST_CORE_DIR") else {
-        return;
-    };
+    let dir = std::env::var_os("MINIP_TEST_CORE_DIR").expect("set MINIP_TEST_CORE_DIR");
     let context = || minip_backend::core_log::Context {
         source: minip_backend::core_log::Source::Active,
         session: Some(1),
@@ -113,10 +112,9 @@ async fn real_cores_route_traffic_and_report_process_exit() {
 }
 
 #[tokio::test]
+#[cfg_attr(not(test_cores), ignore = "requires MINIP_TEST_CORE_DIR")]
 async fn real_cores_apply_destination_ip_rules_in_order() {
-    let Some(dir) = std::env::var_os("MINIP_TEST_CORE_DIR") else {
-        return;
-    };
+    let dir = std::env::var_os("MINIP_TEST_CORE_DIR").expect("set MINIP_TEST_CORE_DIR");
     let runner = Runner::new(std::fs::canonicalize(dir).unwrap());
     let direct = hello_server(false).await;
     let proxy = hello_server(true).await;

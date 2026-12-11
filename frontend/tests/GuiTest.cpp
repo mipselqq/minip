@@ -47,6 +47,7 @@ private slots:
     void essentialPaths();
     void mousePressActivation();
     void columnFilters();
+    void incompatibleBackend();
     void stdoutClosure();
     void backgroundWindow();
     void connectionModes();
@@ -363,6 +364,27 @@ void GuiTest::dialogConfirmation()
     QTRY_VERIFY(profiles.rowCount() > 0);
     QVERIFY(QTest::qWaitForWindowActive(window));
 
+    // Escaping line breaks alone takes this request past the mock's 1 MiB limit.
+    backend.copy(QString(600000, '\n') + "end");
+    evaluate(window, "paste('')");
+    QTRY_VERIFY(!evaluate(window, "problem").toString().isEmpty());
+    QVERIFY(backend.ready());
+    QVERIFY(!evaluate(window, "clipboardDialog.visible").toBool());
+    evaluate(window, "problem = ''");
+
+    evaluate(window, "clipboardDialog.inspect('https://example.invalid/delayed')");
+    evaluate(window, "subscriptionDialog.edit('a', 'https://example.invalid/new')");
+    QSignalSpy replies(&backend, &Backend::reply);
+    const int release = backend.request("test_release_preview");
+    QTRY_VERIFY(std::any_of(replies.cbegin(), replies.cend(), [release](const auto &reply) {
+        return reply.at(0).toInt() == release;
+    }));
+    QCOMPARE(evaluate(window, "subscriptionDialog.group").toString(), "a");
+    QCOMPARE(evaluate(window, "url.text").toString(), "https://example.invalid/new");
+    QTRY_VERIFY(evaluate(window, "subscriptionDialog.opened").toBool());
+    QTest::keyClick(window, Qt::Key_Escape);
+    QTRY_VERIFY(!evaluate(window, "subscriptionDialog.visible").toBool());
+
     evaluate(window, "groupDialog.edit()");
     QTRY_VERIFY(evaluate(window, "groupDialog.opened").toBool());
     QTest::keyClick(window, Qt::Key_Return);
@@ -370,7 +392,7 @@ void GuiTest::dialogConfirmation()
     QTest::keyClick(window, Qt::Key_Escape);
     QTRY_VERIFY(!evaluate(window, "groupDialog.visible").toBool());
 
-    evaluate(window, "clipboardDialog.edit('vless://synthetic', [])");
+    evaluate(window, "clipboardDialog.edit('vless://synthetic', 0)");
     QTRY_VERIFY(evaluate(window, "clipboardDialog.opened").toBool());
     QTest::keyClick(window, Qt::Key_Return);
     QTRY_VERIFY(!evaluate(window, "clipboardDialog.visible").toBool());
@@ -389,6 +411,7 @@ void GuiTest::dialogConfirmation()
     };
     QTest::mouseClick(window, Qt::LeftButton, Qt::NoModifier, midpoint(preferredCore));
     QTRY_VERIFY(evaluate(preferredCore, "popup.opened").toBool());
+    QTRY_COMPARE(advanced->property("happAgent").toString(), "Happ/mock-preview");
     const QStringList expectedTips = {"Choose for XHTTP", "Choose for Hysteria 2", "Choose for Snell"};
     QObject *previousTip = nullptr;
     QQuickItem *singBox = nullptr;
@@ -459,6 +482,10 @@ void GuiTest::dialogConfirmation()
     const QString draft = "default direct\n[proxy]\nsrs:https://example.invalid/first.srs\n  srs:https://example.invalid/"
         + QString(110, 'a') + "/rules.srs\nkeyword:later\n";
     rules->setProperty("text", draft);
+    auto *copyHelp = editor->findChild<QObject *>("copyRoutingHelp");
+    QVERIFY(copyHelp && QMetaObject::invokeMethod(copyHelp, "clicked"));
+    QCOMPARE(backend.clipboard(), "Guide from backend\nCurrent configuration:\n" + draft);
+    QCOMPARE(rules->property("text").toString(), draft);
     auto *refresh = editor->findChild<QObject *>("refreshRulesets");
     auto *popup = editor->findChild<QObject *>("routingRulesetPreview");
     QVERIFY(refresh && popup);
@@ -1312,6 +1339,18 @@ void GuiTest::connectionTests()
     QSignalSpy stopped(&backend, &Backend::stopped);
     backend.shutdown(false);
     QTRY_COMPARE(stopped.count(), 1);
+}
+
+void GuiTest::incompatibleBackend()
+{
+    Backend backend;
+    QSignalSpy unavailable(&backend, &Backend::unavailable);
+    qputenv("MINIP_TEST_LEGACY", "1");
+    backend.start();
+    qunsetenv("MINIP_TEST_LEGACY");
+    QTRY_VERIFY(!unavailable.isEmpty());
+    QVERIFY(unavailable.first().first().toString().contains("incompatible"));
+    QVERIFY(!backend.ready());
 }
 
 void GuiTest::stdoutClosure()

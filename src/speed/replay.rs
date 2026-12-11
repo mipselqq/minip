@@ -352,7 +352,10 @@ async fn strategy_replay() {
                             let mut best30 = f64::INFINITY;
                             let mut good = 0;
                             let mut seen = HashSet::new();
-                            while let Some(Progress { profile, status }) = rx.recv().await {
+                            while let Some(Progress {
+                                profile, status, ..
+                            }) = rx.recv().await
+                            {
                                 if matches!(status, Status::Confirmed { .. })
                                     && seen.insert(profile.clone())
                                 {
@@ -508,7 +511,8 @@ async fn fall_short_uses_saved_order_and_independent_get_phases() {
             && matches!(
                 progress.status,
                 Status::Deferred {
-                    stage: Stage::GetHeaders
+                    stage: Stage::GetHeaders,
+                    ..
                 }
             );
     }

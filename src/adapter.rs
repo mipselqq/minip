@@ -1,5 +1,6 @@
 pub(crate) mod live_routing;
 pub(crate) mod native_profile;
+pub(crate) mod provider;
 
 use crate::{
     profile::{Configuration, Profile, Share},
@@ -23,6 +24,35 @@ pub enum Core {
 
 impl Core {
     pub const ALL: [Self; 3] = [Self::Xray, Self::SingBox, Self::Mihomo];
+
+    pub(crate) fn description(self) -> CoreDescription {
+        let (name, description) = match self {
+            Self::Xray => (
+                "Xray",
+                "Choose for XHTTP or Xray server pools.\nLive reload for compatible profiles. Lowest RAM use in local benchmarks.",
+            ),
+            Self::SingBox => (
+                "sing-box",
+                "Choose for Hysteria 2 or TUIC.\nLowest CPU use per GiB in local Hysteria 2 tests.",
+            ),
+            Self::Mihomo => (
+                "Mihomo",
+                "Choose for Snell, Mieru, or live reload with SOCKS5.\nUsed less CPU per GiB than Xray in local VLESS + TLS and SOCKS5 tests.",
+            ),
+        };
+        CoreDescription {
+            value: self,
+            name,
+            description,
+        }
+    }
+
+    fn tag_field(self) -> &'static str {
+        match self {
+            Self::Xray | Self::SingBox => "tag",
+            Self::Mihomo => "name",
+        }
+    }
 
     pub fn binary(self) -> &'static str {
         match self {
@@ -50,6 +80,13 @@ impl Core {
             (Self::Mihomo, true) => &["-t", "-d", ".", "-f", "config.json"],
         }
     }
+}
+
+#[derive(Serialize)]
+pub(crate) struct CoreDescription {
+    value: Core,
+    name: &'static str,
+    description: &'static str,
 }
 
 #[derive(Debug, Serialize)]
@@ -139,7 +176,7 @@ fn outbound_with_profile(
         } if *owner == core => {
             let mut outbound = outbound.clone();
             validate_native(core, &outbound)?;
-            outbound[if core == Core::Mihomo { "name" } else { "tag" }] = json!("proxy");
+            outbound[core.tag_field()] = json!("proxy");
             Ok(outbound)
         }
         Configuration::Share(_) | Configuration::Native { .. } => share_outbound(portable?, core),
@@ -1036,8 +1073,7 @@ pub(crate) fn render_probes(
             continue;
         }
         let mut proxy = outbound(profile, core)?;
-        let key = if core == Core::Mihomo { "name" } else { "tag" };
-        proxy[key] = json!(target);
+        proxy[core.tag_field()] = json!(target);
         outbounds.push(proxy);
         match core {
             Core::Xray => {
@@ -1111,28 +1147,50 @@ fn sniff_captured_traffic(config: &mut Value, core: Core) {
 }
 
 fn bind_to_interface(config: &mut Value, core: Core, interface: &str, policy: Option<&Policy>) {
-    match core {
-        Core::Xray => {
-            for outbound in config["outbounds"].as_array_mut().expect("Xray outbounds") {
-                bind_xray_outbound(outbound, interface);
-            }
+    let targets = match core {
+        Core::Xray => "outbounds",
+        Core::SingBox => {
+            config["route"]["default_interface"] = json!(interface);
+            "outbounds"
         }
-        Core::SingBox => config["route"]["default_interface"] = json!(interface),
-        Core::Mihomo => config["interface-name"] = json!(interface),
+        Core::Mihomo => {
+            config["interface-name"] = json!(interface);
+            "proxies"
+        }
+    };
+    for outbound in config[targets].as_array_mut().expect("generated outbounds") {
+        bind_outbound(core, outbound, interface);
     }
     if policy.is_some_and(needs_sniffing) {
         sniff_captured_traffic(config, core);
     }
 }
 
-fn bind_xray_outbound(outbound: &mut Value, interface: &str) {
+fn bind_outbound(core: Core, outbound: &mut Value, interface: &str) {
+    // Binding a loopback proxy to the physical NIC makes it unreachable.
+    // Override only its own dialer, even in a mixed test process.
+    let local = provider::is_loopback(core, outbound);
+    let device = if local {
+        crate::platform::LOOPBACK_INTERFACE
+    } else {
+        interface
+    };
+    match core {
+        Core::Xray => bind_xray_outbound(outbound, device, interface),
+        Core::SingBox if local => outbound["bind_interface"] = json!(device),
+        Core::Mihomo if local => outbound["interface-name"] = json!(device),
+        _ => {}
+    }
+}
+
+fn bind_xray_outbound(outbound: &mut Value, device: &str, interface: &str) {
     if outbound["streamSettings"].is_null() {
         outbound["streamSettings"] = json!({});
     }
     if outbound["streamSettings"]["sockopt"].is_null() {
         outbound["streamSettings"]["sockopt"] = json!({});
     }
-    outbound["streamSettings"]["sockopt"]["interface"] = json!(interface);
+    outbound["streamSettings"]["sockopt"]["interface"] = json!(device);
     if let Some(tls) = outbound["streamSettings"].get_mut("tlsSettings")
         && tls["echConfigList"]
             .as_str()
@@ -1159,6 +1217,54 @@ mod tests {
     use super::*;
 
     const UUID: &str = "11111111-2222-4333-8444-555555555555";
+
+    #[test]
+    fn sing_box_port_hopping_preserves_loopback_binding() {
+        let local =
+            crate::profile::parse_link("hysteria2://secret@127.0.0.1:443?mport=20000,21000-21003")
+                .unwrap();
+        let other = crate::profile::parse_link("socks5://example.invalid:1080").unwrap();
+        let config = render_probes(
+            Core::SingBox,
+            &[(&local, 1081), (&other, 1082)],
+            false,
+            Some("eth0"),
+        )
+        .unwrap();
+        let local = &config["outbounds"][0];
+        assert_eq!(local["server_ports"], json!(["20000:20000", "21000:21003"]));
+        assert_eq!(local["bind_interface"], "lo");
+        assert_eq!(config["route"]["default_interface"], "eth0");
+        assert!(config["outbounds"][1]["bind_interface"].is_null());
+    }
+
+    #[test]
+    fn loopback_probes_do_not_change_the_interface_of_other_candidates() {
+        let local = crate::profile::parse_link("socks5://127.0.0.1:1080").unwrap();
+        let other = crate::profile::parse_link("socks5://example.invalid:1080").unwrap();
+        for core in Core::ALL {
+            let config =
+                render_probes(core, &[(&local, 1081), (&other, 1082)], false, Some("eth0"))
+                    .unwrap();
+            match core {
+                Core::Xray => {
+                    let targets = &config["outbounds"];
+                    assert_eq!(targets[1]["streamSettings"]["sockopt"]["interface"], "lo");
+                    assert_eq!(targets[2]["streamSettings"]["sockopt"]["interface"], "eth0");
+                }
+                Core::SingBox => {
+                    assert_eq!(config["route"]["default_interface"], "eth0");
+                    assert_eq!(config["outbounds"][0]["bind_interface"], "lo");
+                    assert!(config["outbounds"][1]["bind_interface"].is_null());
+                }
+                Core::Mihomo => {
+                    assert_eq!(config["interface-name"], "eth0");
+                    assert_eq!(config["proxies"][0]["interface-name"], "lo");
+                    assert!(config["proxies"][1]["interface-name"].is_null());
+                }
+            }
+        }
+    }
 
     fn share(protocol: &str, options: &[(&str, &str)]) -> Share {
         Share {

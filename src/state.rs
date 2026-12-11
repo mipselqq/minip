@@ -1,7 +1,7 @@
 use crate::{
     adapter::{Core, select},
     profile::{Import, Profile, Rejection},
-    routing::{DIRECT, Document, Matcher, PROXY, Policy, Rulesets},
+    routing::{self, Document, Matcher, Policy, Rulesets},
 };
 use anyhow::{Context, Result, bail, ensure};
 use nix::fcntl::{Flock, FlockArg};
@@ -124,13 +124,13 @@ impl From<SavedIntent> for Intent {
     }
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Probe {
     pub url: String,
     pub expect: Expect,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", content = "value", rename_all = "snake_case")]
 pub enum Expect {
     Ip,
@@ -468,7 +468,7 @@ impl Default for State {
             revision: 0,
             settings: Settings::default(),
             intent: Intent::default(),
-            routing: "proxy_all".into(),
+            routing: routing::DEFAULT_ROUTE.into(),
             rules: Vec::new(),
             rulesets: Rulesets::new(),
             groups: Vec::new(),
@@ -489,18 +489,15 @@ impl State {
     }
 
     pub(crate) fn routing_document(&self, id: &str) -> Result<Document> {
-        let text = match id {
-            "direct_all" => DIRECT,
-            "proxy_all" => PROXY,
-            _ => {
-                &self
-                    .rules
+        let text = routing::builtin(id)
+            .map(|rule| rule.text)
+            .or_else(|| {
+                self.rules
                     .iter()
                     .find(|rule| rule.id == id)
-                    .context("unknown routing profile")?
-                    .text
-            }
-        };
+                    .map(|rule| rule.text.as_str())
+            })
+            .context("unknown routing profile")?;
         Ok(Document::parse(text)?)
     }
 
@@ -515,9 +512,7 @@ impl State {
         let mut ids = HashSet::new();
         for rule in &self.rules {
             ensure!(
-                !rule.id.is_empty()
-                    && !matches!(rule.id.as_str(), "direct_all" | "proxy_all")
-                    && ids.insert(&rule.id),
+                !rule.id.is_empty() && routing::builtin(&rule.id).is_none() && ids.insert(&rule.id),
                 "invalid routing ID"
             );
             Document::parse(&rule.text)?;
@@ -614,13 +609,7 @@ impl State {
         let mut sample_keys = HashSet::new();
         for sample in &self.measurements {
             ensure!(
-                sample_keys.insert((
-                    &sample.profile,
-                    &sample.revision,
-                    sample.core,
-                    &sample.endpoint,
-                    &sample.network
-                )),
+                sample_keys.insert(sample.key()),
                 "duplicate measurement key"
             );
             ensure!(
@@ -642,16 +631,21 @@ impl State {
         id
     }
 
+    pub(crate) fn require_manual_group(&self, id: &str) -> Result<()> {
+        ensure!(
+            self.groups
+                .iter()
+                .any(|entry| entry.id == id && entry.managed_by.is_none()),
+            "expected a manual group"
+        );
+        Ok(())
+    }
+
     pub fn add_source(&mut self, url: String, group: Option<Id>) -> Result<Id> {
         let parsed = subscription_url(&url)?;
         let id = new_id();
         let group = if let Some(group) = group {
-            ensure!(
-                self.groups
-                    .iter()
-                    .any(|entry| entry.id == group && entry.managed_by.is_none()),
-                "expected a manual group"
-            );
+            self.require_manual_group(&group)?;
             group
         } else {
             let group = self.group(subscription_group_name(&parsed));
