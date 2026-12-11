@@ -14,6 +14,23 @@ const HTTP_TIMEOUT: Duration = Duration::from_secs(12);
 const MAX_SUBSCRIPTION: usize = 32 * 1024 * 1024;
 const MAX_PROBE: usize = 16 * 1024;
 
+pub(crate) type Gateway = (SocketAddr, tokio_util::sync::CancellationToken);
+
+pub(crate) async fn bound<T>(
+    gateway: Option<Gateway>,
+    fetch: impl AsyncFnOnce(Option<SocketAddr>) -> Result<T, Failure>,
+) -> Result<T, Failure> {
+    if let Some((address, lifetime)) = gateway {
+        tokio::select! {
+            biased;
+            _ = lifetime.cancelled() => Err(Failure::interrupted()),
+            result = fetch(Some(address)) => result,
+        }
+    } else {
+        fetch(None).await
+    }
+}
+
 pub fn happ_day() -> u32 {
     Utc::now()
         .with_timezone(&FixedOffset::east_opt(10_800).expect("valid UTC offset"))
@@ -234,6 +251,27 @@ pub struct Subscription {
     pub interval: Option<u64>,
 }
 
+pub(crate) async fn download(
+    client: &Client,
+    target: Url,
+    limit: usize,
+) -> Result<Vec<u8>, Failure> {
+    let response = get_following(
+        target,
+        |url| client.get(url.clone()),
+        || {
+            Failure::new(
+                Scope::Operation,
+                Stage::Validation,
+                Cause::InvalidResponse,
+                "invalid download redirect",
+            )
+        },
+    )
+    .await?;
+    bytes(response, limit, HTTP_TIMEOUT, Scope::Operation).await
+}
+
 pub async fn subscription(
     url: &str,
     gateway: Option<SocketAddr>,
@@ -268,30 +306,56 @@ pub async fn subscription(
     } else {
         None
     };
-    for _ in 0..=10 {
-        let mut request = client.get(target.clone());
-        if target.origin() == origin
-            && let Some((username, password)) = &auth
-        {
-            request = request.basic_auth(username, password.as_deref());
-        }
-        if identity.device_headers && target.origin() == origin {
-            for (key, value) in [
-                ("x-hwid", &identity.hwid),
-                ("x-device-model", &identity.model),
-                ("x-device-os", &identity.os),
-                ("x-ver-os", &identity.os_version),
-            ] {
-                request = request.header(key, value);
+    let response = get_following(
+        target,
+        |target| {
+            let mut request = client.get(target.clone());
+            if target.origin() == origin
+                && let Some((username, password)) = &auth
+            {
+                request = request.basic_auth(username, password.as_deref());
             }
-        }
-        let (response, _) = headers(request, HTTP_TIMEOUT, scope).await?;
+            if identity.device_headers && target.origin() == origin {
+                for (key, value) in [
+                    ("x-hwid", &identity.hwid),
+                    ("x-device-model", &identity.model),
+                    ("x-device-os", &identity.os),
+                    ("x-ver-os", &identity.os_version),
+                ] {
+                    request = request.header(key, value);
+                }
+            }
+            request
+        },
+        invalid,
+    )
+    .await?;
+    let interval = response
+        .headers()
+        .get("profile-update-interval")
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.parse::<u64>().ok())
+        .and_then(|hours| hours.checked_mul(3600))
+        .filter(|seconds| (60..=31_536_000).contains(seconds));
+    Ok(Subscription {
+        bytes: bytes(response, MAX_SUBSCRIPTION, HTTP_TIMEOUT, scope).await?,
+        interval,
+    })
+}
+
+async fn get_following(
+    mut target: Url,
+    request: impl Fn(&Url) -> reqwest::RequestBuilder,
+    invalid: impl Fn() -> Failure,
+) -> Result<Response, Failure> {
+    for _ in 0..=10 {
+        let (response, _) = headers(request(&target), HTTP_TIMEOUT, Scope::Operation).await?;
         if matches!(response.status().as_u16(), 301 | 302 | 303 | 307 | 308) {
             let location = response
                 .headers()
                 .get(header::LOCATION)
                 .and_then(|value| value.to_str().ok())
-                .ok_or_else(invalid)?;
+                .ok_or_else(&invalid)?;
             let next: Url = target.join(location).map_err(|_| invalid())?;
             if (target.scheme() == "https" && next.scheme() != "https")
                 || !next.username().is_empty()
@@ -302,18 +366,8 @@ pub async fn subscription(
             target = subscription_url(next.as_str()).map_err(|_| invalid())?;
             continue;
         }
-        check_status(response.status(), scope)?;
-        let interval = response
-            .headers()
-            .get("profile-update-interval")
-            .and_then(|value| value.to_str().ok())
-            .and_then(|value| value.parse::<u64>().ok())
-            .and_then(|hours| hours.checked_mul(3600))
-            .filter(|seconds| (60..=31_536_000).contains(seconds));
-        return Ok(Subscription {
-            bytes: bytes(response, MAX_SUBSCRIPTION, HTTP_TIMEOUT, scope).await?,
-            interval,
-        });
+        check_status(response.status(), Scope::Operation)?;
+        return Ok(response);
     }
     Err(invalid())
 }

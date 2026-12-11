@@ -258,10 +258,9 @@ Item {
                 height: line.implicitHeight + 4
                 color: selected ? Colors.selectionSurface(stripe, message.palette.highlight) : stripe
 
-                TapHandler {
-                    id: rowSelection
+                PressTapHandler {
                     acceptedButtons: Qt.LeftButton
-                    onTapped: view.selectEntry(row.entry.key, rowSelection.point.modifiers)
+                    onActivated: (position, modifiers) => view.selectEntry(row.entry.key, modifiers)
                 }
 
                 RowLayout {

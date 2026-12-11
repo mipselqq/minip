@@ -1,7 +1,7 @@
 use crate::{
     adapter::{Core, select},
     profile::{Import, Profile, Rejection},
-    routing::{DIRECT, PROXY, Policy},
+    routing::{DIRECT, Document, Matcher, PROXY, Policy, Rulesets},
 };
 use anyhow::{Context, Result, bail, ensure};
 use nix::fcntl::{Flock, FlockArg};
@@ -231,7 +231,8 @@ pub struct Settings {
     pub auto_refresh: bool,
     pub refresh_interval_secs: u64,
     pub honor_source_interval: bool,
-    pub routing_interval_secs: u64,
+    pub auto_refresh_rulesets: bool,
+    pub ruleset_refresh_interval_secs: u64,
     pub identity: Identity,
     pub autostart: bool,
     pub speed_endpoint: String,
@@ -256,7 +257,8 @@ impl Default for Settings {
             auto_refresh: false,
             refresh_interval_secs: 3600,
             honor_source_interval: true,
-            routing_interval_secs: 3600,
+            auto_refresh_rulesets: false,
+            ruleset_refresh_interval_secs: 3600,
             identity: Identity::default(),
             autostart: false,
             speed_endpoint: "https://speed.cloudflare.com/__down".into(),
@@ -296,8 +298,8 @@ impl Settings {
             "invalid refresh interval"
         );
         ensure!(
-            (60..=31_536_000).contains(&self.routing_interval_secs),
-            "invalid routing interval"
+            (60..=31_536_000).contains(&self.ruleset_refresh_interval_secs),
+            "invalid ruleset refresh interval"
         );
         for value in [
             self.identity.user_agent(1),
@@ -446,6 +448,8 @@ pub struct State {
     pub intent: Intent,
     pub routing: Id,
     pub rules: Vec<Routing>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub(crate) rulesets: Rulesets,
     pub groups: Vec<Group>,
     pub sources: Vec<Source>,
     pub profiles: Vec<Entry>,
@@ -466,6 +470,7 @@ impl Default for State {
             intent: Intent::default(),
             routing: "proxy_all".into(),
             rules: Vec::new(),
+            rulesets: Rulesets::new(),
             groups: Vec::new(),
             sources: Vec::new(),
             profiles: Vec::new(),
@@ -480,6 +485,10 @@ impl Default for State {
 
 impl State {
     pub fn policy(&self, id: &str) -> Result<Policy> {
+        Ok(self.routing_document(id)?.resolve(&self.rulesets)?)
+    }
+
+    pub(crate) fn routing_document(&self, id: &str) -> Result<Document> {
         let text = match id {
             "direct_all" => DIRECT,
             "proxy_all" => PROXY,
@@ -492,7 +501,7 @@ impl State {
                     .text
             }
         };
-        Ok(Policy::parse(text)?)
+        Ok(Document::parse(text)?)
     }
 
     pub fn entry(&self, id: &str) -> Option<&Entry> {
@@ -502,7 +511,7 @@ impl State {
     pub fn validate(&self) -> Result<()> {
         ensure!(self.schema == SCHEMA, "unsupported state archive schema");
         self.settings.validate()?;
-        self.policy(&self.routing)?;
+        self.routing_document(&self.routing)?;
         let mut ids = HashSet::new();
         for rule in &self.rules {
             ensure!(
@@ -511,7 +520,21 @@ impl State {
                     && ids.insert(&rule.id),
                 "invalid routing ID"
             );
-            Policy::parse(&rule.text)?;
+            Document::parse(&rule.text)?;
+        }
+        for (url, ruleset) in &self.rulesets {
+            ensure!(
+                crate::routing::ruleset_url(url).is_ok_and(|parsed| parsed.as_str() == url),
+                "invalid cached ruleset URL"
+            );
+            for rule in &ruleset.rules {
+                let text = rule.to_rule();
+                let (kind, value) = text.split_once(':').expect("serialized matcher");
+                ensure!(
+                    Matcher::parse(kind, value).is_ok_and(|parsed| parsed == *rule),
+                    "invalid cached ruleset match"
+                );
+            }
         }
         ids.clear();
         let groups: BTreeMap<_, _> = self.groups.iter().map(|group| (&group.id, group)).collect();
@@ -679,13 +702,25 @@ impl State {
         removed
     }
 
-    pub fn publish_source(
+    pub(crate) fn remove_inactive_missing_profiles(&mut self) -> HashSet<Id> {
+        let retained = self
+            .intent
+            .selected
+            .clone()
+            .filter(|_| self.intent.requested);
+        self.remove_profiles(|entry| {
+            entry.missing_since_revision.is_some() && retained.as_ref() != Some(&entry.id)
+        })
+    }
+
+    pub(crate) fn publish_source(
         &mut self,
         id: &str,
         import: Import,
         now: i64,
         interval: Option<u64>,
-    ) -> Result<Vec<Rejection>> {
+        retained: Option<&str>,
+    ) -> Result<(Vec<Rejection>, HashSet<Id>)> {
         ensure!(
             import.recognized && (!import.profiles.is_empty() || import.rejected.is_empty()),
             "subscription contained no usable entries"
@@ -750,15 +785,25 @@ impl State {
                     .push(new_entry(source.group.clone(), Some(id.into()), profile));
             }
         }
+        let mut omitted = HashSet::new();
         for (index, entry) in self.profiles.iter_mut().enumerate() {
-            if entry.source.as_deref() == Some(id)
-                && !imported.contains(&index)
-                && entry.missing_since_revision.is_none()
-            {
-                entry.missing_since_revision = Some(self.revision + 1);
+            if entry.source.as_deref() != Some(id) || imported.contains(&index) {
+                continue;
+            }
+            if retained == Some(entry.id.as_str()) {
+                entry
+                    .missing_since_revision
+                    .get_or_insert(self.revision.saturating_add(1));
+            } else {
+                omitted.insert(entry.id.clone());
             }
         }
-        Ok(import.rejected)
+        let removed = if omitted.is_empty() {
+            omitted
+        } else {
+            self.remove_profiles(|entry| omitted.contains(&entry.id))
+        };
+        Ok((import.rejected, removed))
     }
 }
 
@@ -814,11 +859,15 @@ impl Store {
             }
             Err(error) => return Err(error.into()),
         };
-        Ok(Self {
+        let mut store = Self {
             path,
             _lock: lock,
             state,
-        })
+        };
+        if !store.state.remove_inactive_missing_profiles().is_empty() {
+            store.commit(store.state.clone())?;
+        }
+        Ok(store)
     }
 
     pub fn validate_archive_destination(&self, path: &Path) -> Result<()> {
@@ -853,7 +902,9 @@ impl Store {
 
 pub fn read_archive(path: &Path) -> Result<State> {
     let file = File::open(path)?;
-    read_file(file)
+    let mut state = read_file(file)?;
+    state.remove_inactive_missing_profiles();
+    Ok(state)
 }
 
 fn read_file(file: File) -> Result<State> {
@@ -907,6 +958,28 @@ pub fn publish(file: tempfile::NamedTempFile, path: &Path) -> Result<()> {
 mod tests {
     use super::*;
     use crate::profile::parse;
+
+    #[test]
+    fn ruleset_refresh_interval_defaults_for_older_settings_and_validates() {
+        let legacy: Settings = serde_json::from_str(r#"{"auto_refresh_rulesets":true}"#).unwrap();
+        assert!(legacy.auto_refresh_rulesets);
+        assert_eq!(legacy.ruleset_refresh_interval_secs, 3600);
+
+        let custom: Settings =
+            serde_json::from_str(r#"{"ruleset_refresh_interval_secs":7200}"#).unwrap();
+        custom.validate().unwrap();
+        let restored: Settings =
+            serde_json::from_value(serde_json::to_value(custom).unwrap()).unwrap();
+        assert_eq!(restored.ruleset_refresh_interval_secs, 7200);
+        assert_eq!(restored.refresh_interval_secs, 3600);
+        for value in [59, 31_536_001] {
+            let invalid = Settings {
+                ruleset_refresh_interval_secs: value,
+                ..Settings::default()
+            };
+            assert!(invalid.validate().is_err());
+        }
+    }
 
     #[test]
     fn deadline_multipliers_default_validate_and_round_trip_independently() {
@@ -1015,10 +1088,10 @@ mod tests {
             .add_source("https://example.test/b".into(), Some(group.clone()))
             .unwrap();
         state
-            .publish_source(&a, parse(b"socks5://127.0.0.1:1081#a"), 0, None)
+            .publish_source(&a, parse(b"socks5://127.0.0.1:1081#a"), 0, None, None)
             .unwrap();
         state
-            .publish_source(&b, parse(b"socks5://127.0.0.1:1082#b"), 0, None)
+            .publish_source(&b, parse(b"socks5://127.0.0.1:1082#b"), 0, None, None)
             .unwrap();
         let profile = state.profiles[1].id.clone();
         state.intent.selected = Some(state.profiles[0].id.clone());
@@ -1035,7 +1108,7 @@ mod tests {
     }
 
     #[test]
-    fn refresh_changes_only_its_source_and_retains_missing_entries() {
+    fn refresh_retains_only_the_active_missing_entry_and_clears_its_mark_on_return() {
         let mut state = State::default();
         let group = state.group("Manual".into());
         let a = state
@@ -1045,22 +1118,59 @@ mod tests {
             .add_source("https://example.test/b".into(), Some(group))
             .unwrap();
         let first = b"socks5://127.0.0.1:1080#first";
-        let second = b"socks5://127.0.0.1:1081#second";
-        state.publish_source(&a, parse(first), 1, None).unwrap();
-        state.publish_source(&b, parse(second), 1, None).unwrap();
+        state
+            .publish_source(
+                &a,
+                parse(b"socks5://127.0.0.1:1080#first\nsocks5://127.0.0.1:1081#inactive"),
+                1,
+                None,
+                None,
+            )
+            .unwrap();
+        state
+            .publish_source(
+                &b,
+                parse(b"socks5://127.0.0.1:1082#other_source"),
+                1,
+                None,
+                None,
+            )
+            .unwrap();
         let id = state.profiles[0].id.clone();
+        let inactive = state.profiles[1].id.clone();
+        let other = state.profiles[2].id.clone();
+        state
+            .scan_outcomes
+            .insert(inactive.clone(), serde_json::Value::Null);
         assert!(
             state
-                .publish_source(&a, parse(b"<html>failure</html>"), 2, None)
+                .publish_source(&a, parse(b"<html>failure</html>"), 2, None, Some(&id))
                 .is_err()
         );
-        assert_eq!(state.profiles[0].missing_since_revision, None);
-        state.publish_source(&a, parse(b"[]"), 3, None).unwrap();
-        assert_eq!(state.profiles[0].missing_since_revision, Some(1));
-        assert_eq!(state.profiles[1].missing_since_revision, None);
-        state.publish_source(&a, parse(first), 4, None).unwrap();
-        assert_eq!(state.profiles[0].id, id);
-        assert_eq!(state.profiles[0].missing_since_revision, None);
+        assert!(
+            state
+                .profiles
+                .iter()
+                .all(|entry| entry.missing_since_revision.is_none())
+        );
+        let (_, removed) = state
+            .publish_source(&a, parse(b"[]"), 3, None, Some(&id))
+            .unwrap();
+        assert_eq!(removed, HashSet::from([inactive.clone()]));
+        assert!(!state.scan_outcomes.contains_key(&inactive));
+        assert_eq!(state.entry(&id).unwrap().missing_since_revision, Some(1));
+        assert_eq!(state.entry(&other).unwrap().missing_since_revision, None);
+        state
+            .publish_source(&a, parse(first), 4, None, Some(&id))
+            .unwrap();
+        assert_eq!(state.entry(&id).unwrap().missing_since_revision, None);
+        state.intent.selected = Some(id.clone());
+        let (_, removed) = state
+            .publish_source(&a, parse(b"[]"), 5, None, None)
+            .unwrap();
+        assert_eq!(removed, HashSet::from([id]));
+        assert!(state.intent.selected.is_none());
+        assert_eq!(state.profiles.len(), 1);
     }
 
     #[test]
@@ -1075,6 +1185,7 @@ mod tests {
                 parse(b"socks5://u:old@localhost:1080#unique"),
                 1,
                 None,
+                None,
             )
             .unwrap();
         let id = state.profiles[0].id.clone();
@@ -1085,12 +1196,67 @@ mod tests {
                 parse(b"socks5://u:new@localhost:1080#unique"),
                 2,
                 None,
+                None,
             )
             .unwrap();
         assert_eq!(state.profiles.len(), 1);
         assert_eq!(state.profiles[0].id, id);
         assert_ne!(state.profiles[0].profile.revision(), old_revision);
         assert_eq!(state.profiles[0].missing_since_revision, None);
+    }
+
+    #[test]
+    fn opening_legacy_state_prunes_stale_missing_profiles_and_keeps_recovery() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("state");
+        let mut store = Store::open(&path).unwrap();
+        let mut state = store.state.clone();
+        let source = state
+            .add_source("https://example.test/list".into(), None)
+            .unwrap();
+        state
+            .publish_source(
+                &source,
+                parse(b"socks5://localhost:1080\nsocks5://localhost:1081\nsocks5://localhost:1082"),
+                1,
+                None,
+                None,
+            )
+            .unwrap();
+        let retained = state.profiles[0].id.clone();
+        let stale = state.profiles[1].id.clone();
+        let present = state.profiles[2].id.clone();
+        state.profiles[0].missing_since_revision = Some(1);
+        state.profiles[1].missing_since_revision = Some(1);
+        state.intent.requested = true;
+        state.intent.selected = Some(retained.clone());
+        state.intent.modes.proxy = true;
+        store.commit(state).unwrap();
+        drop(store);
+
+        let archive = read_archive(&path.join("state.json")).unwrap();
+        assert!(archive.entry(&stale).is_none());
+        assert!(archive.entry(&retained).is_some());
+        let mut store = Store::open(&path).unwrap();
+        assert_eq!(store.state.revision, 2);
+        assert!(store.state.entry(&stale).is_none());
+        assert!(store.state.entry(&present).is_some());
+        assert_eq!(
+            store.state.entry(&retained).unwrap().missing_since_revision,
+            Some(1)
+        );
+        let mut state = store.state.clone();
+        state.intent.requested = false;
+        store.commit(state).unwrap();
+        drop(store);
+
+        let store = Store::open(&path).unwrap();
+        assert!(store.state.intent.selected.is_none());
+        assert_eq!(&store.state.profiles[0].id, &present);
+        assert_eq!(store.state.profiles.len(), 1);
+        let on_disk = read_file(File::open(path.join("state.json")).unwrap()).unwrap();
+        assert_eq!(on_disk.revision, 4);
+        assert_eq!(on_disk.profiles.len(), 1);
     }
 
     #[test]

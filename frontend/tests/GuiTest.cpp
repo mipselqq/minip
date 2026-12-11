@@ -1,11 +1,14 @@
 #include "Backend.h"
 #include "Desktop.h"
 #include "LogModel.h"
+#include "MinipApplication.h"
 #include "ProfileTable.h"
 #include "StatusIcon.h"
 
 #include <QApplication>
+#include <QMenu>
 #include <QQmlApplicationEngine>
+#include <QQmlComponent>
 #include <QQmlContext>
 #include <QQmlExpression>
 #include <QQuickItem>
@@ -42,6 +45,7 @@ class GuiTest : public QObject
     Q_OBJECT
 private slots:
     void essentialPaths();
+    void mousePressActivation();
     void columnFilters();
     void stdoutClosure();
     void backgroundWindow();
@@ -53,6 +57,163 @@ private slots:
     void liveRanks();
     void benchmark();
 };
+
+void GuiTest::mousePressActivation()
+{
+    QQmlEngine engine;
+    QQmlComponent component(&engine);
+    component.setData(R"(
+        import QtQuick
+        import QtQuick.Controls
+        ApplicationWindow {
+            width: 400; height: 300; visible: true
+            property int clicks: 0
+            property int menuClicks: 0
+            property int rightClicks: 0
+            property int doubleTaps: 0
+            property int drags: 0
+            Button {
+                objectName: "button"; x: 10; y: 10; text: "Button"
+                onClicked: ++clicks
+            }
+            CheckBox { objectName: "check"; x: 140; y: 10; text: "Check" }
+            ComboBox { objectName: "combo"; x: 10; y: 65; model: ["First", "Second"] }
+            SpinBox { objectName: "spin"; x: 140; y: 65; editable: true }
+            Button {
+                objectName: "menuButton"; x: 10; y: 122; text: "Menu"
+                onClicked: menu.open()
+                Menu {
+                    id: menu; objectName: "menu"; y: parent.height
+                    MenuItem { objectName: "menuItem"; text: "Action"; onTriggered: ++menuClicks }
+                }
+            }
+            ItemDelegate {
+                objectName: "row"; x: 160; y: 205; text: "Server"
+                TapHandler { onDoubleTapped: ++doubleTaps }
+            }
+            Rectangle {
+                objectName: "dragTarget"; x: 140; y: 128; width: 82; height: 35
+                MouseArea {
+                    anchors.fill: parent
+                    drag.target: parent
+                    onReleased: ++drags
+                }
+            }
+            Item {
+                objectName: "rightTarget"; x: 245; y: 128; width: 85; height: 35
+                PressTapHandler { acceptedButtons: Qt.RightButton; onActivated: ++rightClicks }
+            }
+        }
+    )", QUrl::fromLocalFile(QStringLiteral(APP_DIR "/MousePressActivationTest.qml")));
+    QScopedPointer<QObject> root(component.create());
+    QVERIFY2(root, qPrintable(component.errorString()));
+    auto *window = qobject_cast<QQuickWindow *>(root.get());
+    QVERIFY(window && QTest::qWaitForWindowActive(window));
+    const auto at = [](QQuickItem *item) {
+        return item->mapToScene(QPointF(item->width() / 2, item->height() / 2)).toPoint();
+    };
+    auto *button = window->findChild<QQuickItem *>("button");
+    auto *check = window->findChild<QQuickItem *>("check");
+    auto *combo = window->findChild<QQuickItem *>("combo");
+    auto *menuButton = window->findChild<QQuickItem *>("menuButton");
+    auto *menu = window->findChild<QObject *>("menu");
+    auto *dragTarget = window->findChild<QQuickItem *>("dragTarget");
+    auto *rightTarget = window->findChild<QQuickItem *>("rightTarget");
+    QVERIFY(button && check && combo && menuButton && menu && dragTarget && rightTarget);
+
+    QTest::mousePress(window, Qt::LeftButton, Qt::NoModifier, at(button));
+    QCOMPARE(window->property("clicks").toInt(), 1);
+    QTest::mouseRelease(window, Qt::LeftButton, Qt::NoModifier, at(check));
+    QCOMPARE(window->property("clicks").toInt(), 1);
+    QVERIFY(!check->property("checked").toBool());
+    button->forceActiveFocus();
+    QTest::keyPress(window, Qt::Key_Space);
+    QCOMPARE(window->property("clicks").toInt(), 1);
+    QTest::keyRelease(window, Qt::Key_Space);
+    QCOMPARE(window->property("clicks").toInt(), 2);
+
+    QTest::mouseDClick(window, Qt::LeftButton, Qt::NoModifier, at(button));
+    QCOMPARE(window->property("clicks").toInt(), 4);
+
+    button->setEnabled(false);
+    QTest::mouseClick(window, Qt::LeftButton, Qt::NoModifier, at(button));
+    QCOMPARE(window->property("clicks").toInt(), 4);
+    button->setEnabled(true);
+
+    auto *row = window->findChild<QQuickItem *>("row");
+    QVERIFY(row);
+    QTest::mouseDClick(window, Qt::LeftButton, Qt::NoModifier, at(row));
+    QCOMPARE(window->property("doubleTaps").toInt(), 1);
+
+    QTest::mousePress(window, Qt::LeftButton, Qt::NoModifier, at(check));
+    QVERIFY(check->property("checked").toBool());
+    QTest::mouseRelease(window, Qt::LeftButton, Qt::NoModifier, at(check));
+    QVERIFY(check->property("checked").toBool());
+    QTest::mousePress(window, Qt::LeftButton, Qt::NoModifier, at(combo));
+    QVERIFY(evaluate(combo, "popup.visible").toBool());
+    QTest::mouseRelease(window, Qt::LeftButton, Qt::NoModifier, at(combo));
+    QVERIFY(evaluate(combo, "popup.visible").toBool());
+    evaluate(combo, "popup.close()");
+
+    auto *spin = window->findChild<QQuickItem *>("spin");
+    QVERIFY(spin);
+    auto *up = qvariant_cast<QQuickItem *>(evaluate(spin, "up.indicator"));
+    auto *down = qvariant_cast<QQuickItem *>(evaluate(spin, "down.indicator"));
+    QVERIFY(up && down);
+    QSignalSpy steps(spin, SIGNAL(valueModified()));
+    QTest::mousePress(window, Qt::LeftButton, Qt::NoModifier, at(up));
+    QCOMPARE(spin->property("value").toInt(), 1);
+    QTest::mouseRelease(window, Qt::LeftButton, Qt::NoModifier, at(up));
+    QCOMPARE(steps.size(), 1);
+    QVERIFY(!evaluate(spin, "up.pressed").toBool());
+    QTest::mousePress(window, Qt::LeftButton, Qt::NoModifier, at(up));
+    QTRY_VERIFY_WITH_TIMEOUT(steps.size() > 2, 1500);
+    const int heldValue = spin->property("value").toInt();
+    QTest::mouseRelease(window, Qt::LeftButton, Qt::NoModifier, at(up));
+    QCOMPARE(spin->property("value").toInt(), heldValue);
+    QTest::mousePress(window, Qt::LeftButton, Qt::NoModifier, at(down));
+    QCOMPARE(spin->property("value").toInt(), heldValue - 1);
+    QTest::mouseRelease(window, Qt::LeftButton, Qt::NoModifier, at(down));
+    QCOMPARE(spin->property("value").toInt(), heldValue - 1);
+
+    QTest::mousePress(window, Qt::LeftButton, Qt::NoModifier, at(menuButton));
+    QTRY_VERIFY(menu->property("opened").toBool());
+    auto *item = menu->findChild<QQuickItem *>("menuItem");
+    QVERIFY(item);
+    QTest::mouseMove(window, at(item));
+    QTest::mouseRelease(window, Qt::LeftButton, Qt::NoModifier, at(item));
+    QCOMPARE(window->property("menuClicks").toInt(), 0);
+    QVERIFY(menu->property("opened").toBool());
+    QTest::mousePress(window, Qt::LeftButton, Qt::NoModifier, at(item));
+    QCOMPARE(window->property("menuClicks").toInt(), 1);
+    QTest::mouseRelease(window, Qt::LeftButton, Qt::NoModifier, at(menuButton));
+    QCOMPARE(window->property("menuClicks").toInt(), 1);
+
+    QTest::mousePress(window, Qt::RightButton, Qt::NoModifier, at(rightTarget));
+    QCOMPARE(window->property("rightClicks").toInt(), 1);
+    QTest::mouseRelease(window, Qt::RightButton, Qt::NoModifier, at(rightTarget));
+    QCOMPARE(window->property("rightClicks").toInt(), 1);
+
+    const auto initial = at(dragTarget);
+    QTest::mousePress(window, Qt::LeftButton, Qt::NoModifier, initial);
+    QTest::mouseMove(window, initial + QPoint(25, 30));
+    QTest::mouseMove(window, initial + QPoint(45, 50));
+    QVERIFY(at(dragTarget) != initial);
+    QCOMPARE(window->property("drags").toInt(), 0);
+    QTest::mouseRelease(window, Qt::LeftButton, Qt::NoModifier, at(dragTarget));
+    QCOMPARE(window->property("drags").toInt(), 1);
+
+    QMenu widgetMenu;
+    auto *action = widgetMenu.addAction("Action");
+    QSignalSpy triggered(action, &QAction::triggered);
+    widgetMenu.popup(window->mapToGlobal(QPoint(50, 200)));
+    QTRY_VERIFY(widgetMenu.isVisible());
+    const auto actionPoint = widgetMenu.actionGeometry(action).center();
+    QTest::mousePress(&widgetMenu, Qt::LeftButton, Qt::NoModifier, actionPoint);
+    QCOMPARE(triggered.count(), 1);
+    QTest::mouseRelease(&widgetMenu, Qt::LeftButton, Qt::NoModifier, actionPoint);
+    QCOMPARE(triggered.count(), 1);
+}
 
 void GuiTest::columnFilters()
 {
@@ -217,12 +378,67 @@ void GuiTest::dialogConfirmation()
 
     auto *advanced = window->findChild<QObject *>("advanced");
     QVERIFY(advanced);
+    const int initialWidth = window->width();
+    window->setWidth(window->minimumWidth());
     evaluate(window, "editSettings()");
     QTRY_VERIFY(advanced->property("opened").toBool());
-    evaluate(advanced, "update('preferred_core', 'sing_box')");
+    auto *preferredCore = advanced->findChild<QQuickItem *>("preferredCore");
+    QVERIFY(preferredCore);
+    const auto midpoint = [](QQuickItem *item) {
+        return item->mapToScene(QPointF(item->width() / 2, item->height() / 2)).toPoint();
+    };
+    QTest::mouseClick(window, Qt::LeftButton, Qt::NoModifier, midpoint(preferredCore));
+    QTRY_VERIFY(evaluate(preferredCore, "popup.opened").toBool());
+    const QStringList expectedTips = {"Choose for XHTTP", "Choose for Hysteria 2", "Choose for Snell"};
+    QObject *previousTip = nullptr;
+    QQuickItem *singBox = nullptr;
+    for (const int index : {0, 2, 1}) {
+        const QString item = QString("typeof popup.itemAt === 'function' ? popup.itemAt(%1) "
+                                     ": popup.contentItem.itemAtIndex(%1)").arg(index);
+        QQuickItem *option = nullptr;
+        QTRY_VERIFY((option = qvariant_cast<QQuickItem *>(evaluate(preferredCore, item))));
+        auto *tip = option->findChild<QObject *>("coreOptionTip");
+        QVERIFY(tip);
+        QTest::mouseMove(option->window(), midpoint(option));
+        QTRY_VERIFY(tip->property("opened").toBool());
+        QVERIFY(tip->property("text").toString().startsWith(expectedTips.at(index)));
+        auto *tipContent = qvariant_cast<QQuickItem *>(tip->property("contentItem"));
+        QVERIFY(tipContent);
+        QVERIFY(tipContent->mapToGlobal(QPointF()).x() > option->mapToGlobal(QPointF(option->width(), 0)).x());
+        if (previousTip)
+            QTRY_VERIFY(!previousTip->property("visible").toBool());
+        previousTip = tip;
+        QCOMPARE(preferredCore->property("currentValue").toString(), "xray");
+        if (index == 1)
+            singBox = option;
+    }
+    QVERIFY(singBox);
+    QPointer<QQuickWindow> popupWindow(singBox->window());
+    const auto optionPoint = midpoint(singBox);
+    QTest::mousePress(popupWindow, Qt::LeftButton, Qt::NoModifier, optionPoint);
+    QCOMPARE(preferredCore->property("currentValue").toString(), "sing_box");
+    QTest::mouseRelease(popupWindow ? popupWindow.data() : window, Qt::LeftButton, Qt::NoModifier, optionPoint);
+    QTRY_COMPARE(preferredCore->property("currentValue").toString(), "sing_box");
+    QTRY_VERIFY(!evaluate(preferredCore, "popup.visible").toBool());
+    auto *automatic = advanced->findChild<QObject *>("autoRefreshRulesets");
+    auto *interval = advanced->findChild<QObject *>("rulesetRefreshInterval");
+    auto *restoreRouting = advanced->findChild<QObject *>("restoreRoutingDefaults");
+    QVERIFY(automatic && interval && restoreRouting);
+    QCOMPARE(interval->property("value").toInt(), 3600);
+    interval->setProperty("value", 7200);
+    QVERIFY(QMetaObject::invokeMethod(interval, "valueModified"));
+    QVERIFY(QMetaObject::invokeMethod(restoreRouting, "clicked"));
+    QCOMPARE(interval->property("value").toInt(), 3600);
+    interval->setProperty("value", 1800);
+    QVERIFY(QMetaObject::invokeMethod(interval, "valueModified"));
+    automatic->setProperty("checked", true);
+    QVERIFY(QMetaObject::invokeMethod(automatic, "toggled"));
     QTest::keyClick(window, Qt::Key_Return);
     QTRY_VERIFY(!advanced->property("visible").toBool());
+    window->setWidth(initialWidth);
     QTRY_COMPARE(backend.state().value("settings").toMap().value("preferred_core").toString(), "sing_box");
+    QVERIFY(backend.state().value("settings").toMap().value("auto_refresh_rulesets").toBool());
+    QCOMPARE(backend.state().value("settings").toMap().value("ruleset_refresh_interval_secs").toInt(), 1800);
 
     backend.request("preview_import", {{"path", "/tmp/mock.minip"}});
     QTRY_VERIFY(evaluate(window, "confirmation.opened").toBool());
@@ -240,6 +456,62 @@ void GuiTest::dialogConfirmation()
     QTest::keyClick(window, Qt::Key_Return);
     QCOMPARE(rules->property("text").toString(), "default direct\n");
     QVERIFY(editor->property("opened").toBool());
+    const QString draft = "default direct\n[proxy]\nsrs:https://example.invalid/first.srs\n  srs:https://example.invalid/"
+        + QString(110, 'a') + "/rules.srs\nkeyword:later\n";
+    rules->setProperty("text", draft);
+    auto *refresh = editor->findChild<QObject *>("refreshRulesets");
+    auto *popup = editor->findChild<QObject *>("routingRulesetPreview");
+    QVERIFY(refresh && popup);
+    const auto link = evaluate(rules, "positionToRectangle(text.indexOf('rules.srs') + 3)").toRectF();
+    QTest::mouseMove(window, rules->mapToScene(link.center()).toPoint());
+    QTRY_VERIFY(popup->property("opened").toBool());
+    QTRY_VERIFY(evaluate(editor, "previewLine === 4 && rulesets.length === 2 && rulesets[1].rules === null").toBool());
+    QTest::mouseMove(window, QPoint(2, 2));
+    QTRY_VERIFY(!popup->property("visible").toBool());
+    QVERIFY(QMetaObject::invokeMethod(refresh, "clicked"));
+    QTRY_COMPARE(editor->property("feedback").toString(), "Rulesets refreshed");
+    QTest::mouseMove(window, rules->mapToScene(link.center()).toPoint());
+    QTRY_VERIFY(popup->property("opened").toBool());
+    QTRY_VERIFY(evaluate(editor, "previewEntry?.rules?.startsWith('suffix:youtube.com')").toBool());
+    QCOMPARE(rules->property("text").toString(), draft);
+    auto *preview = popup->findChild<QObject *>("resolvedRules");
+    auto *embed = popup->findChild<QQuickItem *>("embedRuleset");
+    QVERIFY(preview && preview->property("readOnly").toBool());
+    QVERIFY(embed && embed->isEnabled());
+    QTest::mouseMove(window, midpoint(embed));
+    QTest::qWait(300);
+    QVERIFY(popup->property("opened").toBool());
+    QTest::mouseClick(window, Qt::LeftButton, Qt::NoModifier, midpoint(embed));
+    QCOMPARE(rules->property("text").toString(),
+             "default direct\n[proxy]\nsrs:https://example.invalid/first.srs\n  suffix:youtube.com\n  ip:192.0.2.0/24\nkeyword:later\n");
+    QTRY_VERIFY(!popup->property("visible").toBool());
+
+    auto *name = editor->findChild<QObject *>("routingProfileName");
+    auto *save = editor->findChild<QObject *>("saveRouting");
+    auto *remove = editor->findChild<QObject *>("deleteRouting");
+    auto *confirm = editor->findChild<QObject *>("deleteRoutingConfirmation");
+    QVERIFY(name && save && remove && confirm);
+    name->setProperty("text", "  CUSTOM route ");
+    QTRY_VERIFY(!save->property("enabled").toBool());
+    QVERIFY(!remove->property("visible").toBool());
+    evaluate(editor, "choose(1)");
+    QVERIFY(!remove->property("visible").toBool());
+    evaluate(editor, "choose(choices.findIndex(item => item.id === 'custom'))");
+    QTRY_VERIFY(save->property("enabled").toBool());
+    QTRY_VERIFY(remove->property("visible").toBool());
+    QVERIFY(QMetaObject::invokeMethod(remove, "clicked"));
+    QTRY_VERIFY(confirm->property("opened").toBool());
+    QTest::keyClick(window, Qt::Key_Escape);
+    QTRY_VERIFY(!confirm->property("visible").toBool());
+    QCOMPARE(editor->property("routeId").toString(), "custom");
+    QVERIFY(QMetaObject::invokeMethod(remove, "clicked"));
+    QTRY_VERIFY(confirm->property("opened").toBool());
+    auto *confirmButton = confirm->findChild<QObject *>("confirmDeleteRouting");
+    QVERIFY(confirmButton && QMetaObject::invokeMethod(confirmButton, "clicked"));
+    QTRY_VERIFY(backend.state().value("rules").toList().isEmpty());
+    QTRY_COMPARE(editor->property("routeId").toString(), QString());
+    name->setProperty("text", "Custom route");
+    QTRY_VERIFY(save->property("enabled").toBool());
 
     backend.shutdown(false);
     QTRY_VERIFY(!backend.ready());
@@ -536,12 +808,15 @@ void GuiTest::essentialPaths()
     QTest::qWait(50);
     const QPoint first = table->mapToScene(QPointF(120, 10)).toPoint();
     const QPoint second = table->mapToScene(QPointF(120, evaluate(view, "rowHeight").toInt() + 10)).toPoint();
-    QTest::mouseClick(window, Qt::LeftButton, Qt::NoModifier, first);
-    QTRY_COMPARE(view->property("currentId").toString(), "p0");
-    QTest::mouseClick(window, Qt::LeftButton, Qt::ControlModifier, second);
-    QTRY_COMPARE(evaluate(view, "Object.keys(selected).join(',')").toString(), "p0,p1");
-    QTest::mouseClick(window, Qt::RightButton, Qt::NoModifier, first);
+    QTest::mousePress(window, Qt::LeftButton, Qt::NoModifier, first);
+    QCOMPARE(view->property("currentId").toString(), "p0");
+    QTest::mouseRelease(window, Qt::LeftButton, Qt::NoModifier, first);
+    QTest::mousePress(window, Qt::LeftButton, Qt::ControlModifier, second);
+    QCOMPARE(evaluate(view, "Object.keys(selected).join(',')").toString(), "p0,p1");
+    QTest::mouseRelease(window, Qt::LeftButton, Qt::ControlModifier, second);
+    QTest::mousePress(window, Qt::RightButton, Qt::NoModifier, first);
     QTRY_VERIFY(menu->property("opened").toBool());
+    QTest::mouseRelease(window, Qt::RightButton, Qt::NoModifier, first);
     QCOMPARE(evaluate(window, "menuProfiles.join(',')").toString(), "p0,p1");
     evaluate(menu, "close()");
     QTRY_VERIFY(!menu->property("visible").toBool());
@@ -567,7 +842,9 @@ void GuiTest::essentialPaths()
     QCOMPARE(sidebar->property("wheelStep").toReal(), rowHeight);
     evaluate(view, "sidebarGroup = ''");
     const QPoint edge = sidebar->mapToScene(QPointF(30, rowHeight - 2)).toPoint();
-    QTest::mouseClick(window, Qt::LeftButton, Qt::NoModifier, edge);
+    QTest::mousePress(window, Qt::LeftButton, Qt::NoModifier, edge);
+    QCOMPARE(view->property("sidebarGroup").toString(), "");
+    QTest::mouseRelease(window, Qt::LeftButton, Qt::NoModifier, edge);
     QCOMPARE(view->property("sidebarGroup").toString(), "a");
     const QPoint start = sidebar->mapToScene(QPointF(30, rowHeight / 2.)).toPoint();
     const QPoint end = edge + QPoint(0, rowHeight);
@@ -750,6 +1027,7 @@ void GuiTest::essentialPaths()
     QTRY_COMPARE(connectionRows->property("count").toInt(), 34);
     auto *connectionsList = qobject_cast<QQuickItem *>(connectionRows);
     QVERIFY(connectionsList);
+    QTRY_VERIFY(evaluate(connectionRows, "height > 0 && contentHeight >= height + 13").toBool());
     const qreal connectionY = connectionRows->property("contentY").toReal();
     wheel(window, connectionsList, QPoint(0, -13), QPoint(), Qt::ScrollUpdate);
     QCOMPARE(connectionRows->property("contentY").toReal(), connectionY + 13);
@@ -1006,6 +1284,19 @@ void GuiTest::connectionTests()
     QVERIFY(cells("p2").at(5).toString().isEmpty());
     QCOMPARE(cells("p1").at(6).toString(), "1.5");
     evaluate(window, "menuProfiles = ['p1', 'p2']");
+    auto *copyProfileUrl = menu->findChild<QObject *>("copyProfileUrl");
+    QVERIFY(copyProfileUrl);
+    QCOMPARE(copyProfileUrl->property("text").toString(), "Copy profile URL");
+    evaluate(window, "menuProfile = 'p0'; rowMenu.open()");
+    QTRY_VERIFY(menu->property("opened").toBool());
+    QVERIFY(!copyProfileUrl->property("enabled").toBool());
+    evaluate(menu, "close()");
+    evaluate(window, "menuProfile = 'p2'; rowMenu.open()");
+    QTRY_VERIFY(menu->property("opened").toBool());
+    QVERIFY(copyProfileUrl->property("enabled").toBool());
+    evaluate(copyProfileUrl, "triggered()");
+    QTRY_COMPARE(backend.clipboard(), "vless://synthetic-p2@example.invalid:443");
+    evaluate(menu, "close()");
     auto *clearStats = menu->findChild<QObject *>("clearStats");
     QVERIFY(clearStats);
     QCOMPARE(clearStats->property("text").toString(), "Clear Stats");
@@ -1498,7 +1789,7 @@ void GuiTest::benchmark()
 
 int main(int argc, char **argv)
 {
-    QApplication app(argc, argv);
+    MinipApplication app(argc, argv);
     app.setQuitOnLastWindowClosed(false);
     if (qEnvironmentVariableIsEmpty("QT_QUICK_CONTROLS_STYLE"))
         QQuickStyle::setStyle("Fusion");

@@ -1,7 +1,7 @@
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use minip_backend::{
     adapter::{Core, Listeners, render, select},
-    profile::{decode_base64, parse},
+    profile::{Configuration, decode_base64, parse},
     routing::{PROXY, Policy},
 };
 use serde::Deserialize;
@@ -20,6 +20,9 @@ fn parses_each_successful_response_offline() {
     let mut accepted = 0;
     let mut rejected = 0;
     let mut total = 0;
+    let mut replies = Vec::new();
+    let mut generated_links = 0;
+    let mut translated = std::collections::BTreeMap::new();
     let mut reasons = std::collections::BTreeMap::new();
     for line in include_str!("../test_subs.txt").lines() {
         let Record {
@@ -40,6 +43,7 @@ fn parses_each_successful_response_offline() {
         accepted += report.profiles.len();
         rejected += report.rejected.len();
         total += report.profiles.len() + report.rejected.len();
+        replies.push((report.profiles.len(), report.rejected.len()));
         assert!(report.recognized);
         assert!(!report.profiles.is_empty());
         for entry in report.rejected {
@@ -60,12 +64,48 @@ fn parses_each_successful_response_offline() {
                 )
                 .is_ok()
             );
+            if let Configuration::Native { core, .. } = profile.config {
+                if select(&profile, Core::Mihomo).unwrap().core != core {
+                    *translated.entry(profile.protocol().to_owned()).or_insert(0) += 1;
+                }
+                if let Some(link) = profile.connection_url() {
+                    let imported = parse(link.as_bytes());
+                    assert_eq!(
+                        imported.profiles.len(),
+                        1,
+                        "{}: {:?}",
+                        profile.protocol(),
+                        imported
+                            .rejected
+                            .iter()
+                            .map(|entry| &entry.reason)
+                            .collect::<Vec<_>>()
+                    );
+                    generated_links += 1;
+                }
+            }
         }
     }
     assert_eq!(bodies, 7);
-    assert!(accepted > 1500);
+    assert_eq!(
+        replies,
+        [
+            (622, 0),
+            (7, 2),
+            (18, 29),
+            (8, 0),
+            (102, 0),
+            (529, 26),
+            (949, 15)
+        ]
+    );
+    assert_eq!(translated.get("hysteria"), Some(&401));
+    assert!(translated.get("vless").copied().unwrap_or_default() >= 143);
     assert_eq!(accepted + rejected, total);
     eprintln!("offline corpus: {accepted} accepted, {rejected} rejected ({reasons:?})");
+    eprintln!(
+        "per response: {replies:?}; generated links: {generated_links}; translated: {translated:?}"
+    );
 }
 
 #[test]
@@ -109,8 +149,8 @@ fn imports_share_link_variants_without_dropping_required_options() {
          vless://c0b4e970-1e48-48f5-993a-4a46aa5c3258@example.test:443?type=xhttp&packetEncoding=packetaddr"
     );
     let report = parse(input.as_bytes());
-    assert_eq!(report.profiles.len(), 3);
-    assert_eq!(report.rejected.len(), 4);
+    assert_eq!(report.profiles.len(), 4);
+    assert_eq!(report.rejected.len(), 3);
     assert_eq!(report.profiles[0].name, "VMess example");
     let policy = Policy::parse(PROXY).unwrap();
     let config = |index, core| {
@@ -143,6 +183,14 @@ fn imports_share_link_variants_without_dropping_required_options() {
     let xhttp = config(2, Core::Xray);
     assert_eq!(xhttp["outbounds"][0]["mux"]["concurrency"], -1);
     assert_eq!(xhttp["outbounds"][0]["mux"]["xudpConcurrency"], 1);
+    assert_eq!(
+        select(&report.profiles[3], Core::Xray).unwrap().core,
+        Core::Mihomo
+    );
+    assert_eq!(
+        config(3, Core::Mihomo)["proxies"][0]["packet-encoding"],
+        "packetaddr"
+    );
 }
 
 #[test]
@@ -174,7 +222,7 @@ fn preserves_required_tls_extensions_on_import() {
     assert_eq!(report.rejected.len(), 2);
     assert_eq!(
         report.rejected[1].reason,
-        "xray: share-link protocol requires a different adapter; sing-box, mihomo: required Hysteria 2 leaf certificate pin is unavailable in this adapter"
+        "xray, sing-box, mihomo: required Hysteria 2 leaf certificate pin is unavailable in this adapter"
     );
     let profile = &report.profiles[0];
     assert_eq!(select(profile, Core::SingBox).unwrap().core, Core::Xray);

@@ -1,5 +1,6 @@
 #include "Backend.h"
 #include "Desktop.h"
+#include "MinipApplication.h"
 #include "ProfileTable.h"
 #include "StatusIcon.h"
 
@@ -184,7 +185,7 @@ int main(int argc, char **argv)
         launchArguments.append(QString::fromLocal8Bit(argv[i]));
     chooseQtPlatform(launchArguments);
     const QByteArray token = qgetenv("XDG_ACTIVATION_TOKEN");
-    QApplication app(argc, argv);
+    MinipApplication app(argc, argv);
     app.setApplicationName("minip");
     app.setDesktopFileName("minip");
     app.setWindowIcon(StatusIcon::tray({}));

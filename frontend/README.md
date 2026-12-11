@@ -12,6 +12,32 @@ The installed `bin/minip` launches `minip-backend` from the same directory. Set 
 
 Select **Proxy**, **TUN**, or both before connecting. The checkboxes save the chosen entry points and apply eligible changes to the current connection. The toolbar offers **Disconnect** as soon as a connection is requested, including while it starts or recovers. Use an operation's **Cancel** to keep the previous connection during a pending change.
 
+### Preferred core benchmarks
+
+Local Linux benchmark on an AMD Ryzen 7 8845HS with Xray 26.11.9, sing-box 1.14.8 and Mihomo 1.19.34. Each run used a fresh core process and four simultaneous TCP downloads over loopback. SOCKS5 used a synthetic local upstream. Shadowsocks used the same local sing-box server with AES-128-GCM for every client. Values are medians of five interleaved runs per core and protocol, measured over about 1.8 seconds per run.
+
+| Outbound | Core | Idle RSS (MiB) | Peak RSS (MiB) | CPU seconds per GiB | Throughput (Gbit/s) |
+|---|---|---:|---:|---:|---:|
+| SOCKS5 | Xray | 36.8 | 41.2 | 0.427 | 73.1 |
+| SOCKS5 | sing-box | 61.1 | 61.7 | 0.067 | 97.7 |
+| SOCKS5 | Mihomo | 48.8 | 49.7 | 0.068 | 99.3 |
+| Shadowsocks | Xray | 36.9 | 42.5 | 0.834 | 36.2 |
+| Shadowsocks | sing-box | 62.3 | 68.5 | 0.923 | 31.2 |
+| Shadowsocks | Mihomo | 48.4 | 56.3 | 0.990 | 30.2 |
+
+VLESS and Hysteria 2 used sing-box 1.14.9 and the same Xray and Mihomo releases. Each run opened four HTTPS GET downloads through the tested client and the same local sing-box server for that protocol. VLESS used TCP and TLS without Vision or REALITY. Hysteria 2 used QUIC and the default congestion settings without configured bandwidth limits or obfuscation. Xray used a native Hysteria 2 outbound. Minip's Hysteria 2 share-link adapter uses sing-box or Mihomo. Values are medians of five interleaved runs per configuration, measured over about 1.8 seconds per run.
+
+| Outbound | Core | Idle RSS (MiB) | Peak RSS (MiB) | CPU seconds per GiB | Throughput (Gbit/s) |
+|---|---|---:|---:|---:|---:|
+| VLESS + TLS | Xray | 44.0 | 51.4 | 0.707 | 36.2 |
+| VLESS + TLS | sing-box | 77.7 | 84.2 | 0.627 | 37.4 |
+| VLESS + TLS | Mihomo | 60.6 | 68.4 | 0.611 | 37.7 |
+| Hysteria 2 | Xray | 44.0 | 52.2 | 2.675 | 7.6 |
+| Hysteria 2 | sing-box | 78.7 | 87.2 | 2.339 | 7.1 |
+| Hysteria 2 | Mihomo | 61.7 | 72.6 | 2.475 | 7.5 |
+
+RSS and CPU cover the core process. Loopback throughput includes the synthetic client and server and is specific to this workload. The runs used no TUN interface or remote VPN server.
+
 ## Profile table
 
 Press `/` or use **Filters** to show the per-column fields and focus the Name filter. Escape clears the group selection and closes the fields while keeping filters applied. The toolbar shows the active filter count and provides a clear action while the fields are open.
@@ -28,7 +54,7 @@ Connections uses optional `session_traffic` backend telemetry. A backend without
 
 ## Verification
 
-The optional QtTest target uses a scripted backend and synthetic profiles. It covers numeric sorting, sidebar drag reordering, selection and filtered Ctrl+A, import rejections, typed verification and recovery without dropping unrelated errors, filter keyboard behavior and modal isolation, the flat header's sort cycle, the actual active adapter, scan cancellation and stale events, a run-level infrastructure error, settings, routing validation, archive replacement, graceful exit and stdout EOF before process exit.
+The optional QtTest target uses a scripted backend and synthetic profiles. It covers mouse press activation and hold repeat, numeric sorting, sidebar drag reordering, selection and filtered Ctrl+A, import rejections, typed verification and recovery without dropping unrelated errors, filter keyboard behavior and modal isolation, the flat header's sort cycle, the actual active adapter, scan cancellation and stale events, a run-level infrastructure error, settings, routing validation, archive replacement, graceful exit and stdout EOF before process exit.
 
 ```sh
 cmake -S frontend -B build/frontend -DCMAKE_BUILD_TYPE=Release -DMINIP_FRONTEND_TESTS=ON

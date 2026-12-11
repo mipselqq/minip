@@ -1,6 +1,7 @@
 use ipnet::IpNet;
 use serde::{Deserialize, Serialize};
-use std::{fmt, net::IpAddr};
+use std::{collections::BTreeMap, fmt, net::IpAddr, sync::Arc};
+use url::Url;
 
 pub const DIRECT: &str = "default direct";
 pub const PROXY: &str = "default proxy";
@@ -29,16 +30,110 @@ impl Action {
     }
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Matcher {
     Keyword(String),
+    Domain(String),
+    Suffix(String),
+    Regex(String),
     Ip(IpNet),
 }
 
-#[derive(Clone, Debug)]
+impl Matcher {
+    pub(crate) fn parse(kind: &str, value: &str) -> Result<Self, &'static str> {
+        let value = value.trim();
+        if value.is_empty() || value.contains(['\r', '\n', '\0']) {
+            return Err("expected a nonempty rule value on one line");
+        }
+        match kind {
+            "keyword" => Ok(Self::Keyword(value.to_lowercase())),
+            "domain" | "suffix" => {
+                let host = if kind == "suffix" {
+                    value.strip_prefix('.').unwrap_or(value)
+                } else {
+                    value
+                };
+                if !host.split('.').all(|label| {
+                    !label.is_empty()
+                        && label
+                            .bytes()
+                            .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_'))
+                }) {
+                    return Err("expected a domain name");
+                }
+                Ok(if kind == "domain" {
+                    Self::Domain(value.to_ascii_lowercase())
+                } else {
+                    Self::Suffix(value.to_ascii_lowercase())
+                })
+            }
+            "regex" => {
+                if value.contains(", ") || value.contains(" ,") {
+                    return Err("portable domain regexes cannot contain spaces next to commas");
+                }
+                Ok(Self::Regex(value.to_owned()))
+            }
+            "ip" => (if value.contains('/') {
+                value.parse::<IpNet>().ok().map(|network| network.trunc())
+            } else {
+                value.parse::<IpAddr>().ok().map(IpNet::from)
+            })
+            .map(Self::Ip)
+            .ok_or("expected an IPv4 or IPv6 address or CIDR"),
+            _ => Err("unexpected directive"),
+        }
+    }
+
+    pub fn to_rule(&self) -> String {
+        match self {
+            Self::Keyword(value) => format!("keyword:{value}"),
+            Self::Domain(value) => format!("domain:{value}"),
+            Self::Suffix(value) => format!("suffix:{value}"),
+            Self::Regex(value) => format!("regex:{value}"),
+            Self::Ip(value) => format!("ip:{value}"),
+        }
+    }
+
+    pub(crate) fn subdomain_regex(suffix: &str) -> String {
+        format!("(?i){}$", regex::escape(suffix))
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Policy {
     pub fallback: Action,
     pub rules: Vec<(Matcher, Action)>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub(crate) struct Ruleset {
+    pub checked_at: i64,
+    pub rules: Vec<Matcher>,
+}
+
+pub(crate) type Rulesets = BTreeMap<String, Arc<Ruleset>>;
+
+#[derive(Clone, Debug)]
+pub(crate) struct RulesetRef {
+    pub line: usize,
+    pub url: Url,
+}
+
+impl RulesetRef {
+    pub fn key(&self) -> &str {
+        self.url.as_str()
+    }
+}
+
+enum Rule {
+    Inline(Matcher),
+    Ruleset(RulesetRef),
+}
+
+pub(crate) struct Document {
+    fallback: Action,
+    rules: Vec<(Rule, Action)>,
 }
 
 #[derive(Debug, Serialize)]
@@ -56,6 +151,40 @@ impl fmt::Display for SyntaxError {
 impl std::error::Error for SyntaxError {}
 
 impl Policy {
+    pub fn parse(text: &str) -> Result<Self, SyntaxError> {
+        Document::parse(text)?.resolve(&Rulesets::new())
+    }
+
+    pub fn for_hostname(&self, hostname: Option<&str>) -> Action {
+        hostname
+            .map(str::to_lowercase)
+            .and_then(|hostname| {
+                self.rules
+                    .iter()
+                    .find(|(matcher, _)| match matcher {
+                        Matcher::Keyword(keyword) => hostname.contains(keyword),
+                        Matcher::Domain(domain) => hostname == *domain,
+                        Matcher::Suffix(suffix) if suffix.starts_with('.') => {
+                            hostname.ends_with(suffix)
+                        }
+                        Matcher::Suffix(suffix) => {
+                            hostname == *suffix
+                                || hostname
+                                    .strip_suffix(suffix)
+                                    .is_some_and(|part| part.ends_with('.'))
+                        }
+                        Matcher::Regex(pattern) => {
+                            regex::Regex::new(pattern).is_ok_and(|regex| regex.is_match(&hostname))
+                        }
+                        Matcher::Ip(_) => false,
+                    })
+                    .map(|(_, action)| *action)
+            })
+            .unwrap_or(self.fallback)
+    }
+}
+
+impl Document {
     pub fn parse(text: &str) -> Result<Self, SyntaxError> {
         let mut fallback = None;
         let mut section = None;
@@ -81,25 +210,17 @@ impl Policy {
                 .and_then(|name| name.strip_suffix(']'))
             {
                 section = Some(Action::parse(name).ok_or_else(|| error("unknown section"))?);
-            } else if let Some(keyword) = line.strip_prefix("keyword:") {
-                let keyword = keyword.trim();
-                if keyword.is_empty() {
-                    return Err(error("empty keyword"));
-                }
-                rules.push((
-                    Matcher::Keyword(keyword.to_lowercase()),
-                    section.ok_or_else(|| error("keyword outside a section"))?,
-                ));
-            } else if let Some(value) = line.strip_prefix("ip:") {
-                let action = section.ok_or_else(|| error("IP rule outside a section"))?;
-                let value = value.trim();
-                let network = if value.contains('/') {
-                    value.parse::<IpNet>().ok().map(|network| network.trunc())
+            } else if let Some((kind, value)) = line.split_once(':') {
+                let action = section.ok_or_else(|| error("rule outside a section"))?;
+                let rule = if kind == "srs" {
+                    Rule::Ruleset(RulesetRef {
+                        line: index + 1,
+                        url: ruleset_url(value.trim()).map_err(error)?,
+                    })
                 } else {
-                    value.parse::<IpAddr>().ok().map(IpNet::from)
-                }
-                .ok_or_else(|| error("expected an IPv4 or IPv6 address or CIDR"))?;
-                rules.push((Matcher::Ip(network), action));
+                    Rule::Inline(Matcher::parse(kind, value).map_err(error)?)
+                };
+                rules.push((rule, action));
             } else {
                 return Err(error("unexpected directive"));
             }
@@ -113,19 +234,45 @@ impl Policy {
         })
     }
 
-    pub fn for_hostname(&self, hostname: Option<&str>) -> Action {
-        hostname
-            .map(str::to_lowercase)
-            .and_then(|hostname| {
-                self.rules
-                    .iter()
-                    .find(|(matcher, _)| {
-                        matches!(matcher, Matcher::Keyword(keyword) if hostname.contains(keyword))
-                    })
-                    .map(|(_, action)| *action)
-            })
-            .unwrap_or(self.fallback)
+    pub fn sources(&self) -> impl Iterator<Item = &RulesetRef> {
+        self.rules.iter().filter_map(|(rule, _)| match rule {
+            Rule::Ruleset(source) => Some(source),
+            Rule::Inline(_) => None,
+        })
     }
+
+    pub fn resolve(&self, cached: &Rulesets) -> Result<Policy, SyntaxError> {
+        let mut rules = Vec::new();
+        for (rule, action) in &self.rules {
+            match rule {
+                Rule::Inline(matcher) => rules.push((matcher.clone(), *action)),
+                Rule::Ruleset(source) => {
+                    let ruleset = cached.get(source.key()).ok_or(SyntaxError {
+                        line: source.line,
+                        message: "ruleset has not been loaded",
+                    })?;
+                    rules.extend(ruleset.rules.iter().cloned().map(|rule| (rule, *action)));
+                }
+            }
+        }
+        Ok(Policy {
+            fallback: self.fallback,
+            rules,
+        })
+    }
+}
+
+pub(crate) fn ruleset_url(value: &str) -> Result<Url, &'static str> {
+    let url = Url::parse(value).map_err(|_| "expected an HTTP(S) ruleset URL")?;
+    if !matches!(url.scheme(), "http" | "https")
+        || url.host().is_none()
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.fragment().is_some()
+    {
+        return Err("expected an HTTP(S) ruleset URL without credentials or a fragment");
+    }
+    Ok(url)
 }
 
 #[cfg(test)]

@@ -30,11 +30,12 @@ conn = dict(phase="disconnected", network=network,
             intent=dict(requested=False, modes=dict(proxy=False, tun=False), selected=None))
 groups = [dict(id="a", name="Manual"), dict(id="b", name="Imported", managed_by="src")]
 settings = dict(preferred_core="xray", autostart=False, auto_refresh=False, background_balancing=False,
-    honor_source_interval=True, refresh_interval_secs=3600, routing_interval_secs=3600,
+    honor_source_interval=True, refresh_interval_secs=3600, auto_refresh_rulesets=False,
+    ruleset_refresh_interval_secs=3600,
     probes=[dict(url="https://example.invalid/", expect=dict(type="ip"))],
     identity=dict(preset="happ_linux", device_headers=True, model="Desktop", os="Linux", os_version="Linux",
     hwid="mock", http="auto", tls="auto"), speed_endpoint="https://example.invalid/test")
-profiles = [dict(id=f"p{i}", group="a" if i % 2 else "b", name=f"Sample {i}", protocol="vless",
+profiles = [dict(id=f"p{i}", group="a" if i % 2 else "b", name=f"Sample {i}", protocol="vless", has_profile_url=i != 0,
     source=None if i % 2 else "src", adapter=dict(core="xray", reason="Configured preference"),
     rx=i*10, tx=i*50, missing=i%17==0) for i in range(int(os.environ.get("TEST_PROFILE_COUNT", "2500")))]
 state = dict(revision=1, connection=conn, groups=groups, profiles=profiles,
@@ -357,6 +358,13 @@ for line in sys.stdin:
         state["ui"] = dict(grouped=True, sort_column=6, sort_direction=-1)
         changed("import")
         reply(msg)
+    elif cmd == "profile_url":
+        profile = next((profile for profile in state["profiles"] if profile["id"] == msg["profile"]), {})
+        if profile.get("has_profile_url"):
+            reply(msg, {"url": f"vless://synthetic-{profile['id']}@example.invalid:443"})
+        else:
+            reply(msg, failure=dict(scope="operation", stage="validation", cause="invalid_input",
+                                    message="This profile has no URL."))
     elif cmd == "clear_stats":
         cleared = set(msg["profiles"])
         for profile in state["profiles"]:
@@ -379,6 +387,26 @@ for line in sys.stdin:
         reply(msg)
     elif cmd == "save_routing":
         reply(msg, failure=dict(scope="operation", stage="validation", cause="invalid_input", line=2, message="Line 2: unknown directive"))
+    elif cmd == "remove_routing":
+        route = msg["route"]
+        assert any(item["id"] == route for item in state["rules"])
+        state["rules"] = [item for item in state["rules"] if item["id"] != route]
+        if state["routing"] == route:
+            state["routing"] = "proxy_all"
+        changed("routing")
+        reply(msg)
+    elif cmd == "inspect_rulesets":
+        rows = [dict(line=index, rules=state.get("translated_rules"))
+                for index, line in enumerate(msg["text"].splitlines(), 1)
+                if line.strip().startswith("srs:")]
+        reply(msg, {"rulesets": rows})
+    elif cmd == "refresh_rulesets":
+        assert "srs:" in msg["text"]
+        operation = 998
+        op(operation, "refreshing_rulesets")
+        reply(msg, {"operation": operation})
+        state["translated_rules"] = "suffix:youtube.com\nip:192.0.2.0/24"
+        op(operation, "completed")
     elif cmd == "create_group":
         assert msg["name"] == "Imported profiles"
         state["groups"] = state["groups"] + [{"id": "clipboard-test", "name": msg["name"]}]

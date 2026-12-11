@@ -30,6 +30,8 @@ QString activityLabel(const QString &command)
         {"refresh", QT_TRANSLATE_NOOP("Backend", "Refresh subscription")},
         {"apply_routing", QT_TRANSLATE_NOOP("Backend", "Apply routing policy")},
         {"save_routing", QT_TRANSLATE_NOOP("Backend", "Save routing policy")},
+        {"remove_routing", QT_TRANSLATE_NOOP("Backend", "Delete routing profile")},
+        {"refresh_rulesets", QT_TRANSLATE_NOOP("Backend", "Refresh routing rulesets")},
         {"apply_settings", QT_TRANSLATE_NOOP("Backend", "Apply settings")},
         {"speedtest", QT_TRANSLATE_NOOP("Backend", "Speedtest")},
         {"clear_stats", QT_TRANSLATE_NOOP("Backend", "Clear Stats")},
@@ -467,7 +469,10 @@ void Backend::handle(const QJsonObject &message)
         const auto newSession = next.value("active").toMap().value("session");
         refresh = next.value("network") != m_connection.value("network") || oldSession != newSession;
         setConnection(next);
-    } else if (!name.isEmpty() && !refresh
+    } else if (!name.isEmpty()
+               && (!refresh || (m_foreground && (message.value("domain") == "routing"
+                                                  || message.value("domain") == "connection"
+                                                  || message.value("domain") == "all")))
                && (m_foreground || (name != "scan_progress" && name != "scan_ranks"))) {
         emit eventReceived(name, message.toVariantMap());
     }

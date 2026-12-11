@@ -287,6 +287,7 @@ ApplicationWindow {
             window.removalRequest = 0
             window.removingSource = ""
             clipboardDialog.unavailable(message)
+            routingEditor.unavailable()
             operations.lost()
         }
         function onReply(id, command, ok, data, failure) {
@@ -318,6 +319,11 @@ ApplicationWindow {
             if (clipboardDialog.handleReply(id, command, ok, data, failure)) return
             operations.cancelReply(id, ok)
             speedtest.reply(id, ok, data)
+            if (command === "profile_url" && ok) {
+                backend.copy(data.url)
+                window.showNotice(qsTr("Profile URL copied"))
+                return
+            }
             if (id === window.shareRequest) {
                 window.shareRequest = 0
                 if (ok) {
@@ -337,6 +343,8 @@ ApplicationWindow {
             }
             if (routingEditor.acceptsReply(id)) {
                 routingEditor.handleReply(id, ok, data, failure)
+                if (ok && (command === "refresh_rulesets" || command === "remove_routing"))
+                    operations.acknowledged(command, data)
                 return
             }
             if (advanced.acceptsReply(id)) {
@@ -356,6 +364,7 @@ ApplicationWindow {
         }
         function onEventReceived(name, event) {
             if (name === "operation") {
+                routingEditor.observe(event)
                 if (!speedtest.observe(event)) operations.observe(event)
             } else if (name === "scan_metrics") speedtest.update(event)
             else if (name === "diagnostic") window.problem = desktop.explain(event.failure || {})
@@ -689,6 +698,8 @@ ApplicationWindow {
     Menu {
         id: rowMenu
         objectName: "rowMenu"
+        property bool hasProfileUrl: false
+        onAboutToShow: hasProfileUrl = profileTable.profile(window.menuProfile).has_profile_url === true
         MenuItem {
             text: backend.ready && !window.canConnect ? qsTr("Connect (enable Proxy or TUN)") : qsTr("Connect")
             enabled: window.canConnect && !!window.menuProfile
@@ -717,6 +728,12 @@ ApplicationWindow {
             onTriggered: window.requestScan(true)
         }
         MenuSeparator { }
+        MenuItem {
+            objectName: "copyProfileUrl"
+            text: qsTr("Copy profile URL")
+            enabled: backend.ready && rowMenu.hasProfileUrl
+            onTriggered: backend.request("profile_url", {profile: window.menuProfile})
+        }
         MenuItem {
             objectName: "clearStats"
             text: qsTr("Clear Stats")
@@ -1108,7 +1125,7 @@ ApplicationWindow {
         modal: true
         anchors.centerIn: parent
         width: Math.min(700, window.width - 32)
-        height: Math.min(565, window.height - 32)
+        height: Math.min(700, window.height - 32)
     }
 
     AdvancedSettings {

@@ -1,15 +1,21 @@
 use crate::{
-    adapter::{Core, select},
+    adapter::{Core, native_profile, select},
     redaction,
     xray_pool::Pool,
 };
 use base64::{Engine, engine::general_purpose};
-use percent_encoding::percent_decode_str;
+use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, percent_decode_str, utf8_percent_encode};
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use std::collections::BTreeMap;
+use std::{borrow::Cow, collections::BTreeMap};
 use url::Url;
+
+const URI_COMPONENT: &AsciiSet = &NON_ALPHANUMERIC
+    .remove(b'-')
+    .remove(b'.')
+    .remove(b'_')
+    .remove(b'~');
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Profile {
@@ -28,6 +34,7 @@ pub enum Configuration {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
+// Core-neutral connection settings, also populated by the share-link parsers.
 pub struct Share {
     pub protocol: String,
     pub host: String,
@@ -38,6 +45,28 @@ pub struct Share {
 }
 
 impl Profile {
+    pub(crate) fn portable(&self) -> Result<Cow<'_, Share>, &'static str> {
+        match &self.config {
+            Configuration::Share(settings) => Ok(Cow::Borrowed(settings)),
+            Configuration::Native { core, outbound } => {
+                native_profile::decode(*core, outbound).map(Cow::Owned)
+            }
+            Configuration::XrayPool(_) => Err("provider server pool requires Xray"),
+        }
+    }
+
+    pub fn connection_url(&self) -> Option<Cow<'_, str>> {
+        if let Some(link) = &self.original_link {
+            return Some(Cow::Borrowed(link));
+        }
+        self.portable().ok()?.url(&self.name).map(Cow::Owned)
+    }
+
+    pub(crate) fn has_connection_url(&self, portable: Result<&Share, &'static str>) -> bool {
+        self.original_link.is_some()
+            || portable.is_ok_and(|settings| settings.url_scheme().is_some())
+    }
+
     pub fn revision(&self) -> String {
         digest(&serde_json::to_vec(&self.config).expect("configuration is serializable"))
     }
@@ -95,6 +124,85 @@ impl Profile {
             Configuration::XrayPool(_) => "xray-pool",
         }
     }
+}
+
+impl Share {
+    fn url_scheme(&self) -> Option<&'static str> {
+        if self.port == 0
+            || url::Host::parse(&self.host).is_err()
+                && self.host.parse::<std::net::Ipv6Addr>().is_err()
+        {
+            return None;
+        }
+        match self.protocol.as_str() {
+            "vmess"
+                if uuid::Uuid::try_parse(&self.username).is_ok()
+                    && self.options.keys().all(|key| vmess_url_key(key).is_some()) =>
+            {
+                Some("vmess")
+            }
+            "vless" if uuid::Uuid::try_parse(&self.username).is_ok() => Some("vless"),
+            "hysteria2" if !self.username.is_empty() => Some("hysteria2"),
+            "trojan" if !self.username.is_empty() => Some("trojan"),
+            "anytls" if !self.username.is_empty() => Some("anytls"),
+            "shadowsocks" if !self.username.is_empty() && !self.password.is_empty() => Some("ss"),
+            "http" => Some("http-proxy"),
+            "https" => Some("https-proxy"),
+            "socks" => Some("socks5"),
+            _ => None,
+        }
+    }
+
+    fn url(&self, name: &str) -> Option<String> {
+        let scheme = self.url_scheme()?;
+        if scheme == "vmess" {
+            let mut fields = json!({
+                "v":"2", "ps":name, "add":self.host, "port":self.port,
+                "id":self.username, "net":"tcp", "aid":"0", "scy":"auto"
+            });
+            for (key, value) in &self.options {
+                fields[vmess_url_key(key)?] = json!(value);
+            }
+            return Some(format!(
+                "vmess://{}",
+                general_purpose::STANDARD.encode(fields.to_string())
+            ));
+        }
+        let host = match self.host.parse::<std::net::Ipv6Addr>() {
+            Ok(ip) => format!("[{ip}]"),
+            Err(_) => url::Host::parse(&self.host).ok()?.to_string(),
+        };
+        let auth = if scheme == "ss" {
+            general_purpose::URL_SAFE_NO_PAD.encode(format!("{}:{}", self.username, self.password))
+        } else if self.password.is_empty() {
+            utf8_percent_encode(&self.username, URI_COMPONENT).to_string()
+        } else {
+            format!(
+                "{}:{}",
+                utf8_percent_encode(&self.username, URI_COMPONENT),
+                utf8_percent_encode(&self.password, URI_COMPONENT)
+            )
+        };
+        let separator = if auth.is_empty() { "" } else { "@" };
+        let mut url =
+            Url::parse(&format!("{scheme}://{auth}{separator}{host}:{}", self.port)).ok()?;
+        if !self.options.is_empty() {
+            url.query_pairs_mut().extend_pairs(&self.options);
+        }
+        url.set_fragment(Some(&utf8_percent_encode(name, URI_COMPONENT).to_string()));
+        Some(url.into())
+    }
+}
+
+fn vmess_url_key(option: &str) -> Option<&str> {
+    Some(match option {
+        "type" => "net",
+        "security" => "tls",
+        "cipher" => "scy",
+        "alterId" => "aid",
+        "host" | "path" | "sni" | "fp" | "alpn" | "insecure" => option,
+        _ => return None,
+    })
 }
 
 fn xray_endpoint(outbound: &Value) -> Option<(&str, u64)> {

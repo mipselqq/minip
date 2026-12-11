@@ -5,7 +5,7 @@ use std::{
     path::{Path, PathBuf},
     process::{Command, Stdio},
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     time::Duration,
@@ -22,6 +22,763 @@ use tokio_rustls::{
         pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer},
     },
 };
+
+#[tokio::test]
+async fn routing_changes_keep_open_streams_when_the_core_supports_live_reload() {
+    let Some(cores) = std::env::var_os("MINIP_TEST_CORE_DIR") else {
+        return;
+    };
+    let cores = std::fs::canonicalize(cores).unwrap();
+    let target = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let destination = target.local_addr().unwrap();
+    let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let profile = format!("socks5://{}", upstream.local_addr().unwrap());
+    tokio::spawn(routing_echo(target, None, b'd'));
+    tokio::spawn(routing_echo(upstream, Some(destination), b'p'));
+
+    for core in ["xray", "mihomo", "sing_box"] {
+        let temp = tempfile::tempdir().unwrap();
+        // Keep controller socket access working with long state paths.
+        let state = temp.path().join("long-name-".repeat(12));
+        let core_dir = if core == "xray" {
+            delayed_xray_cli(&cores, temp.path())
+        } else {
+            cores.clone()
+        };
+        let mut wire = Wire::open(&state, core_dir.as_os_str()).await;
+        let group = wire
+            .command(json!({"command":"create_group","name":"Routing"}))
+            .await["group"]
+            .clone();
+        wire.command(json!({"command":"paste","group":group,"text":profile}))
+            .await;
+        let initial = wire.command(json!({"command":"snapshot"})).await;
+        let profile_id = &initial["profiles"][0]["id"];
+        let mut settings = initial["settings"].clone();
+        settings["preferred_core"] = json!(core);
+        settings["probes"] = json!([{"url":"https://127.0.0.1:1/probe","expect":{"type":"ip"}}]);
+        wire.command(json!({"command":"apply_settings","settings":settings}))
+            .await;
+        wire.command(json!({"command":"apply_routing","route":"direct_all"}))
+            .await;
+        let connect = wire
+            .command(json!({"command":"connect","mode":"proxy","profile":profile_id}))
+            .await;
+        let started = wire.operation(connect["operation"].as_u64().unwrap()).await;
+        assert_eq!(started["phase"], "completed", "{core}: {started}");
+        let session = &started["data"]["session"];
+        let connected = wire.command(json!({"command":"snapshot"})).await;
+        let active = &connected["connection"]["active"];
+        assert_eq!(active["core"], core);
+        let proxy = active["proxy"].as_str().unwrap().parse().unwrap();
+        let intent = &connected["connection"]["intent"];
+        wire.command(json!({"command":"session_traffic","enabled":true}))
+            .await;
+        let mut original = open_echo(proxy, destination).await;
+        assert_eq!(echo_reply(&mut original).await, b'd');
+
+        let result = apply_route(&mut wire, json!("proxy_all")).await;
+        assert_eq!(result["phase"], "completed", "{core}: {result}");
+        assert_eq!(
+            echo_reply(&mut open_echo(proxy, destination).await).await,
+            b'p'
+        );
+        let mut proxied = open_echo(proxy, destination).await;
+        if core == "sing_box" {
+            assert_ne!(result["data"]["session"], *session);
+            assert!(matches!(
+                tokio::time::timeout(Duration::from_secs(2), original.read_u8()).await.unwrap(),
+                Err(error) if matches!(error.kind(), std::io::ErrorKind::UnexpectedEof | std::io::ErrorKind::ConnectionReset)
+            ));
+        } else {
+            assert_eq!(result["data"]["session"], *session);
+            assert_eq!(echo_reply(&mut original).await, b'd');
+            let diagnostics = wire.command(json!({"command":"session_traffic"})).await;
+            assert!(
+                diagnostics["connections"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .all(|row| row["route"].is_null())
+            );
+            assert!(diagnostics["proxy"]["rx"].is_null());
+        }
+
+        let route = wire
+            .command(json!({
+                "command":"save_routing","name":"First match",
+                "text":"default proxy\n[direct]\nip:127.0.0.1\n[proxy]\nip:127.0.0.0/8"
+            }))
+            .await["route"]
+            .clone();
+        let result = apply_route(&mut wire, route.clone()).await;
+        assert_eq!(result["phase"], "completed", "{core}: {result}");
+        assert_eq!(
+            echo_reply(&mut open_echo(proxy, destination).await).await,
+            b'd'
+        );
+        if core != "sing_box" {
+            assert_eq!(echo_reply(&mut proxied).await, b'p');
+        }
+        let current = wire.command(json!({"command":"snapshot"})).await;
+        assert_eq!(current["connection"]["intent"], *intent);
+        assert_eq!(current["connection"]["active"]["routing"], route);
+
+        let invalid = wire
+            .command(json!({
+                "command":"save_routing","name":"Rejected by the core",
+                "text":"default proxy\n[direct]\nregex:("
+            }))
+            .await["route"]
+            .clone();
+        let result = apply_route(&mut wire, invalid).await;
+        assert_eq!(result["phase"], "failed", "{core}: {result}");
+        assert_eq!(
+            wire.command(json!({"command":"snapshot"})).await["routing"],
+            route
+        );
+        assert_eq!(
+            echo_reply(&mut open_echo(proxy, destination).await).await,
+            b'd'
+        );
+
+        if core == "xray" {
+            let state_file = state.join("state/state.json");
+            let backup = state_file.with_extension("bak");
+            std::fs::rename(&state_file, &backup).unwrap();
+            std::fs::create_dir(&state_file).unwrap();
+            let request = wire
+                .command(json!({"command":"remove_routing","route":route}))
+                .await;
+            let failed = wire.operation(request["operation"].as_u64().unwrap()).await;
+            assert_eq!(failed["failure"]["stage"], "publication", "{failed}");
+            std::fs::remove_dir(&state_file).unwrap();
+            std::fs::rename(backup, &state_file).unwrap();
+            wire.wait(|event| {
+                event["event"] == "connection"
+                    && event["connection"]["pending"].is_null()
+                    && event["connection"]["cleanup"] == 0
+                    && event["connection"]["failure"]["stage"] == "publication"
+                    && event["connection"]["active"]["routing"] == route
+            })
+            .await;
+            assert_eq!(
+                echo_reply(&mut open_echo(proxy, destination).await).await,
+                b'd'
+            );
+
+            std::fs::write(temp.path().join("pause"), []).unwrap();
+            let id = wire
+                .command(json!({"command":"remove_routing","route":route}))
+                .await["operation"]
+                .as_u64()
+                .unwrap();
+            wait_for_xray_submission(temp.path()).await;
+            wire.command(json!({"command":"cancel","operation":id}))
+                .await;
+            assert_eq!(wire.operation(id).await["phase"], "cancelled");
+            let current = wire.command(json!({"command":"snapshot"})).await;
+            assert_eq!(current["routing"], route);
+            assert!(
+                current["rules"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|rule| rule["id"] == route)
+            );
+            assert!(current["connection"]["cleanup"].as_u64().unwrap() > 0);
+            let latest = wire
+                .command(json!({"command":"apply_routing","route":"direct_all"}))
+                .await["operation"]
+                .as_u64()
+                .unwrap();
+            std::fs::write(temp.path().join("release"), []).unwrap();
+            let finished = wire.operation(latest).await;
+            assert_eq!(finished["phase"], "completed", "{finished}");
+            assert_eq!(finished["data"]["session"], *session);
+            assert_eq!(
+                echo_reply(&mut open_echo(proxy, destination).await).await,
+                b'd'
+            );
+            assert_eq!(echo_reply(&mut original).await, b'd');
+            assert_eq!(echo_reply(&mut proxied).await, b'p');
+            assert_eq!(
+                apply_route(&mut wire, route.clone()).await["phase"],
+                "completed"
+            );
+        }
+        let request = wire
+            .command(json!({"command":"remove_routing","route":route}))
+            .await;
+        let finished = wire.operation(request["operation"].as_u64().unwrap()).await;
+        assert_eq!(finished["phase"], "completed", "{core}: {finished}");
+        let current = wire.command(json!({"command":"snapshot"})).await;
+        assert_eq!(current["routing"], "proxy_all");
+        assert_eq!(current["connection"]["active"]["routing"], "proxy_all");
+        assert_eq!(current["connection"]["intent"], *intent);
+        assert!(
+            current["rules"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|rule| rule["id"] != route)
+        );
+        assert_eq!(
+            echo_reply(&mut open_echo(proxy, destination).await).await,
+            b'p'
+        );
+    }
+}
+
+#[tokio::test]
+async fn routing_profiles_require_unique_names_and_can_be_deleted() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut wire = Wire::open(temp.path(), temp.path().as_os_str()).await;
+    let save = |route: Value, name: &str| {
+        json!({
+            "command":"save_routing", "route":route, "name":name, "text":"default direct"
+        })
+    };
+    let first = wire.command(save(Value::Null, " Work ")).await["route"].clone();
+    let second = wire.command(save(Value::Null, "Home")).await["route"].clone();
+    for (route, name) in [
+        (Value::Null, " work "),
+        (second.clone(), "WORK"),
+        (Value::Null, "Proxy All"),
+    ] {
+        let reply = wire.request(save(route, name)).await;
+        assert_eq!(reply["ok"], false);
+        assert!(
+            reply["failure"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("already exists")
+        );
+    }
+    assert_eq!(
+        wire.command(save(first.clone(), "Work")).await["route"],
+        first
+    );
+    assert_eq!(
+        wire.request(json!({"command":"remove_routing","route":"direct_all"}))
+            .await["ok"],
+        false
+    );
+    wire.command(json!({"command":"apply_routing","route":first}))
+        .await;
+    wire.command(json!({"command":"remove_routing","route":second}))
+        .await;
+    assert_eq!(
+        wire.command(json!({"command":"snapshot"})).await["routing"],
+        first
+    );
+    wire.command(json!({"command":"remove_routing","route":first}))
+        .await;
+    assert_eq!(wire.request(save(first, "Work")).await["ok"], false);
+    wire.command(json!({"command":"quit"})).await;
+    assert!(wire.child.wait().await.unwrap().success());
+
+    let mut wire = Wire::open(temp.path(), temp.path().as_os_str()).await;
+    let snapshot = wire.command(json!({"command":"snapshot"})).await;
+    assert_eq!(snapshot["routing"], "proxy_all");
+    assert_eq!(snapshot["rules"], json!([]));
+    wire.command(save(Value::Null, "work")).await;
+    wire.command(json!({"command":"quit"})).await;
+    assert!(wire.child.wait().await.unwrap().success());
+}
+
+#[tokio::test]
+async fn switch_profiles_and_preferred_core_with_the_applied_routing_policy() {
+    let Some(cores) = std::env::var_os("MINIP_TEST_CORE_DIR") else {
+        return;
+    };
+    let cores = std::fs::canonicalize(cores).unwrap();
+    let temp = tempfile::tempdir().unwrap();
+    let core_dir = delayed_xray_cli(&cores, temp.path());
+    for name in ["mihomo", "sing-box"] {
+        std::os::unix::fs::symlink(cores.join(name), core_dir.join(name)).unwrap();
+    }
+    let destination = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = destination.local_addr().unwrap();
+    tokio::spawn(routing_echo(destination, None, b'd'));
+    let mut links = Vec::new();
+    for reply in *b"ab" {
+        let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        links.push(format!("socks5://{}", upstream.local_addr().unwrap()));
+        tokio::spawn(routing_echo(upstream, Some(address), reply));
+    }
+
+    let mut wire = Wire::open(temp.path(), core_dir.as_os_str()).await;
+    let group = wire
+        .command(json!({"command":"create_group","name":"Profiles"}))
+        .await["group"]
+        .clone();
+    wire.command(json!({"command":"paste","group":group,"text":links.join("\n")}))
+        .await;
+    let snapshot = wire.command(json!({"command":"snapshot"})).await;
+    let [a, b] = [
+        snapshot["profiles"][0]["id"].clone(),
+        snapshot["profiles"][1]["id"].clone(),
+    ];
+    let mut settings = snapshot["settings"].clone();
+    settings["probes"] = json!([{"url":"https://127.0.0.1:1/probe","expect":{"type":"ip"}}]);
+    wire.command(json!({"command":"apply_settings","settings":settings}))
+        .await;
+    let connect = wire
+        .command(json!({"command":"connect","mode":"proxy","profile":a}))
+        .await;
+    let started = wire.operation(connect["operation"].as_u64().unwrap()).await;
+    assert_eq!(started["phase"], "completed", "{started}");
+    let snapshot = wire.command(json!({"command":"snapshot"})).await;
+    let proxy = snapshot["connection"]["active"]["proxy"]
+        .as_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    let mut original = open_echo(proxy, address).await;
+    assert_eq!(echo_reply(&mut original).await, b'a');
+    let process = core_directory(temp.path()).await;
+
+    // Pause the command after Xray accepted the routing table that names B.
+    let before = started["data"]["session"].clone();
+    std::fs::write(temp.path().join("pause"), []).unwrap();
+    let pending = wire.command(json!({"command":"connect","profile":b})).await["operation"]
+        .as_u64()
+        .unwrap();
+    wait_for_xray_submission(temp.path()).await;
+    wire.command(json!({"command":"cancel","operation":pending}))
+        .await;
+    assert_eq!(wire.operation(pending).await["phase"], "cancelled");
+    assert_eq!(
+        wire.command(json!({"command":"snapshot"})).await["connection"]["active"]["profile"],
+        a
+    );
+    std::fs::write(temp.path().join("release"), []).unwrap();
+    let latest = wire.command(json!({"command":"connect","profile":b})).await["operation"]
+        .as_u64()
+        .unwrap();
+    let switched = wire.operation(latest).await;
+    assert_eq!(switched["phase"], "completed", "{switched}");
+    assert_ne!(switched["data"]["session"], before);
+    assert_eq!(core_directory(temp.path()).await, process);
+    assert_eq!(echo_reply(&mut original).await, b'a');
+    assert_eq!(echo_reply(&mut open_echo(proxy, address).await).await, b'b');
+
+    let routed = apply_route(&mut wire, json!("direct_all")).await;
+    assert_eq!(routed["phase"], "completed", "{routed}");
+    assert_eq!(routed["data"]["session"], switched["data"]["session"]);
+    assert_eq!(echo_reply(&mut open_echo(proxy, address).await).await, b'd');
+
+    std::fs::remove_file(temp.path().join("submitted")).unwrap();
+    std::fs::remove_file(temp.path().join("release")).unwrap();
+    std::fs::write(temp.path().join("pause"), []).unwrap();
+    let pending_route = wire
+        .command(json!({"command":"apply_routing","route":"proxy_all"}))
+        .await["operation"]
+        .as_u64()
+        .unwrap();
+    wait_for_xray_submission(temp.path()).await;
+
+    for (core, profile) in [("mihomo", &a), ("sing_box", &b)] {
+        settings["preferred_core"] = json!(core);
+        let change = wire
+            .command(json!({"command":"apply_settings","settings":settings}))
+            .await;
+        if core == "mihomo" {
+            std::fs::write(temp.path().join("release"), []).unwrap();
+            assert_eq!(wire.operation(pending_route).await["phase"], "cancelled");
+        }
+        let switched_core = wire.operation(change["operation"].as_u64().unwrap()).await;
+        assert_eq!(switched_core["phase"], "completed", "{switched_core}");
+        let snapshot = wire.command(json!({"command":"snapshot"})).await;
+        let active = &snapshot["connection"]["active"];
+        assert_eq!(active["core"], core);
+        assert_eq!(active["routing"], "proxy_all");
+        assert_eq!(&active["profile"], if core == "mihomo" { &b } else { &a });
+        wire.wait(|event| {
+            event["event"] == "connection"
+                && event["connection"]["cleanup"] == 0
+                && event["connection"]["active"]["session"] == switched_core["data"]["session"]
+        })
+        .await;
+        let mut established = open_echo(proxy, address).await;
+        assert_eq!(
+            echo_reply(&mut established).await,
+            if core == "mihomo" { b'b' } else { b'a' }
+        );
+        let process = core_directory(temp.path()).await;
+        let next = wire
+            .command(json!({"command":"connect","profile":profile}))
+            .await;
+        let next = wire.operation(next["operation"].as_u64().unwrap()).await;
+        assert_eq!(next["phase"], "completed", "{next}");
+        assert_eq!(
+            echo_reply(&mut open_echo(proxy, address).await).await,
+            if core == "mihomo" { b'a' } else { b'b' }
+        );
+        if core == "mihomo" {
+            assert_eq!(core_directory(temp.path()).await, process);
+            assert_eq!(echo_reply(&mut established).await, b'b');
+        } else {
+            wire.wait(|event| {
+                event["event"] == "connection"
+                    && event["connection"]["cleanup"] == 0
+                    && event["connection"]["active"]["session"] == next["data"]["session"]
+            })
+            .await;
+            assert_ne!(core_directory(temp.path()).await, process);
+        }
+    }
+}
+
+async fn wait_for_xray_submission(temp: &Path) {
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while !temp.join("submitted").is_file() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
+}
+
+fn core_directories(temp: &Path) -> Vec<PathBuf> {
+    std::fs::read_dir(temp.join("state/runtime"))
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .collect()
+}
+
+async fn core_directory(temp: &Path) -> PathBuf {
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            let directories = core_directories(temp);
+            if let [directory] = directories.as_slice() {
+                return directory.clone();
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap()
+}
+
+async fn apply_route(wire: &mut Wire, route: Value) -> Value {
+    let result = wire
+        .command(json!({"command":"apply_routing","route":route}))
+        .await;
+    wire.operation(result["operation"].as_u64().unwrap()).await
+}
+
+async fn routing_echo(listener: TcpListener, destination: Option<SocketAddr>, reply: u8) {
+    while let Ok((mut stream, _)) = listener.accept().await {
+        tokio::spawn(async move {
+            if let Some(destination) = destination {
+                let mut greeting = [0; 3];
+                stream.read_exact(&mut greeting).await?;
+                stream.write_all(&[5, 0]).await?;
+                let mut request = [0; 10];
+                stream.read_exact(&mut request).await?;
+                if request[..8] != [5, 1, 0, 1, 127, 0, 0, 1]
+                    || request[8..] != destination.port().to_be_bytes()
+                {
+                    return stream.write_all(&[5, 4, 0, 1, 0, 0, 0, 0, 0, 0]).await;
+                }
+                stream.write_all(&[5, 0, 0, 1, 127, 0, 0, 1, 0, 0]).await?;
+            }
+            while stream.read_u8().await.is_ok() {
+                stream.write_u8(reply).await?;
+            }
+            Ok(())
+        });
+    }
+}
+
+async fn open_echo(proxy: SocketAddr, destination: SocketAddr) -> TcpStream {
+    tokio::time::timeout(Duration::from_secs(3), async {
+        let mut stream = TcpStream::connect(proxy).await.unwrap();
+        stream.write_all(&[5, 1, 0]).await.unwrap();
+        let mut greeting = [0; 2];
+        stream.read_exact(&mut greeting).await.unwrap();
+        assert_eq!(greeting, [5, 0]);
+        let [high, low] = destination.port().to_be_bytes();
+        stream
+            .write_all(&[5, 1, 0, 1, 127, 0, 0, 1, high, low])
+            .await
+            .unwrap();
+        let mut response = [0; 10];
+        stream.read_exact(&mut response).await.unwrap();
+        assert_eq!(response[..4], [5, 0, 0, 1]);
+        stream
+    })
+    .await
+    .unwrap()
+}
+
+async fn echo_reply(stream: &mut TcpStream) -> u8 {
+    tokio::time::timeout(Duration::from_secs(3), async {
+        stream.write_u8(b'x').await.unwrap();
+        stream.read_u8().await.unwrap()
+    })
+    .await
+    .unwrap()
+}
+
+fn delayed_xray_cli(cores: &Path, temp: &Path) -> PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = temp.join("cores");
+    std::fs::create_dir(&dir).unwrap();
+    let path = dir.join("xray");
+    let binary = json!(cores.join("xray"));
+    let control = json!(temp);
+    std::fs::write(
+        &path,
+        format!(
+            r#"#!/usr/bin/env python3
+import os
+from pathlib import Path
+import subprocess
+import sys
+import time
+
+binary = {binary}
+control = Path({control})
+args = [binary, *sys.argv[1:]]
+pause = control / "pause"
+if sys.argv[1:3] == ["api", "adrules"] and pause.is_file():
+    pause.unlink()
+    subprocess.run(args, check=True)
+    (control / "submitted").touch()
+    while not (control / "release").is_file():
+        time.sleep(0.005)
+else:
+    os.execv(binary, args)
+"#
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).unwrap();
+    dir
+}
+
+#[tokio::test]
+async fn rulesets_block_startup_and_refresh_atomically() {
+    let Some(cores) = std::env::var_os("MINIP_TEST_CORE_DIR") else {
+        return;
+    };
+    let temp = tempfile::tempdir().unwrap();
+    let compile = |suffix: &str, pattern: &str| {
+        let input = temp.path().join("rules.json");
+        let output = temp.path().join("rules.srs");
+        std::fs::write(
+            &input,
+            json!({
+                "version":3,"rules":[{
+                    "domain_regex":pattern,"domain_suffix":suffix,"ip_cidr":"192.0.2.0/24"
+                }]
+            })
+            .to_string(),
+        )
+        .unwrap();
+        assert!(
+            Command::new(Path::new(&cores).join("sing-box"))
+                .args(["rule-set", "compile"])
+                .arg(input)
+                .arg("--output")
+                .arg(&output)
+                .status()
+                .unwrap()
+                .success()
+        );
+        std::fs::read(output).unwrap()
+    };
+    let pattern = r"^r[0-9]{1,3}\.invalid$";
+    let translated = |suffix| format!("regex:{pattern}\nsuffix:{suffix}\nip:192.0.2.0/24");
+    let response = Arc::new(Mutex::new(compile("first.invalid", pattern)));
+    let paused = Arc::new(AtomicBool::new(true));
+    let hits = Arc::new(AtomicUsize::new(0));
+    let server = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = server.local_addr().unwrap();
+    let socks = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let profile = format!("socks5://{}", socks.local_addr().unwrap());
+    let (bodies, pause, requests) = (response.clone(), paused.clone(), hits.clone());
+    tokio::spawn(async move {
+        while let Ok((mut socket, _)) = server.accept().await {
+            let (bodies, pause, requests) = (bodies.clone(), pause.clone(), requests.clone());
+            tokio::spawn(async move {
+                let mut prefix = [0; 4];
+                if socket.read_exact(&mut prefix).await.is_err() || &prefix != b"GET " {
+                    return;
+                }
+                let mut io = BufReader::new(socket);
+                let mut line = String::new();
+                loop {
+                    line.clear();
+                    match io.read_line(&mut line).await {
+                        Ok(0) | Err(_) => return,
+                        Ok(_) if line == "\r\n" => break,
+                        _ => {}
+                    }
+                }
+                requests.fetch_add(1, Ordering::SeqCst);
+                if pause.load(Ordering::SeqCst) {
+                    let _ = io.read_u8().await;
+                    return;
+                }
+                let body = bodies.lock().unwrap().clone();
+                let socket = io.get_mut();
+                let header = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                if socket.write_all(header.as_bytes()).await.is_ok() {
+                    let _ = socket.write_all(&body).await;
+                }
+            });
+        }
+    });
+    tokio::spawn(async move {
+        while let Ok((socket, _)) = socks.accept().await {
+            tokio::spawn(forward(socket, address));
+        }
+    });
+
+    let mut wire = Wire::open(temp.path(), &cores).await;
+    let group = wire
+        .command(json!({"command":"create_group","name":"Rulesets"}))
+        .await["group"]
+        .clone();
+    wire.command(json!({"command":"paste","group":group,"text":profile}))
+        .await;
+    let snapshot = wire.command(json!({"command":"snapshot"})).await;
+    let profile = snapshot["profiles"][0]["id"].clone();
+    let mut settings = snapshot["settings"].clone();
+    settings["probes"] = json!([{"url":format!("https://{address}/probe"),"expect":{"type":"ip"}}]);
+    wire.command(json!({"command":"apply_settings","settings":settings}))
+        .await;
+    let text = format!("default direct\n[proxy]\nsrs:http://{address}/rules.srs");
+    let routing = wire
+        .command(json!({"command":"save_routing","name":"Remote rules","text":text}))
+        .await["route"]
+        .clone();
+    wire.command(json!({"command":"apply_routing","route":routing}))
+        .await;
+    let inspect = json!({"command":"inspect_rulesets","route":routing,"text":text});
+    assert_eq!(
+        wire.command(inspect.clone()).await["rulesets"],
+        json!([{"line":3,"rules":null}])
+    );
+    assert_eq!(hits.load(Ordering::SeqCst), 0);
+
+    let connect = json!({"command":"connect","mode":"proxy","profile":profile});
+    let pending = wire.command(connect.clone()).await["operation"]
+        .as_u64()
+        .unwrap();
+    wire.wait(|event| event["operation"] == pending && event["phase"] == "resolving_rulesets")
+        .await;
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while hits.load(Ordering::SeqCst) == 0 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(wire.command(json!({"command":"snapshot"})).await["connection"]["active"].is_null());
+    wire.command(json!({"command":"cancel","operation":pending}))
+        .await;
+    assert_eq!(wire.operation(pending).await["phase"], "cancelled");
+    assert!(wire.command(inspect.clone()).await["rulesets"][0]["rules"].is_null());
+
+    paused.store(false, Ordering::SeqCst);
+    let pending = wire.command(connect).await["operation"].as_u64().unwrap();
+    let connected = wire.operation(pending).await;
+    assert_eq!(connected["phase"], "completed", "{connected}");
+    let session = connected["data"]["session"].clone();
+    let installed = wire.command(inspect.clone()).await["rulesets"].clone();
+    assert_eq!(
+        installed,
+        json!([{"line":3,"rules":translated("first.invalid")}])
+    );
+    assert_eq!(hits.load(Ordering::SeqCst), 2);
+
+    let refresh = json!({"command":"refresh_rulesets","text":text});
+    *response.lock().unwrap() = compile("broken.invalid", "(");
+    let operation = wire.command(refresh.clone()).await["operation"]
+        .as_u64()
+        .unwrap();
+    let failed = wire.operation(operation).await;
+    assert_eq!(failed["phase"], "failed");
+    assert_eq!(failed["failure"]["line"], 3);
+    assert_eq!(wire.command(inspect.clone()).await["rulesets"], installed);
+    assert_eq!(
+        wire.command(json!({"command":"snapshot"})).await["connection"]["active"]["session"],
+        session
+    );
+
+    *response.lock().unwrap() = compile("second.invalid", pattern);
+    let operation = wire.command(refresh).await["operation"].as_u64().unwrap();
+    let updated = wire.operation(operation).await;
+    assert_eq!(updated["phase"], "completed", "{updated}");
+    assert_eq!(updated["data"]["session"], session);
+    assert_eq!(
+        wire.command(inspect).await["rulesets"][0]["rules"],
+        translated("second.invalid")
+    );
+
+    let automatic = format!("{text}?automatic");
+    wire.command(json!({"command":"save_routing","name":"Automatic","text":automatic}))
+        .await;
+    settings["auto_refresh_rulesets"] = json!(true);
+    wire.command(json!({"command":"apply_settings","settings":settings}))
+        .await;
+    let event = wire
+        .wait(|event| {
+            event["phase"] == "refreshing_rulesets"
+                && event["operation"].as_u64().is_some_and(|id| id > operation)
+        })
+        .await;
+    let automatic_operation = event["operation"].as_u64().unwrap();
+    assert_eq!(
+        wire.operation(automatic_operation).await["phase"],
+        "completed"
+    );
+    assert_eq!(
+        wire.command(json!({"command":"inspect_rulesets","text":automatic}))
+            .await["rulesets"][0]["rules"],
+        translated("second.invalid")
+    );
+    assert_eq!(hits.load(Ordering::SeqCst), 5);
+
+    let archive = temp.path().join("rulesets.minip");
+    let operation = wire
+        .command(json!({"command":"export","path":archive}))
+        .await["operation"]
+        .as_u64()
+        .unwrap();
+    assert_eq!(wire.operation(operation).await["phase"], "completed");
+    let destination = tempfile::tempdir().unwrap();
+    let mut restored = Wire::open(destination.path(), &cores).await;
+    paused.store(true, Ordering::SeqCst);
+    let operation = restored
+        .command(json!({"command":"preview_import","path":archive}))
+        .await["operation"]
+        .as_u64()
+        .unwrap();
+    let preview = restored.operation(operation).await;
+    assert_eq!(preview["phase"], "completed", "{preview}");
+    restored
+        .command(json!({"command":"import","token":preview["data"]["token"]}))
+        .await;
+    restored
+        .wait(|event| event["connection"]["active"]["routing"] == routing)
+        .await;
+    assert_eq!(
+        restored
+            .command(json!({"command":"inspect_rulesets","text":text}))
+            .await["rulesets"][0]["rules"],
+        translated("second.invalid")
+    );
+    assert_eq!(hits.load(Ordering::SeqCst), 5);
+}
 
 #[tokio::test]
 async fn autostart_reconciles_legacy_entry_to_the_installed_gui() {
@@ -66,6 +823,64 @@ async fn autostart_reconciles_legacy_entry_to_the_installed_gui() {
 }
 
 #[tokio::test]
+async fn native_profile_url_is_available_without_leaking_credentials_in_snapshots() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut wire = Wire::open(temp.path(), temp.path().as_os_str()).await;
+    let group = wire
+        .command(json!({"command":"create_group","name":"Manual"}))
+        .await["group"]
+        .clone();
+    let password = "synthetic-password-for-copy";
+    let text = json!([
+        {"remarks":"Shareable","outbounds":[{
+            "protocol":"trojan","settings":{"servers":[{"address":"example.test","port":443,"password":password}]},
+            "streamSettings":{"network":"tcp","security":"tls","tlsSettings":{"serverName":"cover.example.test"}}
+        }]},
+        {"remarks":"Native settings","outbounds":[{
+            "protocol":"trojan","settings":{"servers":[{"address":"example.test","port":443,"password":password}]},
+            "streamSettings":{"network":"tcp","security":"tls","tlsSettings":{"serverName":"cover.example.test","minVersion":"1.3"}}
+        }]},
+        {"outbounds":[{"protocol":"unsupported"}]}
+    ]).to_string();
+    let imported = wire
+        .command(json!({"command":"paste","group":group,"text":text}))
+        .await;
+    assert_eq!(imported["rejected"].as_array().unwrap().len(), 1);
+    let mut settings = wire.command(json!({"command":"snapshot"})).await["settings"].clone();
+    settings["preferred_core"] = json!("mihomo");
+    wire.command(json!({"command":"apply_settings","settings":settings}))
+        .await;
+    let snapshot = wire.command(json!({"command":"snapshot"})).await;
+    assert!(!snapshot.to_string().contains(password));
+    let profiles = snapshot["profiles"].as_array().unwrap();
+    assert_eq!(profiles.len(), 2);
+    assert_eq!(profiles[0]["adapter"]["core"], "mihomo");
+    assert_eq!(profiles[0]["has_profile_url"], true);
+    assert_eq!(profiles[1]["adapter"]["core"], "xray");
+    assert_eq!(profiles[1]["has_profile_url"], false);
+
+    let url = wire
+        .command(json!({"command":"profile_url","profile":profiles[0]["id"]}))
+        .await["url"]
+        .clone();
+    let copied = minip_backend::profile::parse_link(url.as_str().unwrap()).unwrap();
+    assert_eq!(copied.name, "Shareable");
+    assert!(
+        url.as_str()
+            .unwrap()
+            .starts_with(&format!("trojan://{password}@example.test:443?"))
+    );
+    let unavailable = wire
+        .request(json!({"command":"profile_url","profile":profiles[1]["id"]}))
+        .await;
+    assert_eq!(unavailable["ok"], false);
+    let shared = wire.command(json!({"command":"share","group":group})).await;
+    assert_eq!(shared["profile_links"], json!([url]));
+    wire.command(json!({"command":"quit"})).await;
+    assert!(wire.child.wait().await.unwrap().success());
+}
+
+#[tokio::test]
 async fn disconnected_modes_are_gated_persisted_and_restored_from_archive() {
     let temp = tempfile::tempdir().unwrap();
     let occupied = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -80,6 +895,14 @@ async fn disconnected_modes_are_gated_persisted_and_restored_from_archive() {
         .await;
     let initial = wire.command(json!({"command":"snapshot"})).await;
     let profile = initial["profiles"][0]["id"].clone();
+    assert_eq!(initial["profiles"][0]["has_profile_url"], true);
+    assert_eq!(
+        wire.command(json!({"command":"profile_url","profile":profile}))
+            .await,
+        json!({"url":"socks5://127.0.0.1:3000"})
+    );
+    assert!(!initial.to_string().contains("socks5://127.0.0.1:3000"));
+
     assert_eq!(
         initial["connection"]["intent"]["modes"],
         json!({"proxy":false,"tun":false})
@@ -360,6 +1183,84 @@ async fn speedtest_confirms_on_slow_and_fast_links_and_cancels_live_ranks() {
 }
 
 #[tokio::test]
+async fn subscription_refresh_retains_only_the_active_profile() {
+    let Some(cores) = std::env::var_os("MINIP_TEST_CORE_DIR") else {
+        return;
+    };
+    let temp = tempfile::tempdir().unwrap();
+    let fixture = Fixture::new(temp.path()).await;
+    let both = format!("{}\nsocks5://127.0.0.1:1#inactive", fixture.profile);
+    fixture.set_list_body(both.clone());
+    let mut wire = Wire::open(temp.path(), &cores).await;
+    let added = wire
+        .command(json!({"command":"add_subscription","url":fixture.url("/list")}))
+        .await;
+    let added = wire.operation(added["operation"].as_u64().unwrap()).await;
+    assert_eq!(added["phase"], "completed", "{added}");
+    let source = &added["data"]["source"];
+    let initial = wire.command(json!({"command":"snapshot"})).await;
+    assert_eq!(initial["profiles"].as_array().unwrap().len(), 2);
+    let selected = &initial["profiles"][1]["id"];
+    wire.command(json!({"command":"select","profile":selected}))
+        .await;
+    fixture.set_list_body(fixture.profile.clone());
+    let refresh = wire
+        .command(json!({"command":"refresh","source":source}))
+        .await;
+    assert_eq!(
+        wire.operation(refresh["operation"].as_u64().unwrap()).await["phase"],
+        "completed"
+    );
+    let disconnected = wire.command(json!({"command":"snapshot"})).await;
+    assert_eq!(disconnected["profiles"].as_array().unwrap().len(), 1);
+    assert!(disconnected["connection"]["intent"]["selected"].is_null());
+
+    fixture.set_list_body(both);
+    let refresh = wire
+        .command(json!({"command":"refresh","source":source}))
+        .await;
+    assert_eq!(
+        wire.operation(refresh["operation"].as_u64().unwrap()).await["phase"],
+        "completed"
+    );
+    let ready = wire.command(json!({"command":"snapshot"})).await;
+    assert_eq!(ready["profiles"].as_array().unwrap().len(), 2);
+    let profile = &ready["profiles"][0]["id"];
+    let mut settings = ready["settings"].clone();
+    settings["probes"] = json!([{"url":fixture.url("/probe"),"expect":{"type":"ip"}}]);
+    wire.command(json!({"command":"apply_settings","settings":settings}))
+        .await;
+    let connect = wire
+        .command(json!({"command":"connect","profile":profile,"mode":"proxy"}))
+        .await;
+    assert_eq!(
+        wire.operation(connect["operation"].as_u64().unwrap()).await["phase"],
+        "completed"
+    );
+    fixture.set_list_body("[]".into());
+    let refresh = wire
+        .command(json!({"command":"refresh","source":source}))
+        .await;
+    assert_eq!(
+        wire.operation(refresh["operation"].as_u64().unwrap()).await["phase"],
+        "completed"
+    );
+    let missing = wire.command(json!({"command":"snapshot"})).await;
+    assert_eq!(missing["profiles"].as_array().unwrap().len(), 1);
+    assert_eq!(missing["profiles"][0]["id"], *profile);
+    assert_eq!(missing["profiles"][0]["missing"], true);
+    assert_eq!(missing["connection"]["active"]["profile"], *profile);
+
+    wire.command(json!({"command":"disconnect"})).await;
+    let stopped = wire.command(json!({"command":"snapshot"})).await;
+    assert_eq!(stopped["profiles"], json!([]));
+    assert!(stopped["connection"]["intent"]["selected"].is_null());
+    assert_eq!(stopped["groups"][0]["profile_count"], 0);
+    wire.command(json!({"command":"quit"})).await;
+    assert!(wire.child.wait().await.unwrap().success());
+}
+
+#[tokio::test]
 async fn frontend_protocol_with_real_core_and_local_https() {
     let Some(cores) = std::env::var_os("MINIP_TEST_CORE_DIR") else {
         return;
@@ -518,7 +1419,7 @@ async fn frontend_protocol_with_real_core_and_local_https() {
             && event["connection"]["active"]["health"]["state"] == "connected"
     })
     .await;
-    fixture.empty_list.store(true, Ordering::Relaxed);
+    fixture.set_list_body("[]".into());
     let refresh = wire
         .command(json!({"command":"refresh","source":source}))
         .await["operation"]
@@ -552,9 +1453,13 @@ async fn frontend_protocol_with_real_core_and_local_https() {
     assert_eq!(note["profile"], managed);
     assert_eq!(note["replacement"]["id"], profile);
     fixture.probe_status.store(200, Ordering::Relaxed);
+    let missing_session = missing["connection"]["active"]["session"].as_u64().unwrap();
     wire.wait(|event| {
         event["event"] == "connection"
             && event["connection"]["active"]["profile"] == profile
+            && event["connection"]["active"]["session"]
+                .as_u64()
+                .is_some_and(|session| session > missing_session)
             && event["connection"]["active"]["health"]["state"] == "connected"
     })
     .await;
@@ -563,7 +1468,7 @@ async fn frontend_protocol_with_real_core_and_local_https() {
     assert_eq!(replaced["profiles"].as_array().unwrap().len(), 1);
     assert_eq!(replaced["groups"][1]["profile_count"], 0);
 
-    fixture.empty_list.store(false, Ordering::Relaxed);
+    fixture.set_list_body(fixture.profile.clone());
     let refresh = wire
         .command(json!({"command":"refresh","source":source}))
         .await["operation"]
@@ -579,7 +1484,14 @@ async fn frontend_protocol_with_real_core_and_local_https() {
         .await["operation"]
         .as_u64()
         .unwrap();
-    assert_eq!(wire.operation(switched).await["phase"], "completed");
+    let finished = wire.operation(switched).await;
+    assert_eq!(finished["phase"], "completed");
+    wire.wait(|event| {
+        event["event"] == "connection"
+            && event["connection"]["active"]["session"] == finished["data"]["session"]
+            && event["connection"]["active"]["health"]["state"] == "connected"
+    })
+    .await;
     fixture.delay_list.store(true, Ordering::Relaxed);
     let next_list = fixture.lists.load(Ordering::Relaxed) + 1;
     let refresh = wire
@@ -713,7 +1625,7 @@ struct Fixture {
     probes: Arc<AtomicUsize>,
     lists: Arc<AtomicUsize>,
     delay_list: Arc<AtomicBool>,
-    empty_list: Arc<AtomicBool>,
+    list_body: Arc<Mutex<String>>,
     probe_status: Arc<AtomicUsize>,
     download_rate: Arc<AtomicUsize>,
     download_status: Arc<AtomicUsize>,
@@ -739,7 +1651,7 @@ impl Fixture {
             probes: Arc::default(),
             lists: Arc::default(),
             delay_list: Arc::default(),
-            empty_list: Arc::default(),
+            list_body: Arc::new(Mutex::new(profile)),
             probe_status: Arc::new(AtomicUsize::new(200)),
             download_rate: Arc::default(),
             download_status: Arc::new(AtomicUsize::new(200)),
@@ -751,7 +1663,7 @@ impl Fixture {
             fixture.lists.clone(),
             fixture.delay_list.clone(),
         );
-        let empty_list = fixture.empty_list.clone();
+        let list_body = fixture.list_body.clone();
         let probe_status = fixture.probe_status.clone();
         let download_rate = fixture.download_rate.clone();
         let download_status = fixture.download_status.clone();
@@ -759,14 +1671,13 @@ impl Fixture {
         let in_flight = fixture.active_downloads.clone();
         tokio::spawn(async move {
             while let Ok((socket, _)) = https.accept().await {
-                let (accept, probes, lists, delay_list, profile) = (
+                let (accept, probes, lists, delay_list) = (
                     accept.clone(),
                     probes.clone(),
                     lists.clone(),
                     delay_list.clone(),
-                    profile.clone(),
                 );
-                let empty_list = empty_list.clone();
+                let list_body = list_body.clone();
                 let probe_status = probe_status.clone();
                 let download_rate = download_rate.clone();
                 let download_status = download_status.clone();
@@ -800,11 +1711,7 @@ impl Fixture {
                             let _ = socket.read(&mut eof).await;
                             return;
                         }
-                        if empty_list.load(Ordering::Relaxed) {
-                            b"[]".to_vec()
-                        } else {
-                            profile.into_bytes()
-                        }
+                        list_body.lock().unwrap().as_bytes().to_vec()
                     } else {
                         let count = target
                             .strip_prefix("/download?bytes=")
@@ -850,6 +1757,10 @@ impl Fixture {
 
     fn url(&self, path: &str) -> String {
         format!("https://{}{path}", self.address)
+    }
+
+    fn set_list_body(&self, body: String) {
+        *self.list_body.lock().unwrap() = body;
     }
 
     async fn wait_for_lists(&self, count: usize) {

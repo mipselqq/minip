@@ -553,7 +553,7 @@ async fn capture(
     let ipv6 = capture_ipv6_available().context(HelperFailure::CaptureStartup)?;
     let dir = tempfile::tempdir().context(HelperFailure::CaptureStartup)?;
     let mut config = capture_config(setup.port, ipv6);
-    core_log::enable(Core::SingBox, &mut config);
+    Core::SingBox.enable_logs(&mut config);
     write_config(dir.path(), &config).context(HelperFailure::CaptureStartup)?;
     let mut core = owned_command(executable)
         .env_clear()
@@ -577,7 +577,7 @@ async fn capture(
         &mut core,
         &output.logs,
         origin,
-        Arc::new(Redactor::config(&config)),
+        Arc::new(std::sync::RwLock::new(Redactor::config(&config))),
     );
     let result = async {
         let mut rules = IpRules::new(uid, &setup.interface);

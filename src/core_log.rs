@@ -6,7 +6,6 @@ use crate::{
 use chrono::{SecondsFormat, Utc};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
 use std::{
     collections::VecDeque,
     sync::{
@@ -234,7 +233,7 @@ impl LogHub {
         input: impl AsyncRead + Unpin + Send + 'static,
         origin: Origin,
         stream: Stream,
-        redactor: Arc<Redactor>,
+        redactor: Arc<std::sync::RwLock<Redactor>>,
     ) -> JoinHandle<()> {
         let hub = self.clone();
         tokio::spawn(async move { drain(input, hub, origin, stream, redactor).await })
@@ -317,7 +316,7 @@ async fn drain(
     hub: LogHub,
     origin: Origin,
     stream: Stream,
-    redactor: Arc<Redactor>,
+    redactor: Arc<std::sync::RwLock<Redactor>>,
 ) {
     let mut buffer = [0; 8192];
     let mut line = Vec::new();
@@ -335,43 +334,46 @@ async fn drain(
             window = Instant::now();
             reader.budget = LINES_PER_SECOND;
         }
-        let mut dropped = 0;
-        let mut stage = |line: &[u8], oversize| match reader.line(&redactor, line, oversize) {
-            Ok(Some((severity, message))) => {
-                pending.push(prepared_entry(&origin, stream, severity, message));
-                if pending.len() == BATCH {
-                    hub.append(pending.drain(..), std::mem::take(&mut dropped));
+        {
+            let mut dropped = 0;
+            let redactor = redactor.read().expect("core log redactor");
+            let mut stage = |line: &[u8], oversize| match reader.line(&redactor, line, oversize) {
+                Ok(Some((severity, message))) => {
+                    pending.push(prepared_entry(&origin, stream, severity, message));
+                    if pending.len() == BATCH {
+                        hub.append(pending.drain(..), std::mem::take(&mut dropped));
+                    }
+                }
+                Ok(None) => {}
+                Err(()) => dropped += 1,
+            };
+            for chunk in data.split_inclusive(|byte| *byte == b'\n') {
+                let complete = chunk.last() == Some(&b'\n');
+                let chunk = if complete {
+                    &chunk[..chunk.len() - 1]
+                } else {
+                    chunk
+                };
+                if !oversize && line.len() + chunk.len() <= MAX_LINE {
+                    line.extend_from_slice(chunk);
+                } else {
+                    oversize = true;
+                }
+                if complete {
+                    stage(&line, oversize);
+                    oversize = false;
+                    line.clear();
                 }
             }
-            Ok(None) => {}
-            Err(()) => dropped += 1,
-        };
-        for chunk in data.split_inclusive(|byte| *byte == b'\n') {
-            let complete = chunk.last() == Some(&b'\n');
-            let chunk = if complete {
-                &chunk[..chunk.len() - 1]
-            } else {
-                chunk
-            };
-            if !oversize && line.len() + chunk.len() <= MAX_LINE {
-                line.extend_from_slice(chunk);
-            } else {
-                oversize = true;
-            }
-            if complete {
-                stage(&line, oversize);
-                oversize = false;
-                line.clear();
-            }
-        }
-        if size == 0 {
-            if !line.is_empty() || oversize {
-                stage(&line, oversize);
+            if size == 0 {
+                if !line.is_empty() || oversize {
+                    stage(&line, oversize);
+                }
+                hub.append(pending.drain(..), dropped);
+                return;
             }
             hub.append(pending.drain(..), dropped);
-            return;
         }
-        hub.append(pending.drain(..), dropped);
         tokio::task::yield_now().await;
     }
 }
@@ -419,14 +421,6 @@ impl LineFilter {
     }
 }
 
-pub fn enable(core: Core, config: &mut Value) {
-    match core {
-        Core::Xray => config["log"] = serde_json::json!({"loglevel":"info","access":"none"}),
-        Core::SingBox => config["log"] = serde_json::json!({"level":"info","timestamp":true}),
-        Core::Mihomo => config["log-level"] = serde_json::json!("info"),
-    }
-}
-
 pub struct Output {
     tasks: Vec<JoinHandle<()>>,
 }
@@ -436,7 +430,7 @@ impl Output {
         child: &mut tokio::process::Child,
         hub: &LogHub,
         origin: Origin,
-        redactor: Arc<Redactor>,
+        redactor: Arc<std::sync::RwLock<Redactor>>,
     ) -> Self {
         let mut tasks = Vec::new();
         if let Some(stdout) = child.stdout.take() {

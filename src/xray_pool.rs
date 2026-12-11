@@ -306,7 +306,7 @@ mod tests {
 
         let share = parse_link("socks5://127.0.0.1:1236").unwrap();
         let profiles = [(&pool, 1080), (&share, 1081), (&pool, 1082)];
-        let probes = render_probes(Core::Xray, &profiles, true).unwrap();
+        let probes = render_probes(Core::Xray, &profiles, true, None).unwrap();
         assert_eq!(probes["routing"]["rules"][0]["balancerTag"], "probe-out-0");
         assert_eq!(probes["routing"]["rules"][1]["outboundTag"], "probe-out-1");
         assert_eq!(probes["routing"]["rules"][2]["balancerTag"], "probe-out-2");
@@ -341,7 +341,7 @@ mod tests {
             active["outbounds"][1]["settings"]["servers"][0]["port"],
             1235
         );
-        let probes = render_probes(Core::Xray, &profiles, false).unwrap();
+        let probes = render_probes(Core::Xray, &profiles, false, None).unwrap();
         assert!(probes.get("observatory").is_none());
         assert!(probes["routing"].get("balancers").is_none());
         assert_eq!(probes["routing"]["rules"][0]["outboundTag"], "probe-out-0");

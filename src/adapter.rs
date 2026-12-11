@@ -1,3 +1,6 @@
+pub(crate) mod live_routing;
+pub(crate) mod native_profile;
+
 use crate::{
     profile::{Configuration, Profile, Share},
     routing::{Action, Matcher, Policy},
@@ -26,6 +29,14 @@ impl Core {
             Self::Xray => "xray",
             Self::SingBox => "sing-box",
             Self::Mihomo => "mihomo",
+        }
+    }
+
+    pub(crate) fn enable_logs(self, config: &mut Value) {
+        match self {
+            Self::Xray => config["log"] = json!({"loglevel":"info","access":"none"}),
+            Self::SingBox => config["log"] = json!({"level":"info","timestamp":true}),
+            Self::Mihomo => config["log-level"] = json!("info"),
         }
     }
 
@@ -64,7 +75,22 @@ fn explain_rejections(rejections: &[(Core, &'static str)]) -> String {
 }
 
 pub fn select(profile: &Profile, preferred: Core) -> Result<Choice, String> {
-    let ranking = if profile.protocol() == "hysteria2" {
+    let portable = profile.portable();
+    select_with_profile(
+        profile,
+        portable.as_deref().map_err(|&error| error),
+        preferred,
+    )
+}
+
+pub(crate) fn select_with_profile(
+    profile: &Profile,
+    portable: Result<&Share, &'static str>,
+    preferred: Core,
+) -> Result<Choice, String> {
+    let ranking = if portable.is_ok_and(|settings| settings.protocol == "hysteria2")
+        || profile.protocol() == "hysteria2"
+    {
         [Core::SingBox, Core::Mihomo, Core::Xray]
     } else {
         Core::ALL
@@ -76,7 +102,7 @@ pub fn select(profile: &Profile, preferred: Core) -> Result<Choice, String> {
     {
         let capability = match &profile.config {
             Configuration::XrayPool(pool) if core == Core::Xray => pool.validate(),
-            _ => outbound(profile, core).map(|_| ()),
+            _ => outbound_with_profile(profile, portable, core).map(|_| ()),
         };
         match capability {
             Ok(_) => {
@@ -97,20 +123,26 @@ pub fn select(profile: &Profile, preferred: Core) -> Result<Choice, String> {
 }
 
 fn outbound(profile: &Profile, core: Core) -> Result<Value, &'static str> {
+    let portable = profile.portable();
+    outbound_with_profile(profile, portable.as_deref().map_err(|&error| error), core)
+}
+
+fn outbound_with_profile(
+    profile: &Profile,
+    portable: Result<&Share, &'static str>,
+    core: Core,
+) -> Result<Value, &'static str> {
     match &profile.config {
         Configuration::Native {
             core: owner,
             outbound,
-        } => {
-            if *owner != core {
-                return Err("native outbound requires its own core");
-            }
+        } if *owner == core => {
             let mut outbound = outbound.clone();
             validate_native(core, &outbound)?;
             outbound[if core == Core::Mihomo { "name" } else { "tag" }] = json!("proxy");
             Ok(outbound)
         }
-        Configuration::Share(share) => share_outbound(share, core),
+        Configuration::Share(_) | Configuration::Native { .. } => share_outbound(portable?, core),
         Configuration::XrayPool(pool) if core == Core::Xray => {
             pool.validate()?;
             let mut outbound = pool
@@ -317,6 +349,9 @@ fn share_outbound(share: &Share, core: Core) -> Result<Value, &'static str> {
                     (Core::Mihomo, "xudp" | "packetaddr") => {
                         outbound["packet-encoding"] = json!(packet)
                     }
+                    (Core::Mihomo, "none") if kind == "vless" => {
+                        return Err("Mihomo VLESS requires XUDP or packet address encoding");
+                    }
                     (Core::Mihomo | Core::Xray, "none") => {}
                     (Core::Xray, "xudp") if kind == "vless" => {
                         // Enable XUDP for UDP only. Keep TCP streams separate.
@@ -368,9 +403,6 @@ fn share_outbound(share: &Share, core: Core) -> Result<Value, &'static str> {
             }
         }
         "hysteria2" => {
-            if core == Core::Xray {
-                return Err("share-link protocol requires a different adapter");
-            }
             hysteria2_options(&mut outbound, core, share, &mut options)?;
         }
         "trojan" | "anytls" => {
@@ -442,7 +474,16 @@ fn hysteria2_options(
     if password.is_empty() {
         return Err("missing Hysteria 2 password");
     }
-    outbound["password"] = json!(password);
+    if core == Core::Xray {
+        outbound["protocol"] = json!("hysteria");
+        outbound["settings"] = json!({"version":2,"address":share.host,"port":share.port});
+        outbound["streamSettings"] = json!({
+            "network":"hysteria", "hysteriaSettings":{"version":2,"auth":password},
+            "finalmask":{"quicParams":{"congestion":"bbr"}}
+        });
+    } else {
+        outbound["password"] = json!(password);
+    }
 
     if let Some(ports) = options.take("mport") {
         let ranges = ports
@@ -462,8 +503,11 @@ fn hysteria2_options(
                 .collect();
             outbound.as_object_mut().unwrap().remove("server_port");
             outbound["server_ports"] = json!(ranges);
-        } else {
+        } else if core == Core::Mihomo {
             outbound["ports"] = json!(ports);
+        } else {
+            outbound["streamSettings"]["finalmask"]["quicParams"]["udpHop"] =
+                json!({"ports":ports,"interval":30});
         }
     }
     if let Some(obfs) = options.take("obfs") {
@@ -473,7 +517,10 @@ fn hysteria2_options(
         let password = options
             .take("obfs-password")
             .ok_or("missing Hysteria 2 obfuscation password")?;
-        if core == Core::SingBox {
+        if core == Core::Xray {
+            outbound["streamSettings"]["finalmask"]["udp"] =
+                json!([{"type":obfs,"settings":{"password":password}}]);
+        } else if core == Core::SingBox {
             outbound["obfs"] = json!({"type":obfs,"password":password});
         } else {
             outbound["obfs"] = json!(obfs);
@@ -524,7 +571,11 @@ fn transport_and_tls(
         "splithttp" => "xhttp",
         other => other,
     };
-    let mut stream = json!({});
+    let mut stream = outbound
+        .as_object_mut()
+        .unwrap()
+        .remove("streamSettings")
+        .unwrap_or_else(|| json!({}));
     let header = options.take("headerType");
     let legacy_header = options.take("headertype");
     if header.is_some() && legacy_header.is_some() && header != legacy_header {
@@ -598,8 +649,8 @@ fn transport_and_tls(
                 ("grpcSettings", settings)
             }
             "xhttp" => {
-                if core != Core::Xray {
-                    return Err("XHTTP requires Xray");
+                if core == Core::SingBox || (core == Core::Mihomo && kind != "vless") {
+                    return Err("XHTTP is unavailable for this protocol in this adapter");
                 }
                 let mode = options.default("mode", "auto");
                 if !matches!(
@@ -618,7 +669,14 @@ fn transport_and_tls(
                     if !extra.is_object() || contains_unsafe_native_field(&extra) {
                         return Err("unsupported XHTTP extra configuration");
                     }
-                    settings["extra"] = extra;
+                    if core != Core::Xray
+                        && extra.as_object().is_some_and(|fields| !fields.is_empty())
+                    {
+                        return Err("XHTTP extra options require the Xray adapter");
+                    }
+                    if core == Core::Xray {
+                        settings["extra"] = extra;
+                    }
                 }
                 ("xhttpSettings", settings)
             }
@@ -787,6 +845,21 @@ pub struct Listeners {
     pub gateway: u16,
 }
 
+pub(crate) fn render_active(
+    profile: &Profile,
+    core: Core,
+    policy: &Policy,
+    ports: Listeners,
+    background_balancing: bool,
+    interface: Option<&str>,
+) -> Result<Value, &'static str> {
+    let mut config = render(profile, core, policy, ports, background_balancing)?;
+    if let Some(interface) = interface {
+        bind_to_interface(&mut config, core, interface, Some(policy));
+    }
+    Ok(config)
+}
+
 pub fn render(
     profile: &Profile,
     core: Core,
@@ -811,18 +884,11 @@ pub fn render(
             } else {
                 [proxy, direct]
             };
-            let mut route =
-                vec![json!({"type":"field","inboundTag":["gateway"],"outboundTag":"proxy"})];
-            route.extend(rules.iter().map(|(matcher, action)| {
-                let mut rule = xray_matcher(matcher);
-                rule["outboundTag"] = json!(action.tag());
-                rule
-            }));
             json!({
                 "log":{"loglevel":"none"},
                 "inbounds":[xray_inbound(ports.traffic,"traffic"),xray_inbound(ports.gateway,"gateway")],
                 "outbounds":outbounds,
-                "routing":{"domainStrategy":"AsIs","rules":route}
+                "routing":{"domainStrategy":"AsIs","rules":xray_rules(policy, "proxy", false)}
             })
         }
         Core::SingBox => {
@@ -832,6 +898,9 @@ pub fn render(
                 let mut rule = json!({"action":"route","outbound":action.tag()});
                 match matcher {
                     Matcher::Keyword(keyword) => rule["domain_keyword"] = json!([keyword]),
+                    Matcher::Domain(domain) => rule["domain"] = json!([domain]),
+                    Matcher::Suffix(suffix) => rule["domain_suffix"] = json!([suffix]),
+                    Matcher::Regex(pattern) => rule["domain_regex"] = json!([pattern]),
                     Matcher::Ip(network) => rule["ip_cidr"] = json!([network.to_string()]),
                 }
                 rule
@@ -844,39 +913,69 @@ pub fn render(
                 "route":{"rules":route,"final":fallback,"default_domain_resolver":"host"}
             })
         }
-        Core::Mihomo => {
-            let target = |action| {
-                if action == Action::Direct {
-                    "DIRECT"
-                } else {
-                    "proxy"
-                }
-            };
-            let mut route = vec!["IN-NAME,gateway,proxy".to_owned()];
-            for (matcher, action) in rules {
-                let target = target(*action);
-                let rule = match matcher {
-                    Matcher::Keyword(keyword) if keyword.contains(',') => {
-                        let escaped = keyword
-                            .chars()
-                            .map(|ch| format!("\\x{{{:x}}}", ch as u32))
-                            .collect::<String>();
-                        format!("DOMAIN-REGEX,{escaped},{target}")
-                    }
-                    Matcher::Keyword(keyword) => format!("DOMAIN-KEYWORD,{keyword},{target}"),
-                    Matcher::Ip(network) => format!("IP-CIDR,{network},{target},no-resolve"),
-                };
-                route.push(rule);
-            }
-            route.push(format!("MATCH,{}", target(policy.fallback)));
-            json!({
-                "allow-lan":false,"mode":"rule","log-level":"silent","ipv6":true,
-                "listeners":[mihomo_inbound(ports.traffic,"traffic"),mihomo_inbound(ports.gateway,"gateway")],
-                "proxies":[proxy],"rules":route
-            })
-        }
+        Core::Mihomo => json!({
+            "allow-lan":false,"mode":"rule","log-level":"silent","ipv6":true,
+            "listeners":[mihomo_inbound(ports.traffic,"traffic"),mihomo_inbound(ports.gateway,"gateway")],
+            "proxies":[proxy],"rules":mihomo_rules(policy)
+        }),
     };
     Ok(config)
+}
+
+fn mihomo_rules(policy: &Policy) -> Vec<String> {
+    let target = |action| match action {
+        Action::Direct => "DIRECT",
+        Action::Proxy => "proxy",
+    };
+    let mut rules = vec!["IN-NAME,gateway,proxy".to_owned()];
+    for (matcher, action) in &policy.rules {
+        let target = target(*action);
+        let rule = match matcher {
+            Matcher::Keyword(keyword) if keyword.contains(',') => {
+                let escaped = keyword
+                    .chars()
+                    .map(|ch| format!("\\x{{{:x}}}", ch as u32))
+                    .collect::<String>();
+                format!("DOMAIN-REGEX,{escaped},{target}")
+            }
+            Matcher::Keyword(keyword) => format!("DOMAIN-KEYWORD,{keyword},{target}"),
+            Matcher::Domain(domain) => format!("DOMAIN,{domain},{target}"),
+            Matcher::Suffix(suffix) if suffix.starts_with('.') => {
+                format!("DOMAIN-REGEX,{},{target}", Matcher::subdomain_regex(suffix))
+            }
+            Matcher::Suffix(suffix) => format!("DOMAIN-SUFFIX,{suffix},{target}"),
+            Matcher::Regex(pattern) => format!("DOMAIN-REGEX,{pattern},{target}"),
+            Matcher::Ip(network) => format!("IP-CIDR,{network},{target},no-resolve"),
+        };
+        rules.push(rule);
+    }
+    rules.push(format!("MATCH,{}", target(policy.fallback)));
+    rules
+}
+
+fn xray_rules(policy: &Policy, proxy: &str, balanced: bool) -> Vec<Value> {
+    let target = |mut rule: Value, action: Action| {
+        match action {
+            Action::Proxy if balanced => rule["balancerTag"] = json!("pool"),
+            Action::Proxy => rule["outboundTag"] = json!(proxy),
+            Action::Direct => rule["outboundTag"] = json!("direct"),
+        }
+        rule
+    };
+    let mut rules = vec![target(
+        json!({"type":"field","inboundTag":["gateway"]}),
+        Action::Proxy,
+    )];
+    rules.extend(policy.rules.iter().map(|(matcher, action)| {
+        let mut rule = xray_matcher(matcher);
+        rule["inboundTag"] = json!(["traffic"]);
+        target(rule, *action)
+    }));
+    rules.push(target(
+        json!({"type":"field","inboundTag":["traffic"]}),
+        policy.fallback,
+    ));
+    rules
 }
 
 fn xray_matcher(matcher: &Matcher) -> Value {
@@ -884,6 +983,12 @@ fn xray_matcher(matcher: &Matcher) -> Value {
         Matcher::Keyword(keyword) => {
             json!({"type":"field","domain":[format!("keyword:{keyword}")]})
         }
+        Matcher::Domain(domain) => json!({"type":"field","domain":[format!("full:{domain}")]}),
+        Matcher::Suffix(suffix) if suffix.starts_with('.') => {
+            json!({"type":"field","domain":[format!("regexp:{}", Matcher::subdomain_regex(suffix))]})
+        }
+        Matcher::Suffix(suffix) => json!({"type":"field","domain":[format!("domain:{suffix}")]}),
+        Matcher::Regex(pattern) => json!({"type":"field","domain":[format!("regexp:{pattern}")]}),
         Matcher::Ip(network) => json!({"type":"field","ip":[network.to_string()]}),
     }
 }
@@ -895,29 +1000,11 @@ fn xray_pool_config(pool: &Pool, policy: &Policy, ports: Listeners) -> Result<Va
         json!({"protocol":"freedom","tag":"direct"}),
     ];
     outbounds.extend(compiled.outbounds);
-    let target = |mut rule: Value, action: Action| {
-        if action == Action::Direct {
-            rule["outboundTag"] = json!("direct");
-        } else {
-            rule["balancerTag"] = json!("pool");
-        }
-        rule
-    };
-    let mut rules = vec![json!({"type":"field","inboundTag":["gateway"],"balancerTag":"pool"})];
-    rules.extend(policy.rules.iter().map(|(matcher, action)| {
-        let mut rule = xray_matcher(matcher);
-        rule["inboundTag"] = json!(["traffic"]);
-        target(rule, *action)
-    }));
-    rules.push(target(
-        json!({"type":"field","inboundTag":["traffic"]}),
-        policy.fallback,
-    ));
     Ok(json!({
         "log":{"loglevel":"none"},
         "inbounds":[xray_inbound(ports.traffic,"traffic"),xray_inbound(ports.gateway,"gateway")],
         "outbounds":outbounds,
-        "routing":{"domainStrategy":"AsIs","rules":rules,"balancers":[compiled.balancer]},
+        "routing":{"domainStrategy":"AsIs","rules":xray_rules(policy, "proxy", true),"balancers":[compiled.balancer]},
         "observatory":observatory(compiled.subjects)
     }))
 }
@@ -926,6 +1013,7 @@ pub(crate) fn render_probes(
     core: Core,
     profiles: &[(&Profile, u16)],
     background_balancing: bool,
+    interface: Option<&str>,
 ) -> Result<Value, &'static str> {
     let mut listeners = Vec::new();
     let mut outbounds = Vec::new();
@@ -966,7 +1054,7 @@ pub(crate) fn render_probes(
             }
         }
     }
-    Ok(match core {
+    let mut config = match core {
         Core::Xray => {
             outbounds.insert(0, json!({"protocol":"blackhole","tag":"reject"}));
             let mut config = json!({"inbounds":listeners,"outbounds":outbounds,
@@ -986,7 +1074,72 @@ pub(crate) fn render_probes(
             rules.push(json!("MATCH,REJECT"));
             json!({"allow-lan":false,"mode":"rule","ipv6":true,"listeners":listeners,"proxies":outbounds,"rules":rules})
         }
-    })
+    };
+    if let Some(interface) = interface {
+        bind_to_interface(&mut config, core, interface, None);
+    }
+    Ok(config)
+}
+
+fn needs_sniffing(policy: &Policy) -> bool {
+    policy
+        .rules
+        .iter()
+        .any(|(matcher, _)| !matches!(matcher, Matcher::Ip(_)))
+}
+
+fn sniff_captured_traffic(config: &mut Value, core: Core) {
+    match core {
+        Core::Xray => {
+            config["inbounds"][0]["sniffing"] =
+                json!({"enabled":true,"routeOnly":true,"destOverride":["http","tls","quic"]})
+        }
+        Core::SingBox => config["route"]["rules"]
+            .as_array_mut()
+            .expect("sing-box rules")
+            .insert(
+                0,
+                json!({"inbound":["traffic"],"action":"sniff","sniffer":["http","tls","quic"]}),
+            ),
+        Core::Mihomo => {
+            config["sniffer"] = json!({
+                "enable":true,"parse-pure-ip":true,"override-destination":false,
+                "sniff":{"HTTP":{"ports":["1-65535"]},"TLS":{"ports":["1-65535"]},"QUIC":{"ports":["1-65535"]}}
+            })
+        }
+    }
+}
+
+fn bind_to_interface(config: &mut Value, core: Core, interface: &str, policy: Option<&Policy>) {
+    match core {
+        Core::Xray => {
+            for outbound in config["outbounds"].as_array_mut().expect("Xray outbounds") {
+                bind_xray_outbound(outbound, interface);
+            }
+        }
+        Core::SingBox => config["route"]["default_interface"] = json!(interface),
+        Core::Mihomo => config["interface-name"] = json!(interface),
+    }
+    if policy.is_some_and(needs_sniffing) {
+        sniff_captured_traffic(config, core);
+    }
+}
+
+fn bind_xray_outbound(outbound: &mut Value, interface: &str) {
+    if outbound["streamSettings"].is_null() {
+        outbound["streamSettings"] = json!({});
+    }
+    if outbound["streamSettings"]["sockopt"].is_null() {
+        outbound["streamSettings"]["sockopt"] = json!({});
+    }
+    outbound["streamSettings"]["sockopt"]["interface"] = json!(interface);
+    if let Some(tls) = outbound["streamSettings"].get_mut("tlsSettings")
+        && tls["echConfigList"]
+            .as_str()
+            .is_some_and(|ech| ech.contains("://"))
+    {
+        tls["echSockopt"]["interface"] = json!(interface);
+    }
 }
 
 fn xray_inbound(port: u16, tag: &str) -> Value {

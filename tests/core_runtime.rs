@@ -32,7 +32,12 @@ async fn real_cores_route_traffic_and_report_process_exit() {
     let profile = parse_link(&format!("socks5://{proxy}")).unwrap();
     // The test HTTP proxy authenticates the path with its body and does not resolve or contact any requested host.
     for core in Core::ALL {
-        let config = Policy::parse("default direct\n[proxy]\nkeyword:youtube.com").unwrap();
+        let config = Policy::parse(concat!(
+            "default direct\n[proxy]\nkeyword:youtube.com\n",
+            "domain:exact.invalid\nsuffix:tree.invalid\nsuffix:.children.invalid\n",
+            "regex:^r[0-9]{1,3}\\.invalid$\n",
+        ))
+        .unwrap();
         let session = runner
             .start(&profile, core, &config, None, context())
             .await
@@ -40,6 +45,15 @@ async fn real_cores_route_traffic_and_report_process_exit() {
         let user = minip_backend::http::client(Some(session.traffic), None).unwrap();
         assert_eq!(get(&user, &format!("http://{direct}/")).await, "direct");
         assert_eq!(get(&user, "http://notyoutube.com:8080/").await, "proxy");
+        for name in [
+            "exact.invalid",
+            "tree.invalid",
+            "a.tree.invalid",
+            "a.children.invalid",
+            "r42.invalid",
+        ] {
+            assert_eq!(get(&user, &format!("http://{name}:8080/")).await, "proxy");
+        }
         let gateway = minip_backend::http::client(Some(session.gateway), None).unwrap();
         assert_eq!(get(&gateway, &format!("http://{direct}/")).await, "proxy");
 

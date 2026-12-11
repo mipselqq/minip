@@ -25,6 +25,7 @@ Keep the user's chosen profile, connection intent, and actual connection status 
 
 Every connection test sends an HTTP GET over HTTPS through the profile under test and validates the expected response. This applies to every core and entry point, including manual tests, background verification, recovery and speedtest probes. ICMP echo, TCP connect and HTTP HEAD cannot substitute for GET, including on failure.
 
+- Ask the selected adapter to apply the requested server profile and routing configuration as one operation. An adapter may update its running core or stage a replacement process. A successful server profile switch starts fresh verification, including when the core process is reused. Keep established streams on their original route where the adapter can preserve them.
 - Maintain one authoritative state machine for the connection. Model valid transitions explicitly. Derive window and tray status, available actions, and progress from the same state. Show measured progress when the total is known and the current phase or indeterminate progress otherwise.
 - Canceling an operation restores the user's prior intent. For a switch from A to B, preserve A where feasible and restore A if the switch already disturbed it. An explicit disconnect clears connection intent and pending reconnects. A newer command always takes precedence over an earlier operation, including its rollback or cleanup.
 - Support local proxy and TUN as independent traffic entry points to the same active profile. A new installation defaults both to off. Save each choice and include it in state exports. Migrate the previously saved mode into its corresponding enabled entry point.
@@ -74,7 +75,7 @@ If the bound profile's session disappears during the fetch, report the interrupt
 
 ### Missing profiles and automatic failover
 
-- When a successful refresh omits a previously imported profile, retain its last usable configuration and mark it as missing from the source. Clear the mark if the profile reappears. A failed or canceled refresh does not mark profiles missing. If the missing profile is active and its GET continues to pass, keep using it.
+- When a successful refresh omits the active profile, retain its last usable configuration and mark it as missing from the source. Remove other omitted entries immediately. Clear the mark if the profile reappears. A failed or canceled refresh does not mark profiles missing. If verification of the retained profile continues to pass, keep using it.
 - If an active missing profile fails a fresh verification after the refresh that marked it missing, send a desktop notification and choose a replacement. Among compatible profiles still present in their sources or added manually, prefer the best confirmed Site Rank on the current network (lowest place number). Break equal ranks randomly. If no eligible candidate has a rank, choose an eligible candidate at random. Exclude the failing profile and candidates known to be failing on the current network.
 - Make at most one automatic switch attempt per disappearance episode. A newer manual command or disconnect takes precedence. If no replacement is eligible, keep the current profile and its normal retry schedule.
 - Remove the missing profile once its connection is explicitly stopped or a switch to another profile succeeds. Disabling the last entry point counts as stopping the connection. Clear the selection if it refers to the removed profile. Keep the missing profile available while its connection is being recovered or a switch is still pending.
@@ -91,7 +92,8 @@ Offer a custom User-Agent and editable device fields for providers that need the
 
 - Accept diverse subscription formats and test against the user's subscription corpus when supplied. Process servers independently so a malformed or incompatible entry does not prevent importing its valid neighbors.
 - Cover every protocol supported by at least one bundled core. Evaluate the entire server configuration, including transport, security settings, and required extensions. Check parameters against the official documentation for the bundled core version. Translate equivalent parameters only when their semantics are preserved.
-- Use the preferred core whenever it can represent the complete configuration. Otherwise choose a capable core using a deterministic ranking based on support quality for that feature combination. A configuration that requires a particular core uses it regardless of preference.
+- Normalize structured single-server outbounds to the same connection settings as server links when their options can be represented. Keep the provider configuration for its source adapter and evaluate translated settings for other adapters, including for previously imported profiles.
+- Use the preferred core whenever it can represent the complete configuration. Otherwise choose a capable core using a deterministic ranking based on support quality for that feature combination. A configuration that requires a particular core uses it regardless of preference. Apply a changed core preference to the current connection immediately. If it selects a different compatible adapter, stage that adapter with the current profile, entry points and routing policy. Keep the applied connection available while staging.
 - Import Xray provider profiles with a single default `leastPing` or `leastLoad` balancer as one profile. Preserve its eligible outbounds, observation membership, weights and proxied fallback. Use app-owned listeners, routing, DNS and HTTPS observation settings. Provider listener settings and destination rules do not apply. Reject profiles whose selected pool needs external dependencies or a direct fallback.
 - Report rejected servers as a warning in the Application log with a `Copy debug info` action. Associate each entry with its redacted link when available and the reason it was rejected. Remove credentials, keys, and subscription tokens before exporting diagnostics.
 
@@ -101,7 +103,7 @@ Follow the [speed testing decision](0002-speed-testing.md) for scheduling, measu
 
 ## Routing
 
-Ship Direct All and Proxy All. Custom profiles choose a direct or proxy default with ordered hostname substring and destination IP rules. Copy Help copies the syntax guide, example and current routing draft together for editing with an AI assistant. All three core adapters compile the same [routing profile syntax](0003-routing.md).
+Ship Direct All and Proxy All. Custom profiles choose a direct or proxy default with ordered hostname and destination IP rules, including portable rules translated from linked sing-box rulesets. Copy Help copies the syntax guide, example and current routing draft together for editing with an AI assistant. All three core adapters compile the same [routing profile syntax](0003-routing.md).
 
 ## Portable application state
 

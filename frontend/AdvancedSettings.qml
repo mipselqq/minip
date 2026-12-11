@@ -145,12 +145,66 @@ ConfirmDialog {
                         }
                         Label { text: qsTr("Preferred core"); wrapMode: Text.Wrap }
                         ChoiceBox {
+                            id: preferredCore
+                            objectName: "preferredCore"
                             Layout.fillWidth: true
                             value: dialog.draft.preferred_core || "xray"
-                            model: [{name: "Xray", value: "xray"}, {name: "sing-box", value: "sing_box"},
-                                    {name: "Mihomo", value: "mihomo"}]
+                            model: [
+                                {name: "Xray", value: "xray",
+                                 recommendation: qsTr("Choose for XHTTP or Xray server pools."),
+                                 feature: qsTr("Live reload for compatible profiles. Lowest RAM use in local benchmarks.")},
+                                {name: "sing-box", value: "sing_box",
+                                 recommendation: qsTr("Choose for Hysteria 2 or TUIC."),
+                                 feature: qsTr("Lowest CPU use per GiB in local Hysteria 2 tests.")},
+                                {name: "Mihomo", value: "mihomo",
+                                 recommendation: qsTr("Choose for Snell, Mieru, or live reload with SOCKS5."),
+                                 feature: qsTr("Used less CPU per GiB than Xray in local VLESS + TLS and SOCKS5 tests.")}
+                            ]
                             Accessible.name: qsTr("Preferred core")
                             onValueEdited: value => dialog.update("preferred_core", value)
+
+                            delegate: MenuItem {
+                                id: coreOption
+                                required property int index
+                                required property var modelData
+                                objectName: "coreOption_" + modelData.value
+                                width: preferredCore.popup.availableWidth
+                                text: modelData.name
+                                font: preferredCore.font
+                                highlighted: index === preferredCore.highlightedIndex
+                                hoverEnabled: true
+                                Accessible.description: modelData.recommendation + "\n" + modelData.feature
+
+                                ToolTip {
+                                    id: coreTip
+                                    objectName: "coreOptionTip"
+                                    parent: coreOption
+                                    closePolicy: Popup.NoAutoClose
+                                    visible: coreOption.hovered && preferredCore.popup.opened
+                                    delay: 400
+                                    readonly property int gap: 6
+                                    readonly property int maximumWidth: 250
+                                    property real widthLimit: maximumWidth
+                                    x: coreOption.width + gap
+                                    y: (coreOption.height - height) / 2
+                                    width: Math.min(implicitWidth, widthLimit)
+                                    onAboutToShow: {
+                                        const root = dialog.parent
+                                        if (root) {
+                                            const start = coreOption.mapToItem(root, coreOption.width + gap, 0)
+                                            widthLimit = Math.min(maximumWidth, Math.max(1, root.width - start.x - rightMargin))
+                                        }
+                                    }
+                                    text: coreOption.Accessible.description
+                                    contentItem: Label {
+                                        text: coreTip.text
+                                        textFormat: Text.PlainText
+                                        font: coreTip.font
+                                        color: coreTip.palette.toolTipText
+                                        wrapMode: Text.Wrap
+                                    }
+                                }
+                            }
                         }
                         CheckBox {
                             objectName: "backgroundBalancing"
@@ -195,17 +249,27 @@ ConfirmDialog {
                                                        {auto_refresh: false, honor_source_interval: true, refresh_interval_secs: 3600})
                         }
                         FormDivider { Layout.columnSpan: 2 }
-                        Label { text: qsTr("Routing update interval (seconds)"); wrapMode: Text.Wrap }
+                        CheckBox {
+                            objectName: "autoRefreshRulesets"
+                            Layout.columnSpan: 2
+                            text: qsTr("Refresh sing-box rulesets automatically")
+                            checked: !!dialog.draft.auto_refresh_rulesets
+                            onToggled: dialog.update("auto_refresh_rulesets", checked)
+                        }
+                        Label { text: qsTr("Ruleset refresh interval (seconds)"); wrapMode: Text.Wrap }
                         IntervalBox {
-                            value: dialog.draft.routing_interval_secs || 3600
-                            onValueModified: dialog.update("routing_interval_secs", value)
-                            Accessible.name: qsTr("Routing update interval in seconds")
+                            objectName: "rulesetRefreshInterval"
+                            value: dialog.draft.ruleset_refresh_interval_secs || 3600
+                            onValueModified: dialog.update("ruleset_refresh_interval_secs", value)
+                            Accessible.name: qsTr("Ruleset refresh interval in seconds")
                         }
                         Button {
+                            objectName: "restoreRoutingDefaults"
                             Layout.columnSpan: 2
                             Layout.alignment: Qt.AlignLeft
                             text: qsTr("Restore Routing Defaults")
-                            onClicked: dialog.restore(["routing_interval_secs"], {routing_interval_secs: 3600})
+                            onClicked: dialog.restore(["auto_refresh_rulesets", "ruleset_refresh_interval_secs"],
+                                                       {auto_refresh_rulesets: false, ruleset_refresh_interval_secs: 3600})
                         }
                         FormDivider { Layout.columnSpan: 2 }
                         Label { text: qsTr("GET headers multiplier (×)"); wrapMode: Text.Wrap }

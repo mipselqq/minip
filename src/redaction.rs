@@ -49,10 +49,21 @@ static OPAQUE: LazyLock<Regex> = LazyLock::new(|| {
 #[derive(Default)]
 pub(crate) struct Redactor {
     values: Option<Regex>,
+    known: BTreeSet<String>,
+    suppress: bool,
 }
 
 impl Redactor {
     pub(crate) fn config(config: &Value) -> Self {
+        let mut redactor = Self::default();
+        redactor.add_config(config);
+        redactor
+    }
+
+    pub(crate) fn add_config(&mut self, config: &Value) {
+        if self.suppress {
+            return;
+        }
         fn sensitive(key: &str) -> bool {
             let key = key.to_ascii_lowercase();
             [
@@ -140,38 +151,34 @@ impl Redactor {
             }
             Some(())
         }
-        let mut candidates = BTreeSet::new();
         let mut left = SECRET_INPUT_BUDGET;
-        if collect(config, false, &mut candidates, &mut left).is_none() {
-            return Self {
-                values: Some(regex(r".+")),
-            };
-        }
-        Self::from_values(candidates)
-    }
-
-    fn from_values(values: BTreeSet<String>) -> Self {
-        let mut values: Vec<_> = values.into_iter().collect();
-        values.sort_by_key(|value| std::cmp::Reverse(value.len()));
-        // In unusually large native configs, suppress output if the expression cannot be
-        // compiled. There must never be a fallback which drops only the known-secret check.
-        let values = if values.iter().map(String::len).sum::<usize>() > 16_384 {
-            Some(regex(r".+"))
-        } else if values.is_empty() {
-            None
-        } else {
+        let known = &mut self.known;
+        if collect(config, false, known, &mut left).is_none()
+            || known.iter().map(String::len).sum::<usize>() > 16_384
+        {
+            self.suppress = true;
+        } else if !known.is_empty() {
+            let mut values: Vec<_> = known.iter().collect();
+            values.sort_by_key(|value| std::cmp::Reverse(value.len()));
             let pattern = values
                 .iter()
                 .map(|value| regex::escape(value))
                 .collect::<Vec<_>>()
                 .join("|");
-            Some(Regex::new(&pattern).unwrap_or_else(|_| regex(r".+")))
-        };
-        Self { values }
+            match Regex::new(&pattern) {
+                Ok(regex) => self.values = Some(regex),
+                Err(_) => self.suppress = true,
+            }
+        }
+        if self.suppress {
+            self.known.clear();
+            self.values = None;
+        }
     }
 
     pub(crate) fn text<'a>(&self, message: &'a str) -> Cow<'a, str> {
-        if SENSITIVE_FIELD.is_match(message)
+        if self.suppress
+            || SENSITIVE_FIELD.is_match(message)
             || CONFIG.is_match(message)
             || message.contains("-----BEGIN ")
             || message.contains("-----END ")

@@ -1,13 +1,14 @@
 use crate::{
-    adapter::select,
+    adapter::{Core, select, select_with_profile},
     connections::Connections,
     core_log::{self, Source},
     failure::{Cause, Failure, Scope, Stage},
     http::{self, Verified},
     platform::{self, Network},
-    profile::{Import, Rejection, parse},
-    routing::Action,
-    runtime::{Proxy, Runner, Session, Traffic},
+    profile::{Import, parse},
+    routing::{Action, Document, Matcher, RulesetRef, Rulesets},
+    ruleset,
+    runtime::{ConfiguredCore, CoreRequest, Proxy, Runner, Session, Traffic},
     speed::{self, Candidate, Plan, Progress, ResultSet, ScanCounters, ScanTelemetry, Status},
     state::{self, Id, Intent, Measurement, Mode, Modes, Routing, Settings, State, Store},
     tun::{Launcher, Tun},
@@ -27,6 +28,7 @@ use tokio::{
     task::JoinHandle,
     time::{Instant, sleep_until},
 };
+use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 #[derive(Debug, Deserialize)]
@@ -106,14 +108,27 @@ pub enum Command {
         name: String,
         text: String,
     },
+    RemoveRouting {
+        route: Id,
+    },
     ApplyRouting {
         route: Id,
+    },
+    InspectRulesets {
+        route: Option<Id>,
+        text: String,
+    },
+    RefreshRulesets {
+        text: String,
     },
     ApplySettings {
         settings: Settings,
     },
     SetUi {
         value: Value,
+    },
+    ProfileUrl {
+        profile: Id,
     },
     Share {
         group: Id,
@@ -144,7 +159,9 @@ enum Health {
 struct Active {
     epoch: u64,
     profile: Id,
+    profile_revision: String,
     routing: Id,
+    rulesets: Rulesets,
     fixed_route: Option<Action>,
     session: Session,
     bypass_bound: bool,
@@ -152,10 +169,49 @@ struct Active {
     health: Health,
     failures: usize,
     traffic: Arc<Traffic>,
-    observation: Option<Arc<Connections>>,
+    observation: Option<Observation>,
+}
+
+struct TrafficDelta {
+    traffic: Arc<Traffic>,
+    rx: u64,
+    tx: u64,
+}
+
+impl TrafficDelta {
+    fn read(traffic: &Arc<Traffic>) -> Self {
+        Self {
+            traffic: traffic.clone(),
+            rx: traffic.rx.load(Ordering::Relaxed),
+            tx: traffic.tx.load(Ordering::Relaxed),
+        }
+    }
+
+    fn subtract(self) {
+        self.traffic.rx.fetch_sub(self.rx, Ordering::Relaxed);
+        self.traffic.tx.fetch_sub(self.tx, Ordering::Relaxed);
+    }
+}
+
+struct Observation {
+    connections: Arc<Connections>,
+    routing_revision: u64,
+}
+
+impl Observation {
+    fn new(session: &Session) -> Self {
+        Self {
+            connections: Arc::default(),
+            routing_revision: session.routing_revision(),
+        }
+    }
 }
 
 impl Active {
+    fn gateway(&self) -> http::Gateway {
+        (self.session.gateway, self.session.gateway_lifetime())
+    }
+
     fn usable(&self) -> bool {
         !self.session.stopped()
             && self
@@ -181,8 +237,24 @@ struct Transition {
     intent: Intent,
     previous: Option<Intent>,
     routing: Id,
+    remove_routing: Option<Id>,
+    core: Core,
     announce: bool,
+    routing_only: bool,
+    refreshing_rulesets: bool,
     capture_start: Option<watch::Receiver<Option<Failure>>>,
+    routing_cleanup: Option<RoutingCleanup>,
+}
+
+struct RoutingCleanup {
+    cancel: CancellationToken,
+    done: watch::Receiver<Option<Failure>>,
+}
+
+enum SessionChange {
+    Connection,
+    Routing,
+    Refresh(u64, Rulesets),
 }
 
 struct Capture {
@@ -190,17 +262,14 @@ struct Capture {
     relay: Proxy,
 }
 
-enum PreparedSession {
-    New {
-        session: Session,
-        bypass_bound: bool,
-    },
-    Existing(u64),
-}
-
 struct Prepared {
-    session: PreparedSession,
+    profile: Id,
+    profile_revision: String,
+    session: ConfiguredCore,
     capture: Option<Capture>,
+    rulesets: Rulesets,
+    ruleset_updates: Rulesets,
+    fixed_route: Option<Action>,
 }
 
 enum FetchTarget {
@@ -208,8 +277,31 @@ enum FetchTarget {
     Refresh { source: Id },
 }
 
+#[derive(Clone, Eq, Hash, PartialEq)]
+enum RefreshSource {
+    Subscription(Id),
+    Ruleset(String),
+}
+
+enum AutomaticFetch {
+    Subscription(Id),
+    Ruleset(RulesetRef),
+}
+
+struct RulesetRefresh {
+    task: Task,
+    result: Option<Result<Rulesets, Failure>>,
+}
+
 enum Completion {
     AuthorizingTun(u64),
+    PreparingSession {
+        operation: u64,
+        phase: &'static str,
+        core: Core,
+        tun: bool,
+    },
+    Rulesets(u64, Result<Rulesets, Failure>),
     ScanProgress(u64, u64, Progress),
     ScanMetrics(u64, u64, ScanCounters),
     ScanCompleted(u64, u64, ResultSet),
@@ -325,6 +417,7 @@ pub struct Control {
     rx: mpsc::Receiver<Completion>,
     serial: u64,
     active: Option<Active>,
+    previous_traffic: Vec<(Id, Arc<Traffic>)>,
     transition: Option<Transition>,
     exit_watch: Option<Task>,
     checking: Option<Task>,
@@ -337,7 +430,9 @@ pub struct Control {
     connection_error: Option<Failure>,
     authorization: Option<(Intent, Id)>,
     fetches: HashMap<u64, (FetchTarget, Task)>,
-    attempted_refresh: HashMap<Id, i64>,
+    attempted_refresh: HashMap<RefreshSource, i64>,
+    ruleset_sources: BTreeMap<String, RulesetRef>,
+    ruleset_refresh: Option<RulesetRefresh>,
     archive: Option<Task>,
     scan: Option<ActiveScan>,
     preview: Option<(Id, State)>,
@@ -359,6 +454,7 @@ impl Control {
     ) -> Self {
         let (completed, rx) = mpsc::channel(32);
         let (cleanup, cleaned) = mpsc::unbounded_channel();
+        let ruleset_sources = saved_ruleset_sources(&store.state);
         Self {
             store,
             runner,
@@ -372,6 +468,7 @@ impl Control {
             rx,
             serial: 0,
             active: None,
+            previous_traffic: Vec::new(),
             transition: None,
             exit_watch: None,
             checking: None,
@@ -385,6 +482,8 @@ impl Control {
             authorization: None,
             fetches: HashMap::new(),
             attempted_refresh: HashMap::new(),
+            ruleset_sources,
+            ruleset_refresh: None,
             archive: None,
             scan: None,
             preview: None,
@@ -463,9 +562,20 @@ impl Control {
                     self.traffic_due = Some(Instant::now() + Duration::from_secs(30));
                 }
                 _ = deadline(self.recover) => self.recover().await,
+                _ = std::future::ready(()), if self.transition.is_none()
+                    && self.ruleset_refresh.as_ref().is_some_and(|refresh| refresh.result.is_some()) => {
+                    let mut refresh = self.ruleset_refresh.take().expect("ready ruleset refresh");
+                    self.finish_ruleset_refresh(refresh.task.id, refresh.result.take().expect("ready result")).await;
+                }
                 _ = deadline(auto.as_ref().map(|(when, _)| *when)) => {
-                    if let Some((_, source)) = auto {
-                        let _ = self.start_fetch(FetchTarget::Refresh { source }).await;
+                    match auto.map(|(_, target)| target) {
+                        Some(AutomaticFetch::Subscription(source)) => {
+                            let _ = self.start_fetch(FetchTarget::Refresh { source }).await;
+                        }
+                        Some(AutomaticFetch::Ruleset(source)) => {
+                            self.start_ruleset_refresh(vec![source]).await;
+                        }
+                        None => {}
                     }
                 }
                 _ = forward_user_traffic(self.proxy.as_ref(), relay, self.active.as_ref()) => {}
@@ -513,6 +623,11 @@ impl Control {
         self.emit(value).await;
     }
 
+    async fn starting(&self, id: u64, phase: &str, core: Core, tun: bool) {
+        self.emit(json!({"event":"operation","operation":id,"phase":phase,"core":core,"tun":tun}))
+            .await;
+    }
+
     fn connection_json(&self) -> Value {
         let active = self.active.as_ref().filter(|active| active.usable()).map(|active| {
             let until = self.next_check.map(|when| when.saturating_duration_since(Instant::now()).as_millis());
@@ -550,9 +665,13 @@ impl Control {
             Health::Connected { result } => result.ip,
             _ => None,
         };
-        let connections = observed.snapshot(active.fixed_route);
-        let relay = observed.bytes();
-        let proxy_bytes = (active.fixed_route == Some(Action::Proxy)).then_some(relay);
+        let revision = active.session.routing_revision();
+        let route = active
+            .fixed_route
+            .filter(|_| revision == observed.routing_revision && revision % 2 == 0);
+        let connections = observed.connections.snapshot(route);
+        let relay = observed.connections.bytes();
+        let proxy_bytes = (route == Some(Action::Proxy)).then_some(relay);
         json!({
             "session": active.epoch,
             "connections": connections,
@@ -579,7 +698,9 @@ impl Control {
         let mut profile_counts = HashMap::new();
         let profiles: Vec<_> = state.profiles.iter().map(|entry| {
             *profile_counts.entry(entry.group.as_str()).or_insert(0usize) += 1;
-            let adapter = select(&entry.profile, state.settings.preferred_core).ok();
+            let portable = entry.profile.portable();
+            let portable = portable.as_deref().map_err(|&error| error);
+            let adapter = select_with_profile(&entry.profile, portable, state.settings.preferred_core).ok();
             if let Some(outcome) = state.scan_outcomes.get(&entry.id) {
                 let kind = outcome["outcome"].as_str();
                 let key = &outcome["key"];
@@ -595,7 +716,7 @@ impl Control {
             json!({
                 "id":entry.id,"group":entry.group,"source":entry.source,"name":entry.profile.name,"protocol":entry.profile.protocol(),
                 "missing":entry.missing_since_revision.is_some(),"rx":entry.rx,"tx":entry.tx,
-                "adapter":adapter
+                "has_profile_url":entry.profile.has_connection_url(portable),"adapter":adapter
             })
         }).collect();
         let groups: Vec<_> = state
@@ -647,9 +768,11 @@ impl Control {
                 self.watch_session_traffic = enabled.unwrap_or(true);
                 if let Some(active) = &mut self.active {
                     if self.watch_session_traffic {
-                        active.observation.get_or_insert_with(Arc::default);
+                        active
+                            .observation
+                            .get_or_insert_with(|| Observation::new(&active.session));
                     } else if let Some(observation) = active.observation.take() {
-                        observation.pause();
+                        observation.connections.pause();
                     }
                 }
                 return Ok(self.session_traffic());
@@ -695,9 +818,8 @@ impl Control {
                     requested: true,
                     modes,
                 };
-                let id = self
-                    .connect(intent, self.store.state.routing.clone())
-                    .await?;
+                let routing = self.desired_routing().clone();
+                let id = self.connect(intent, routing).await?;
                 return Ok(json!({"operation":id}));
             }
             Command::SetModes { proxy, tun } => {
@@ -867,11 +989,29 @@ impl Control {
                 self.changed("sources").await;
             }
             Command::SaveRouting { route, name, text } => {
-                crate::routing::Policy::parse(&text)?;
-                ensure!(!name.trim().is_empty(), "expected a routing name");
+                Document::parse(&text)?;
+                let name = name.trim().to_owned();
+                ensure!(!name.is_empty(), "expected a routing name");
+                let normalized = name.to_lowercase();
                 let mut state = self.store.state.clone();
-                let key = route.unwrap_or_else(state::new_id);
-                if let Some(item) = state.rules.iter_mut().find(|item| item.id == key) {
+                ensure!(
+                    !matches!(normalized.as_str(), "direct all" | "proxy all")
+                        && !state.rules.iter().any(|item| {
+                            Some(&item.id) != route.as_ref()
+                                && item.name.trim().to_lowercase() == normalized
+                        }),
+                    "a routing profile with this name already exists"
+                );
+                let key = if let Some(key) = route {
+                    ensure!(
+                        !matches!(key.as_str(), "proxy_all" | "direct_all"),
+                        "built-in policies are read-only"
+                    );
+                    let item = state
+                        .rules
+                        .iter_mut()
+                        .find(|item| item.id == key)
+                        .context("unknown routing profile")?;
                     ensure!(
                         state.routing != key
                             && !self
@@ -882,35 +1022,66 @@ impl Control {
                     );
                     item.name = name;
                     item.text = text;
+                    key
                 } else {
-                    ensure!(
-                        !matches!(key.as_str(), "proxy_all" | "direct_all"),
-                        "built-in policies are read-only"
-                    );
+                    let key = state::new_id();
                     state.rules.push(Routing {
                         id: key.clone(),
                         name,
                         text,
                     });
-                }
+                    key
+                };
                 self.store.commit(state)?;
+                self.ruleset_sources = saved_ruleset_sources(&self.store.state);
                 self.changed("routing").await;
                 return Ok(json!({"route":key}));
             }
+            Command::RemoveRouting { route } => {
+                if let Some(operation) = self.remove_routing(route).await? {
+                    return Ok(json!({"operation":operation}));
+                }
+            }
             Command::ApplyRouting { route } => {
-                self.store.state.policy(&route)?;
-                let intent = self.desired_intent().clone();
-                if intent.requested {
-                    let id = self.connect(intent, route).await?;
-                    return Ok(json!({"operation":id}));
+                if let Some(operation) = self.apply_routing(route).await? {
+                    return Ok(json!({"operation":operation}));
                 }
-                let mut state = self.store.state.clone();
-                state.routing.clone_from(&route);
-                self.store.commit(state)?;
-                if let Some((_, retry_route)) = &mut self.authorization {
-                    *retry_route = route;
+            }
+            Command::InspectRulesets { route, text } => {
+                let document = Document::parse(&text)?;
+                let applied = self
+                    .active
+                    .as_ref()
+                    .filter(|active| Some(&active.routing) == route.as_ref());
+                let rulesets: Vec<_> = document
+                    .sources()
+                    .map(|source| {
+                        let cached = applied
+                            .and_then(|active| active.rulesets.get(source.key()))
+                            .or_else(|| self.store.state.rulesets.get(source.key()));
+                        json!({"line":source.line,"rules":cached.map(|entry|
+                        entry.rules.iter().map(Matcher::to_rule).collect::<Vec<_>>().join("\n"))})
+                    })
+                    .collect();
+                return Ok(json!({"rulesets":rulesets}));
+            }
+            Command::RefreshRulesets { text } => {
+                let document = Document::parse(&text)?;
+                let sources: Vec<_> = document.sources().cloned().collect();
+                ensure!(
+                    !sources.is_empty(),
+                    "the routing profile contains no ruleset links"
+                );
+                if self
+                    .transition
+                    .as_ref()
+                    .is_some_and(|pending| pending.refreshing_rulesets)
+                {
+                    self.stop_transition(false).await?;
+                    self.connection().await;
                 }
-                self.changed("routing").await;
+                let id = self.start_ruleset_refresh(sources).await;
+                return Ok(json!({"operation":id}));
             }
             Command::ApplySettings { settings } => {
                 settings.validate()?;
@@ -920,6 +1091,7 @@ impl Control {
                 let balancing_changed =
                     settings.background_balancing != state.settings.background_balancing;
                 let autostart_changed = settings.autostart != state.settings.autostart;
+                let preferred_changed = settings.preferred_core != state.settings.preferred_core;
                 if autostart_changed {
                     platform::autostart(settings.autostart).map_err(|_| {
                         io_failure(Stage::Setup, "could not update desktop autostart")
@@ -932,6 +1104,7 @@ impl Control {
                     }
                     return Err(error);
                 }
+                let mut operation = None;
                 if balancing_changed {
                     self.health_by_profile.retain(|id, _| {
                         self.store
@@ -942,7 +1115,10 @@ impl Control {
                     if self.scan.as_ref().is_some_and(|scan| scan.includes_pool) {
                         self.stop_scan(Failure::cancelled()).await;
                     }
-                    self.restart_pool_session().await?;
+                    operation = self.restart_pool_session().await?;
+                }
+                if preferred_changed && operation.is_none() {
+                    operation = self.apply_preferred_core().await?;
                 }
                 if verify_changed && self.active.is_some() {
                     self.stop_check(Failure::cancelled()).await;
@@ -950,6 +1126,9 @@ impl Control {
                     self.start_check().await;
                 }
                 self.changed("settings").await;
+                if let Some(operation) = operation {
+                    return Ok(json!({"operation":operation}));
+                }
             }
             Command::SetUi { value } => {
                 let mut state = self.store.state.clone();
@@ -958,6 +1137,18 @@ impl Control {
                     self.store.commit(state)?;
                 }
                 return Ok(json!({"ui":self.store.state.ui}));
+            }
+            Command::ProfileUrl { profile } => {
+                let entry = self
+                    .store
+                    .state
+                    .entry(&profile)
+                    .context("unknown profile")?;
+                let url = entry
+                    .profile
+                    .connection_url()
+                    .context("this connection cannot be represented by a profile URL")?;
+                return Ok(json!({"url":url}));
             }
             Command::Share { group } => {
                 let state = &self.store.state;
@@ -979,7 +1170,7 @@ impl Control {
                     .collect();
                 let links: Vec<_> = profiles
                     .iter()
-                    .filter_map(|profile| profile.original_link.as_ref())
+                    .filter_map(|profile| profile.connection_url())
                     .collect();
                 return Ok(
                     json!({"subscription_urls":urls,"manual_profiles":profiles,"profile_links":links}),
@@ -1014,7 +1205,43 @@ impl Control {
             .map_or(&self.store.state.intent, |pending| &pending.intent)
     }
 
-    async fn restart_pool_session(&mut self) -> Result<()> {
+    fn desired_routing(&self) -> &Id {
+        self.transition
+            .as_ref()
+            .map_or(&self.store.state.routing, |pending| &pending.routing)
+    }
+
+    async fn apply_preferred_core(&mut self) -> Result<Option<u64>> {
+        let intent = self.desired_intent().clone();
+        if !intent.requested || !self.network.online() {
+            return Ok(None);
+        }
+        let profile = self
+            .store
+            .state
+            .entry(intent.selected.as_deref().context("no selected profile")?)
+            .context("unknown profile")?;
+        let desired = select(&profile.profile, self.store.state.settings.preferred_core)
+            .map_err(anyhow::Error::msg)?
+            .core;
+        let applying = self
+            .transition
+            .as_ref()
+            .map(|pending| pending.core)
+            .or_else(|| {
+                self.active
+                    .as_ref()
+                    .filter(|active| active.usable())
+                    .map(|active| active.session.core)
+            });
+        if applying == Some(desired) {
+            return Ok(None);
+        }
+        let route = self.desired_routing().clone();
+        self.connect(intent, route).await.map(Some)
+    }
+
+    async fn restart_pool_session(&mut self) -> Result<Option<u64>> {
         let is_pool = |id: &str| {
             self.store
                 .state
@@ -1029,7 +1256,7 @@ impl Control {
         let pending_pool =
             self.transition.is_some() && intent.selected.as_deref().is_some_and(is_pool);
         if !active_pool && !pending_pool {
-            return Ok(());
+            return Ok(None);
         }
         let routing = self.transition.as_ref().map_or_else(
             || self.store.state.routing.clone(),
@@ -1046,11 +1273,10 @@ impl Control {
             self.drop_active();
         }
         if intent.requested {
-            self.launch(intent, previous, routing, true).await?;
-        } else {
-            self.connection().await;
+            return self.launch(intent, previous, routing, true).await.map(Some);
         }
-        Ok(())
+        self.connection().await;
+        Ok(None)
     }
 
     async fn connect(&mut self, intent: Intent, routing: Id) -> Result<u64> {
@@ -1079,11 +1305,7 @@ impl Control {
         let mut state = self.store.state.clone();
         state.intent = intent;
         self.collect_traffic(&mut state);
-        let previous = self
-            .transition
-            .as_ref()
-            .and_then(|pending| pending.previous.as_ref());
-        let removed = self.remove_departed_profiles(&mut state, previous);
+        let removed = state.remove_inactive_missing_profiles();
         self.store.commit(state)?;
         self.stop_transition(false).await?;
         self.stop_check(Failure::cancelled()).await;
@@ -1099,41 +1321,14 @@ impl Control {
         Ok(())
     }
 
-    fn remove_departed_profiles(
-        &self,
-        state: &mut State,
-        previous: Option<&Intent>,
-    ) -> HashSet<Id> {
-        let mut departing = [
-            self.active.as_ref().map(|active| &active.profile),
-            Some(&self.store.state.intent)
-                .filter(|intent| intent.requested)
-                .and_then(|intent| intent.selected.as_ref()),
-            previous
-                .filter(|intent| intent.requested)
-                .and_then(|intent| intent.selected.as_ref()),
-        ];
-        if state.intent.requested {
-            for profile in &mut departing {
-                if *profile == state.intent.selected.as_ref() {
-                    *profile = None;
-                }
-            }
-        }
-        if departing.iter().all(Option::is_none) {
-            return HashSet::new();
-        }
-        state.remove_profiles(|entry| {
-            entry.missing_since_revision.is_some() && departing.contains(&Some(&entry.id))
-        })
-    }
-
     fn forget_removed_profiles(&mut self, removed: HashSet<Id>) {
         if removed.is_empty() {
             return;
         }
         self.health_by_profile
             .retain(|profile, _| !removed.contains(profile));
+        self.previous_traffic
+            .retain(|(profile, _)| !removed.contains(profile));
         if let Some(scan) = &mut self.scan {
             scan.outcomes
                 .retain(|profile, _| !removed.contains(profile));
@@ -1159,6 +1354,12 @@ impl Control {
             if let Some(capture) = pending.capture_start {
                 self.track_cleanup(capture, true);
             }
+            if let Some(cleanup) = pending.routing_cleanup {
+                cleanup.cancel.cancel();
+                if cleanup.done.has_changed().is_ok() {
+                    self.track_cleanup(cleanup.done, false);
+                }
+            }
             if announce {
                 self.outcome(id, Err(Failure::cancelled())).await;
             }
@@ -1178,8 +1379,95 @@ impl Control {
             .context("unknown profile")?
             .profile;
         select(profile, self.store.state.settings.preferred_core).map_err(anyhow::Error::msg)?;
-        self.store.state.policy(routing)?;
+        self.store.state.routing_document(routing)?;
         Ok(())
+    }
+
+    async fn apply_routing(&mut self, route: Id) -> Result<Option<u64>> {
+        self.store.state.routing_document(&route)?;
+        let intent = self.desired_intent().clone();
+        if intent.requested {
+            let id = if self.active.as_ref().is_some_and(Active::usable)
+                && self
+                    .transition
+                    .as_ref()
+                    .is_none_or(|pending| pending.routing_only)
+            {
+                self.stop_transition(false).await?;
+                self.launch_with_rulesets(intent, None, route, true, SessionChange::Routing)
+                    .await?
+            } else {
+                self.connect(intent, route).await?
+            };
+            return Ok(Some(id));
+        }
+        let mut state = self.store.state.clone();
+        state.routing.clone_from(&route);
+        self.store.commit(state)?;
+        if let Some((_, retry_route)) = &mut self.authorization {
+            *retry_route = route;
+        }
+        self.changed("routing").await;
+        Ok(None)
+    }
+
+    async fn remove_routing(&mut self, route: Id) -> Result<Option<u64>> {
+        ensure!(
+            !matches!(route.as_str(), "proxy_all" | "direct_all"),
+            "built-in policies are read-only"
+        );
+        ensure!(
+            self.store.state.rules.iter().any(|item| item.id == route),
+            "unknown routing profile"
+        );
+        if let Some(pending) = &self.transition
+            && pending.remove_routing.as_ref() == Some(&route)
+        {
+            return Ok(Some(pending.task.id));
+        }
+
+        let selected = self.store.state.routing == route;
+        if selected && self.active.as_ref().is_some_and(Active::usable) {
+            let operation = self
+                .apply_routing("proxy_all".into())
+                .await?
+                .expect("an active connection applies routing through a transition");
+            self.transition
+                .as_mut()
+                .expect("pending routing transition")
+                .remove_routing = Some(route);
+            return Ok(Some(operation));
+        }
+
+        let pending = self
+            .transition
+            .as_ref()
+            .filter(|pending| pending.routing == route);
+        let cancel_pending = pending.is_some();
+        let mut state = self.store.state.clone();
+        if let Some(previous) = pending.and_then(|pending| pending.previous.as_ref()) {
+            state.intent.clone_from(previous);
+        }
+        if selected {
+            state.routing = "proxy_all".into();
+        }
+        state.rules.retain(|item| item.id != route);
+        self.store.commit(state)?;
+        self.ruleset_sources = saved_ruleset_sources(&self.store.state);
+        if let Some((_, retry_route)) = &mut self.authorization
+            && retry_route == &route
+        {
+            retry_route.clone_from(&self.store.state.routing);
+        }
+        if cancel_pending {
+            self.stop_transition(false).await?;
+            if self.store.state.intent.requested && self.active.is_none() && self.network.online() {
+                self.recover = Some(Instant::now());
+            }
+            self.connection().await;
+        }
+        self.changed("routing").await;
+        Ok(None)
     }
 
     async fn launch(
@@ -1189,21 +1477,107 @@ impl Control {
         routing: Id,
         announce: bool,
     ) -> Result<u64> {
+        self.launch_with_rulesets(
+            intent,
+            previous,
+            routing,
+            announce,
+            SessionChange::Connection,
+        )
+        .await
+    }
+
+    async fn launch_with_rulesets(
+        &mut self,
+        intent: Intent,
+        previous: Option<Intent>,
+        routing: Id,
+        announce: bool,
+        change: SessionChange,
+    ) -> Result<u64> {
+        let routing_only = !matches!(change, SessionChange::Connection);
+        let running = self.active.as_ref().filter(|active| active.usable());
+        let profile_id = running
+            .filter(|_| routing_only)
+            .map(|active| &active.profile)
+            .or(intent.selected.as_ref())
+            .context("no selected profile")?
+            .clone();
         let profile = self
             .store
             .state
-            .entry(intent.selected.as_deref().context("no selected profile")?)
+            .entry(&profile_id)
             .context("unknown profile")?
             .profile
             .clone();
+        let profile_revision = profile.revision();
         let core = select(&profile, self.store.state.settings.preferred_core)
             .map_err(anyhow::Error::msg)?
             .core;
-        let policy = self.store.state.policy(&routing)?;
+        let current_modes = running.map(|active| Modes {
+            proxy: self.proxy.is_some(),
+            tun: active.capture.is_some(),
+        });
+        let replace_profile = !routing_only
+            && running.is_some_and(|active| {
+                active.profile != profile_id || active.profile_revision != profile_revision
+            });
+        let live = running.filter(|active| {
+            active.session.core == core
+                && current_modes == Some(intent.modes)
+                && (routing_only || replace_profile || active.routing != routing)
+        });
+        let existing = running
+            .filter(|active| {
+                !routing_only
+                    && !replace_profile
+                    && active.session.core == core
+                    && active.routing == routing
+                    && current_modes != Some(intent.modes)
+                    && (!intent.modes.tun || active.bypass_bound)
+            })
+            .map(|active| active.epoch);
+        let (reload, routing_cleanup) = live
+            .and_then(|active| {
+                let (send, done) = watch::channel(None);
+                let cancel = CancellationToken::new();
+                let reload = active.session.reconfigure(
+                    active.epoch,
+                    replace_profile,
+                    cancel.clone(),
+                    send,
+                )?;
+                Some((reload, RoutingCleanup { cancel, done }))
+            })
+            .unzip();
+        let document = self.store.state.routing_document(&routing)?;
         self.recover = None;
         self.connection_error = None;
         self.authorization = None;
-        let id = self.next_id();
+        let refreshing = matches!(change, SessionChange::Refresh(..));
+        let (id, mut ruleset_updates) = match change {
+            SessionChange::Refresh(id, updates) => (id, updates),
+            _ => (self.next_id(), Rulesets::new()),
+        };
+        let mut cached = Rulesets::new();
+        let mut missing = Vec::new();
+        for source in document.sources() {
+            if let Some(entry) = ruleset_updates
+                .get(source.key())
+                .or_else(|| self.store.state.rulesets.get(source.key()))
+            {
+                cached.insert(source.key().to_owned(), entry.clone());
+            } else {
+                missing.push(source.clone());
+            }
+        }
+        let needs_rulesets = !missing.is_empty();
+        let announce = announce || needs_rulesets;
+        let gateway = self
+            .active
+            .as_ref()
+            .filter(|active| active.usable())
+            .map(Active::gateway);
         let tx = self.completed.clone();
         let runner = self
             .runner
@@ -1217,21 +1591,6 @@ impl Control {
                 .active
                 .as_ref()
                 .is_some_and(|active| active.capture.is_some());
-        let existing = self
-            .active
-            .as_ref()
-            .filter(|active| {
-                let current = Modes {
-                    proxy: self.proxy.is_some(),
-                    tun: active.capture.is_some(),
-                };
-                active.usable()
-                    && Some(&active.profile) == intent.selected.as_ref()
-                    && active.routing == routing
-                    && current != intent.modes
-                    && (!intent.modes.tun || active.bypass_bound)
-            })
-            .map(|active| active.epoch);
         let need_capture = intent.modes.tun
             && !self
                 .active
@@ -1244,35 +1603,80 @@ impl Control {
         } else {
             (None, None)
         };
+        let phase = if needs_rulesets {
+            "resolving_rulesets"
+        } else if reload.is_some() && replace_profile {
+            "applying_profile"
+        } else if reload.is_some() {
+            "applying_routing"
+        } else if existing.is_some() {
+            "applying_modes"
+        } else {
+            "starting_core"
+        };
         let proxy_port = self.proxy_addr.port();
         let tun = self.tun.clone();
         let log_context = core_log::Context {
             source: Source::Active,
             session: Some(id),
             operation: announce.then_some(id),
-            profile: intent.selected.clone(),
+            profile: Some(profile_id.clone()),
         };
         let handle = tokio::spawn(async move {
             let result = async {
                 if !online {
                     return Err(network_failure(false));
                 }
-                let session = if let Some(epoch) = existing {
-                    PreparedSession::Existing(epoch)
-                } else {
-                    // Entering TUN from an unbound session needs a core with a physical bypass.
-                    PreparedSession::New {
-                        session: runner
-                            .start(
-                                &profile,
+                if needs_rulesets {
+                    let loaded = http::bound(gateway, async |address| {
+                        ruleset::load(&runner, &missing, address).await
+                    })
+                    .await?;
+                    cached.extend(loaded.clone());
+                    ruleset_updates.extend(loaded);
+                }
+                let policy = document.resolve(&cached).map_err(|error| {
+                    Failure::new(
+                        Scope::Operation,
+                        Stage::Validation,
+                        Cause::InvalidInput,
+                        error.to_string(),
+                    )
+                })?;
+                let fixed_route = policy.rules.is_empty().then_some(policy.fallback);
+                let progress_tx = &tx;
+                let progress = |next_phase: &'static str| async move {
+                    if announce && next_phase != phase {
+                        let _ = progress_tx
+                            .send(Completion::PreparingSession {
+                                operation: id,
+                                phase: next_phase,
                                 core,
-                                &policy,
-                                interface.as_deref().filter(|_| bind_outbounds),
-                                log_context.clone(),
-                            )
-                            .await?,
-                        bypass_bound: bind_outbounds,
+                                tun: need_capture,
+                            })
+                            .await;
                     }
+                };
+                let session = if let Some(epoch) = existing {
+                    progress("applying_modes").await;
+                    ConfiguredCore::Existing {
+                        epoch,
+                        update: None,
+                    }
+                } else {
+                    runner
+                        .configure(
+                            CoreRequest {
+                                profile: &profile,
+                                core,
+                                policy: &policy,
+                                interface: interface.as_deref().filter(|_| bind_outbounds),
+                                logs: log_context.clone(),
+                            },
+                            reload,
+                            progress,
+                        )
+                        .await?
                 };
                 let capture = if let Some(capture_end) = capture_end {
                     let relay = Proxy::relay(proxy_port).map_err(|_| {
@@ -1297,7 +1701,15 @@ impl Control {
                 } else {
                     None
                 };
-                Ok(Prepared { session, capture })
+                Ok(Prepared {
+                    profile: profile_id,
+                    profile_revision,
+                    session,
+                    capture,
+                    rulesets: cached,
+                    ruleset_updates,
+                    fixed_route,
+                })
             }
             .await;
             let _ = tx.send(Completion::Started(id, result)).await;
@@ -1307,16 +1719,16 @@ impl Control {
             intent,
             previous,
             routing,
+            remove_routing: None,
+            core,
             announce,
+            routing_only,
+            refreshing_rulesets: refreshing,
             capture_start,
+            routing_cleanup,
         });
         if announce {
-            let phase = if existing.is_some() {
-                "applying_modes"
-            } else {
-                "starting_core"
-            };
-            self.emit(json!({"event":"operation","operation":id,"phase":phase,"core":core,"tun":need_capture})).await;
+            self.starting(id, phase, core, need_capture).await;
         }
         self.connection().await;
         Ok(id)
@@ -1351,32 +1763,44 @@ impl Control {
                 .then(|| Instant::now() + retry_delay(self.recovery_attempts));
     }
 
-    fn collect_traffic(&self, state: &mut State) -> (u64, u64) {
-        if let Some(active) = &self.active
-            && let Some(entry) = state
-                .profiles
-                .iter_mut()
-                .find(|entry| entry.id == active.profile)
-        {
-            let rx = active.traffic.rx.load(Ordering::Relaxed);
-            let tx = active.traffic.tx.load(Ordering::Relaxed);
-            entry.rx = entry.rx.saturating_add(rx);
-            entry.tx = entry.tx.saturating_add(tx);
-            return (rx, tx);
-        }
-        (0, 0)
+    fn traffic_counters(&self) -> impl Iterator<Item = (&Id, &Arc<Traffic>)> {
+        self.active
+            .iter()
+            .map(|active| (&active.profile, &active.traffic))
+            .chain(
+                self.previous_traffic
+                    .iter()
+                    .map(|(profile, traffic)| (profile, traffic)),
+            )
+    }
+
+    fn collect_traffic(&self, state: &mut State) -> Vec<TrafficDelta> {
+        self.traffic_counters()
+            .filter_map(|(profile, traffic)| {
+                let entry = state
+                    .profiles
+                    .iter_mut()
+                    .find(|entry| &entry.id == profile)?;
+                let delta = TrafficDelta::read(traffic);
+                entry.rx = entry.rx.saturating_add(delta.rx);
+                entry.tx = entry.tx.saturating_add(delta.tx);
+                (delta.rx != 0 || delta.tx != 0).then_some(delta)
+            })
+            .collect()
     }
 
     fn save_traffic(&mut self) -> Result<()> {
-        if let Some(active) = &self.active {
-            let mut state = self.store.state.clone();
-            let (rx, tx) = self.collect_traffic(&mut state);
-            if rx != 0 || tx != 0 {
-                self.store.commit(state)?;
-                active.traffic.rx.fetch_sub(rx, Ordering::Relaxed);
-                active.traffic.tx.fetch_sub(tx, Ordering::Relaxed);
-            }
+        let mut state = self.store.state.clone();
+        let deltas = self.collect_traffic(&mut state);
+        if !deltas.is_empty() {
+            self.store.commit(state)?;
+            deltas.into_iter().for_each(TrafficDelta::subtract);
         }
+        self.previous_traffic.retain(|(_, traffic)| {
+            Arc::strong_count(traffic) > 1
+                || traffic.rx.load(Ordering::Relaxed) != 0
+                || traffic.tx.load(Ordering::Relaxed) != 0
+        });
         Ok(())
     }
 
@@ -1397,6 +1821,7 @@ impl Control {
         self.checking.take();
         self.next_check = None;
         self.traffic_due = None;
+        self.previous_traffic.clear();
         if let Some(mut active) = self.active.take() {
             if let Some(capture) = active.capture.take() {
                 self.close_capture(capture);
@@ -1449,15 +1874,15 @@ impl Control {
     ) -> Result<Value, Failure> {
         let modes = pending.intent.modes;
         let reuse = match &prepared.session {
-            PreparedSession::Existing(epoch)
+            ConfiguredCore::Existing { epoch, .. }
                 if self
                     .active
                     .as_ref()
-                    .is_some_and(|active| active.epoch == *epoch && !active.session.stopped()) =>
+                    .is_some_and(|active| active.epoch == *epoch && active.usable()) =>
             {
                 true
             }
-            PreparedSession::New { session, .. } if !session.stopped() => false,
+            ConfiguredCore::New { session, .. } if !session.stopped() => false,
             _ => {
                 if let Some(capture) = prepared.capture.take() {
                     self.close_capture(capture);
@@ -1465,6 +1890,12 @@ impl Control {
                 return Err(Failure::interrupted());
             }
         };
+        let profile_changed = reuse
+            && !pending.routing_only
+            && self.active.as_ref().is_some_and(|active| {
+                active.profile != prepared.profile
+                    || active.profile_revision != prepared.profile_revision
+            });
         let result = async {
             if modes.tun
                 && !prepared
@@ -1487,15 +1918,24 @@ impl Control {
                 None
             };
             let mut state = self.store.state.clone();
-            state.intent = pending.intent.clone();
-            state.routing.clone_from(&pending.routing);
-            if !reuse {
-                self.collect_traffic(&mut state);
+            if !pending.routing_only {
+                state.intent = pending.intent.clone();
             }
-            let removed = self.remove_departed_profiles(&mut state, pending.previous.as_ref());
+            state.routing.clone_from(&pending.routing);
+            if let Some(route) = &pending.remove_routing {
+                state.rules.retain(|item| &item.id != route);
+            }
+            state.rulesets.append(&mut prepared.ruleset_updates);
+            let deltas = if !reuse || profile_changed {
+                self.collect_traffic(&mut state)
+            } else {
+                Vec::new()
+            };
+            let removed = state.remove_inactive_missing_profiles();
             self.store
                 .commit(state)
                 .map_err(|_| io_failure(Stage::Publication, "could not save connection state"))?;
+            deltas.into_iter().for_each(TrafficDelta::subtract);
             Ok((proxy, removed))
         }
         .await;
@@ -1524,56 +1964,87 @@ impl Control {
         } else {
             None
         };
-        if let PreparedSession::New {
-            session,
-            bypass_bound,
-        } = prepared.session
-        {
-            self.stop_check(Failure::cancelled()).await;
-            self.drop_active();
-            self.active = Some(Active {
-                epoch: pending.task.id,
-                profile: pending
-                    .intent
-                    .selected
-                    .clone()
-                    .expect("started a selected profile"),
-                routing: pending.routing.clone(),
-                fixed_route: self
-                    .store
-                    .state
-                    .policy(&pending.routing)
-                    .ok()
-                    .filter(|policy| policy.rules.is_empty())
-                    .map(|policy| policy.fallback),
+        match prepared.session {
+            ConfiguredCore::New {
                 session,
                 bypass_bound,
-                capture,
-                health: Health::Checking,
-                failures: 0,
-                traffic: Arc::new(Traffic::default()),
-                observation: self.watch_session_traffic.then(Arc::default),
-            });
-            self.traffic_due = Some(Instant::now() + Duration::from_secs(30));
-        } else {
-            let active = self.active.as_mut().expect("reusing active core");
-            let old = std::mem::replace(&mut active.capture, capture);
-            if let Some(capture) = old {
-                self.close_capture(capture);
+            } => {
+                self.stop_check(Failure::cancelled()).await;
+                self.drop_active();
+                self.active = Some(Active {
+                    epoch: pending.task.id,
+                    profile: prepared.profile,
+                    profile_revision: prepared.profile_revision,
+                    routing: pending.routing.clone(),
+                    rulesets: prepared.rulesets,
+                    fixed_route: prepared.fixed_route,
+                    observation: self
+                        .watch_session_traffic
+                        .then(|| Observation::new(&session)),
+                    session,
+                    bypass_bound,
+                    capture,
+                    health: Health::Checking,
+                    failures: 0,
+                    traffic: Arc::new(Traffic::default()),
+                });
+                self.traffic_due = Some(Instant::now() + Duration::from_secs(30));
+            }
+            ConfiguredCore::Existing { update, .. } => {
+                if profile_changed {
+                    self.stop_check(Failure::cancelled()).await;
+                }
+                let active = self.active.as_mut().expect("reusing active core");
+                if profile_changed {
+                    active.epoch = pending.task.id;
+                    let previous = std::mem::replace(&mut active.profile, prepared.profile);
+                    let traffic = std::mem::take(&mut active.traffic);
+                    self.previous_traffic.push((previous, traffic));
+                    active.profile_revision = prepared.profile_revision;
+                    active.health = Health::Checking;
+                    active.failures = 0;
+                    if let Some(observation) = active.observation.take() {
+                        observation.connections.pause();
+                    }
+                    active.observation = self.watch_session_traffic.then(|| {
+                        let mut observed = Observation::new(&active.session);
+                        // This observation begins with the configuration just published.
+                        observed.routing_revision += observed.routing_revision % 2;
+                        observed
+                    });
+                }
+                active.routing.clone_from(&pending.routing);
+                active.rulesets = prepared.rulesets;
+                active.fixed_route = prepared.fixed_route;
+                if let Some(update) = update {
+                    update.commit();
+                }
+                let old = std::mem::replace(&mut active.capture, capture);
+                if let Some(capture) = old {
+                    self.close_capture(capture);
+                }
             }
         }
         self.proxy = proxy;
         self.forget_removed_profiles(removed);
+        if pending.remove_routing.is_some() {
+            self.ruleset_sources = saved_ruleset_sources(&self.store.state);
+        }
         self.connection_error = None;
         self.recover = None;
         self.recovery_attempts = 0;
         self.watch_active();
-        if reuse {
-            self.connection().await;
-        } else {
+        if !reuse || profile_changed {
             self.start_check().await;
+        } else {
+            self.connection().await;
         }
-        self.changed("connection").await;
+        self.changed(if pending.remove_routing.is_some() {
+            "routing"
+        } else {
+            "connection"
+        })
+        .await;
         let epoch = self.active.as_ref().expect("applied session").epoch;
         Ok(json!({"session":epoch}))
     }
@@ -1607,6 +2078,7 @@ impl Control {
         };
         let session = active.epoch;
         let addr = active.session.gateway;
+        let gateway = active.session.verification_gateway();
         let probes = self.store.state.settings.probes.clone();
         let network = self.network.generation;
         let revision = self.store.state.revision;
@@ -1615,7 +2087,12 @@ impl Control {
         self.checking = Some(Task {
             id: check,
             handle: tokio::spawn(async move {
-                let result = http::verify(addr, &probes).await;
+                let result = match gateway.await {
+                    Some(lifetime) => {
+                        http::bound(Some((addr, lifetime)), |_| http::verify(addr, &probes)).await
+                    }
+                    None => Err(Failure::interrupted()),
+                };
                 let _ = tx
                     .send(Completion::Verified {
                         check,
@@ -1651,6 +2128,16 @@ impl Control {
             return;
         }
         self.checking.take();
+        if result
+            .as_ref()
+            .is_err_and(|failure| failure.cause == Cause::SessionInterrupted)
+        {
+            if std::mem::take(&mut self.manual_check) {
+                self.outcome(check, Err(Failure::interrupted())).await;
+            }
+            self.next_check = Some(Instant::now());
+            return;
+        }
         let id = active.profile.clone();
         let profile_failure = result
             .as_ref()
@@ -1775,6 +2262,18 @@ impl Control {
     async fn remove_source(&mut self, source: &str) -> Result<()> {
         let mut state = self.store.state.clone();
         let removed = state.remove_source(source)?;
+        self.commit_profile_changes(state, removed).await?;
+        self.attempted_refresh
+            .remove(&RefreshSource::Subscription(source.into()));
+        self.cancel_refresh(source).await;
+        self.changed("subscriptions").await;
+        Ok(())
+    }
+
+    async fn commit_profile_changes(&mut self, state: State, removed: HashSet<Id>) -> Result<()> {
+        if removed.is_empty() {
+            return self.store.commit(state);
+        }
         let affected = |intent: &Intent| {
             intent
                 .selected
@@ -1814,13 +2313,11 @@ impl Control {
         }
         if selected_removed || active_removed || authorization_removed {
             self.connection_error = None;
-            self.recover = None;
+            self.recover =
+                (self.store.state.intent.requested && self.active.is_none()).then(Instant::now);
             self.recovery_attempts = 0;
         }
-        self.attempted_refresh.remove(source);
         self.forget_removed_profiles(removed);
-        self.cancel_refresh(source).await;
-        self.changed("subscriptions").await;
         if selected_removed || active_removed || pending_removed || authorization_removed {
             self.connection().await;
         }
@@ -1857,33 +2354,27 @@ impl Control {
                     .iter()
                     .find(|entry| entry.id == *source)
                     .context("unknown subscription source")?;
-                self.attempted_refresh
-                    .insert(source.clone(), chrono::Utc::now().timestamp());
+                self.attempted_refresh.insert(
+                    RefreshSource::Subscription(source.clone()),
+                    chrono::Utc::now().timestamp(),
+                );
                 entry.url.clone()
             }
         };
         let epoch = self.active.as_ref().map(|active| active.epoch);
-        let gateway = self
-            .active
-            .as_ref()
-            .map(|active| (active.session.gateway, active.session.lifetime()));
+        let gateway = self.active.as_ref().map(Active::gateway);
         let operation = self.next_id();
         let identity = self.store.state.settings.identity.clone();
         let tx = self.completed.clone();
         let handle = tokio::spawn(async move {
-            let route = gateway.as_ref().map(|(address, _)| *address);
-            let fetch = async {
+            let result = http::bound(gateway, async |route| {
                 let result = http::subscription(&url, route, &identity).await?;
                 let parsed = tokio::task::spawn_blocking(move || parse(&result.bytes))
                     .await
                     .map_err(|_| io_failure(Stage::Validation, "subscription parser failed"))?;
                 Ok((parsed, result.interval))
-            };
-            let result = if let Some((_, lifetime)) = gateway {
-                tokio::select! { biased; _ = lifetime.cancelled() => Err(Failure::interrupted()), result = fetch => result }
-            } else {
-                fetch.await
-            };
+            })
+            .await;
             let _ = tx
                 .send(Completion::Fetched {
                     operation,
@@ -1909,18 +2400,44 @@ impl Control {
         Ok(operation)
     }
 
-    fn automatic_refresh(&self) -> Option<(Instant, Id)> {
+    fn refresh_due(
+        &self,
+        source: RefreshSource,
+        last: Option<i64>,
+        interval: u64,
+        now: i64,
+    ) -> i64 {
+        last.max(self.attempted_refresh.get(&source).copied())
+            .map_or(now, |last| last.saturating_add(interval as i64))
+    }
+
+    fn ruleset_due(&self, source: &RulesetRef, now: i64) -> i64 {
+        self.refresh_due(
+            RefreshSource::Ruleset(source.key().to_owned()),
+            self.store
+                .state
+                .rulesets
+                .get(source.key())
+                .map(|entry| entry.checked_at),
+            self.store.state.settings.ruleset_refresh_interval_secs,
+            now,
+        )
+    }
+
+    fn automatic_refresh(&self) -> Option<(Instant, AutomaticFetch)> {
         let state = &self.store.state;
-        if !self.network.online() || !state.settings.auto_refresh || self.fetches.len() >= 4 {
+        if !self.network.online() {
             return None;
         }
         let now = chrono::Utc::now().timestamp();
-        state
+        let subscriptions = state
             .sources
             .iter()
             .filter(|source| {
-                source.automatic && !self.fetches.values().any(|(target,_)|
-            matches!(target, FetchTarget::Refresh { source:id } if *id == source.id))
+                state.settings.auto_refresh && self.fetches.len() < 4
+                    && source.automatic
+                    && !self.fetches.values().any(|(target, _)|
+                        matches!(target, FetchTarget::Refresh { source:id } if *id == source.id))
             })
             .map(|source| {
                 let interval = if state.settings.honor_source_interval {
@@ -1930,16 +2447,119 @@ impl Control {
                 } else {
                     state.settings.refresh_interval_secs
                 };
-                let last = source
-                    .last_refresh
-                    .max(self.attempted_refresh.get(&source.id).copied());
-                let due = last.map_or(now, |last| last.saturating_add(interval as i64));
+                let due = self.refresh_due(
+                    RefreshSource::Subscription(source.id.clone()),
+                    source.last_refresh,
+                    interval,
+                    now,
+                );
+                (due, AutomaticFetch::Subscription(source.id.clone()))
+            });
+        let rulesets = self
+            .ruleset_sources
+            .values()
+            .filter(|_| {
+                state.settings.auto_refresh_rulesets
+                    && self.ruleset_refresh.is_none()
+                    && self.transition.is_none()
+            })
+            .map(|source| {
+                (
+                    self.ruleset_due(source, now),
+                    AutomaticFetch::Ruleset(source.clone()),
+                )
+            });
+        subscriptions
+            .chain(rulesets)
+            .min_by_key(|(due, _)| *due)
+            .map(|(due, target)| {
                 (
                     Instant::now() + Duration::from_secs(due.saturating_sub(now).max(0) as u64),
-                    source.id.clone(),
+                    target,
                 )
             })
-            .min()
+    }
+
+    async fn start_ruleset_refresh(&mut self, sources: Vec<RulesetRef>) -> u64 {
+        if let Some(previous) = self.ruleset_refresh.take() {
+            let id = previous.task.id;
+            drop(previous);
+            self.outcome(id, Err(Failure::cancelled())).await;
+        }
+        let id = self.next_id();
+        let now = chrono::Utc::now().timestamp();
+        for source in &sources {
+            if self.ruleset_sources.contains_key(source.key()) {
+                self.attempted_refresh
+                    .insert(RefreshSource::Ruleset(source.key().to_owned()), now);
+            }
+        }
+        let runner = self.runner.clone();
+        let gateway = self
+            .active
+            .as_ref()
+            .filter(|active| active.usable())
+            .map(Active::gateway);
+        let tx = self.completed.clone();
+        let handle = tokio::spawn(async move {
+            let result = http::bound(gateway, async |address| {
+                ruleset::load(&runner, &sources, address).await
+            })
+            .await;
+            let _ = tx.send(Completion::Rulesets(id, result)).await;
+        });
+        self.ruleset_refresh = Some(RulesetRefresh {
+            task: Task { id, handle },
+            result: None,
+        });
+        self.emit(json!({"event":"operation","operation":id,"phase":"refreshing_rulesets","command":"refresh_rulesets"})).await;
+        id
+    }
+
+    async fn finish_ruleset_refresh(&mut self, id: u64, result: Result<Rulesets, Failure>) {
+        let updates = match result {
+            Ok(updates) => updates,
+            Err(error) => {
+                self.outcome(id, Err(error)).await;
+                return;
+            }
+        };
+        let active_change = self.active.as_ref().is_some_and(|active| {
+            active.usable()
+                && active.rulesets.iter().any(|(url, current)| {
+                    updates
+                        .get(url)
+                        .is_some_and(|next| current.rules != next.rules)
+                })
+        });
+        let result = if active_change {
+            match self
+                .launch_with_rulesets(
+                    self.store.state.intent.clone(),
+                    None,
+                    self.store.state.routing.clone(),
+                    true,
+                    SessionChange::Refresh(id, updates),
+                )
+                .await
+            {
+                Ok(_) => return,
+                Err(_) => Err(io_failure(
+                    Stage::Setup,
+                    "could not reapply updated routing rules",
+                )),
+            }
+        } else {
+            let mut state = self.store.state.clone();
+            state.rulesets.extend(updates);
+            self.store
+                .commit(state)
+                .map_err(|_| io_failure(Stage::Publication, "could not save updated rulesets"))
+        };
+        if result.is_ok() {
+            self.changed("routing").await;
+        }
+        self.outcome(id, result.map(|()| Value::Null)).await;
     }
 
     async fn publish_fetch(
@@ -1953,9 +2573,48 @@ impl Control {
             FetchTarget::Add { url, group } => state.add_source(url, group)?,
             FetchTarget::Refresh { source } => source,
         };
-        let rejected: Vec<Rejection> =
-            state.publish_source(&source, parsed, chrono::Utc::now().timestamp(), interval)?;
-        self.store.commit(state)?;
+        let previous = self
+            .transition
+            .as_ref()
+            .and_then(|pending| pending.previous.as_ref());
+        let retained = self
+            .active
+            .as_ref()
+            .filter(|active| active.usable())
+            .map(|active| active.profile.as_str())
+            .or_else(|| {
+                // A missing profile can still be recovered or restored if a switch is cancelled.
+                [previous, Some(&self.store.state.intent)]
+                    .into_iter()
+                    .flatten()
+                    .filter(|intent| intent.requested)
+                    .filter_map(|intent| intent.selected.as_deref())
+                    .find(|id| {
+                        self.store
+                            .state
+                            .entry(id)
+                            .is_some_and(|entry| entry.missing_since_revision.is_some())
+                    })
+            });
+        let (rejected, removed) = state.publish_source(
+            &source,
+            parsed,
+            chrono::Utc::now().timestamp(),
+            interval,
+            retained,
+        )?;
+        if let Some(pending) = &self.transition
+            && pending
+                .intent
+                .selected
+                .as_ref()
+                .is_some_and(|id| removed.contains(id))
+            && let Some(previous) = &pending.previous
+        {
+            state.intent.clone_from(previous);
+            state.intent.clear_removed_profile(&removed);
+        }
+        self.commit_profile_changes(state, removed).await?;
         self.changed("subscriptions").await;
         Ok(json!({"source":source,"rejected":rejected}))
     }
@@ -2107,23 +2766,18 @@ impl Control {
         state
             .scan_outcomes
             .retain(|profile, _| !profiles.contains(profile));
-        let active = self
-            .active
-            .as_mut()
-            .filter(|active| profiles.contains(&active.profile));
-        let traffic = active.as_ref().map(|active| {
-            (
-                active.traffic.rx.load(Ordering::Relaxed),
-                active.traffic.tx.load(Ordering::Relaxed),
-            )
-        });
+        let traffic: Vec<_> = self
+            .traffic_counters()
+            .filter(|(profile, _)| profiles.contains(*profile))
+            .map(|(_, traffic)| TrafficDelta::read(traffic))
+            .collect();
         self.store.commit(state)?;
-        if let (Some(active), Some((rx, tx))) = (active, traffic) {
-            active.traffic.rx.fetch_sub(rx, Ordering::Relaxed);
-            active.traffic.tx.fetch_sub(tx, Ordering::Relaxed);
-            if let Health::Connected { result } = &mut active.health {
-                result.headers_us = None;
-            }
+        traffic.into_iter().for_each(TrafficDelta::subtract);
+        if let Some(active) = &mut self.active
+            && profiles.contains(&active.profile)
+            && let Health::Connected { result } = &mut active.health
+        {
+            result.headers_us = None;
         }
         if let Some(scan) = &mut self.scan {
             scan.outcomes
@@ -2335,6 +2989,12 @@ impl Control {
         for id in pending {
             self.outcome(id, Err(Failure::cancelled())).await;
         }
+        if let Some(refresh) = self.ruleset_refresh.take() {
+            let id = refresh.task.id;
+            drop(refresh);
+            self.outcome(id, Err(Failure::cancelled())).await;
+        }
+        self.ruleset_sources = saved_ruleset_sources(&self.store.state);
         self.archive.take();
         self.stop_scan(Failure::cancelled()).await;
         self.attempted_refresh.clear();
@@ -2383,6 +3043,13 @@ impl Control {
         } else if self.fetches.remove(&operation).is_some() {
             self.outcome(operation, Err(Failure::cancelled())).await;
         } else if self
+            .ruleset_refresh
+            .as_ref()
+            .is_some_and(|refresh| refresh.task.id == operation)
+        {
+            self.ruleset_refresh.take();
+            self.outcome(operation, Err(Failure::cancelled())).await;
+        } else if self
             .archive
             .as_ref()
             .is_some_and(|task| task.id == operation)
@@ -2397,6 +3064,29 @@ impl Control {
 
     async fn complete(&mut self, completion: Completion) {
         match completion {
+            Completion::PreparingSession {
+                operation,
+                phase,
+                core,
+                tun,
+            } => {
+                if self
+                    .transition
+                    .as_ref()
+                    .is_some_and(|pending| pending.task.id == operation)
+                {
+                    self.starting(operation, phase, core, tun).await;
+                }
+            }
+            Completion::Rulesets(id, result) => {
+                if let Some(refresh) = self
+                    .ruleset_refresh
+                    .as_mut()
+                    .filter(|refresh| refresh.task.id == id)
+                {
+                    refresh.result = Some(result);
+                }
+            }
             Completion::AuthorizingTun(id) => {
                 if let Some(pending) = &mut self.transition
                     && pending.task.id == id
@@ -2482,11 +3172,19 @@ impl Control {
                 {
                     return;
                 }
-                let pending = self.transition.take().unwrap();
+                let mut pending = self.transition.take().unwrap();
                 let result = match result {
                     Ok(prepared) => self.apply_session(&pending, prepared).await,
                     Err(error) => Err(error),
                 };
+                let cleanup = pending
+                    .routing_cleanup
+                    .take()
+                    .filter(|cleanup| cleanup.done.has_changed().is_ok());
+                let cleaning = cleanup.is_some();
+                if let Some(cleanup) = cleanup {
+                    self.track_cleanup(cleanup.done, false);
+                }
                 if let Err(error) = &result {
                     if error.cause == Cause::AuthorizationRequired {
                         self.authorization = Some((pending.intent, pending.routing));
@@ -2503,6 +3201,8 @@ impl Control {
                     } else {
                         self.schedule_recovery(error.clone());
                     }
+                    self.connection().await;
+                } else if cleaning {
                     self.connection().await;
                 }
                 if pending.announce {
@@ -2587,6 +3287,19 @@ impl Control {
     }
 }
 
+fn saved_ruleset_sources(state: &State) -> BTreeMap<String, RulesetRef> {
+    let mut sources = BTreeMap::new();
+    for route in &state.rules {
+        let document = Document::parse(&route.text).expect("validated routing profile");
+        for source in document.sources() {
+            sources
+                .entry(source.key().to_owned())
+                .or_insert_with(|| source.clone());
+        }
+    }
+    sources
+}
+
 pub fn retry_delay(failures: usize) -> Duration {
     Duration::from_secs(if failures == 0 {
         30
@@ -2629,7 +3342,10 @@ async fn forward_user_traffic(
             stream,
             &active.session,
             active.traffic.clone(),
-            active.observation.clone(),
+            active
+                .observation
+                .as_ref()
+                .map(|observation| observation.connections.clone()),
         );
     }
 }
@@ -2671,6 +3387,41 @@ mod tests {
         io::{AsyncReadExt, AsyncWriteExt},
         net::{TcpListener, TcpStream},
     };
+
+    #[test]
+    fn ruleset_retry_schedule_uses_the_configured_interval() {
+        let temp = tempfile::tempdir().unwrap();
+        let store = Store::open(&temp.path().join("state")).unwrap();
+        let (events, _output) = mpsc::channel(16);
+        let (logs, _subscription) = watch::channel(None);
+        let mut control = Control::new(
+            store,
+            Runner::new(temp.path().into()),
+            "127.0.0.1:0".parse().unwrap(),
+            Network::default(),
+            events,
+            logs,
+        );
+        let document =
+            Document::parse("default direct\n[proxy]\nsrs:https://example.invalid/rules.srs")
+                .unwrap();
+        let source = document.sources().next().unwrap();
+        let now = 1000;
+        assert_eq!(control.ruleset_due(source, now), now);
+        control.store.state.rulesets.insert(
+            source.key().to_owned(),
+            Arc::new(crate::routing::Ruleset {
+                checked_at: 500,
+                rules: vec![Matcher::Domain("example.invalid".into())],
+            }),
+        );
+        assert_eq!(control.ruleset_due(source, now), 4100);
+        control
+            .attempted_refresh
+            .insert(RefreshSource::Ruleset(source.key().to_owned()), 800);
+        control.store.state.settings.ruleset_refresh_interval_secs = 120;
+        assert_eq!(control.ruleset_due(source, now), 920);
+    }
 
     #[tokio::test]
     async fn ending_a_requested_connection_removes_its_missing_profile() {
@@ -2727,6 +3478,29 @@ mod tests {
         assert!(control.store.state.entry(&id).is_some());
 
         control
+            .command(Command::Connect {
+                profile: replacement_id.clone(),
+                mode: None,
+            })
+            .await
+            .unwrap();
+        control
+            .publish_fetch(
+                FetchTarget::Refresh {
+                    source: source.clone(),
+                },
+                parse(b"[]"),
+                None,
+            )
+            .await
+            .unwrap();
+        assert!(control.transition.is_none());
+        assert_eq!(control.store.state.intent.selected.as_ref(), Some(&id));
+        assert!(control.store.state.intent.requested);
+        assert!(control.store.state.entry(&replacement_id).is_none());
+        assert!(control.store.state.entry(&id).is_some());
+
+        control
             .command(Command::SetModes {
                 proxy: Some(false),
                 tun: None,
@@ -2736,7 +3510,6 @@ mod tests {
         assert!(!control.store.state.intent.requested);
         assert!(control.store.state.intent.selected.is_none());
         assert!(control.store.state.entry(&id).is_none());
-        assert!(control.store.state.entry(&replacement_id).is_some());
         assert!(!control.store.state.scan_outcomes.contains_key(&id));
         assert_eq!(control.store.state.sources[0].id, source);
         let mut changed = false;

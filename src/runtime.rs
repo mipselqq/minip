@@ -1,11 +1,13 @@
+pub(crate) mod routing;
+
 use crate::{
-    adapter::{Core, Listeners, render, render_probes},
+    adapter::{Core, Listeners, live_routing::LiveReload, render_active, render_probes},
     connections::{Connections, Direction, Ingress, Observer, RELAY_LIMIT},
     core_log::{self, LogHub, Origin},
     failure::{Cause, Failure, Scope, Stage},
     profile::Profile,
     redaction::Redactor,
-    routing::{Matcher, Policy},
+    routing::Policy,
 };
 use nix::{
     sys::{prctl, signal::Signal},
@@ -18,7 +20,7 @@ use std::{
     path::{Path, PathBuf},
     process::Stdio,
     sync::{
-        Arc, Mutex,
+        Arc, Mutex, RwLock,
         atomic::{AtomicU64, Ordering},
     },
     time::Duration,
@@ -32,8 +34,37 @@ use tokio::{
 };
 use tokio_util::sync::CancellationToken;
 
+use self::routing::{AppliedRouting, SessionRouting};
+
 pub(crate) const LISTENER_READINESS_LIMIT: Duration = Duration::from_secs(8);
 pub(crate) const LISTENER_CHECK_LIMIT: Duration = Duration::from_millis(300);
+
+pub(crate) struct CoreRequest<'a> {
+    pub profile: &'a Profile,
+    pub core: Core,
+    pub policy: &'a Policy,
+    pub interface: Option<&'a str>,
+    pub logs: core_log::Context,
+}
+
+pub(crate) struct ReconfigureCore {
+    epoch: u64,
+    reload: Arc<SessionRouting>,
+    replace_profile: bool,
+    cancel: CancellationToken,
+    cleanup: watch::Sender<Option<Failure>>,
+}
+
+pub(crate) enum ConfiguredCore {
+    New {
+        session: Session,
+        bypass_bound: bool,
+    },
+    Existing {
+        epoch: u64,
+        update: Option<AppliedRouting>,
+    },
+}
 
 #[derive(Clone)]
 pub struct Runner {
@@ -95,6 +126,49 @@ impl Runner {
         Ok(path)
     }
 
+    pub(crate) async fn configure<F: Future<Output = ()>>(
+        &self,
+        request: CoreRequest<'_>,
+        existing: Option<ReconfigureCore>,
+        phase: impl FnOnce(&'static str) -> F,
+    ) -> Result<ConfiguredCore, Failure> {
+        if let Some(existing) = existing
+            && let Some(update) = existing.reload.prepare(
+                request.policy,
+                existing.replace_profile.then_some(request.profile),
+                self.background_balancing,
+            )
+        {
+            phase(if existing.replace_profile {
+                "applying_profile"
+            } else {
+                "applying_routing"
+            })
+            .await;
+            return Ok(ConfiguredCore::Existing {
+                epoch: existing.epoch,
+                update: existing
+                    .reload
+                    .stage(update, existing.cancel, existing.cleanup)
+                    .await?,
+            });
+        }
+        phase("starting_core").await;
+        let session = self
+            .start(
+                request.profile,
+                request.core,
+                request.policy,
+                request.interface,
+                request.logs,
+            )
+            .await?;
+        Ok(ConfiguredCore::New {
+            session,
+            bypass_bound: request.interface.is_some(),
+        })
+    }
+
     pub async fn start(
         &self,
         profile: &Profile,
@@ -105,34 +179,24 @@ impl Runner {
     ) -> Result<Session, Failure> {
         let reserved = reserve_ports(self.proxy_port)?;
         let [traffic, gateway] = [local_port(&reserved[0])?, local_port(&reserved[1])?];
-        let mut config = render(
+        let config = render_active(
             profile,
             core,
             policy,
             Listeners { traffic, gateway },
             self.background_balancing,
+            interface,
         )
         .map_err(|message| {
             Failure::new(Scope::Profile, Stage::Setup, Cause::InvalidInput, message)
         })?;
-        if let Some(interface) = interface {
-            bind_outbounds(&mut config, core, interface);
-        }
-        if interface.is_some()
-            && policy
-                .rules
-                .iter()
-                .any(|(matcher, _)| matches!(matcher, Matcher::Keyword(_)))
-        {
-            sniff_captured_traffic(&mut config, core);
-        }
         self.launch_core(
             core,
             config,
-            [traffic, gateway],
             log_context,
             (),
             Vec::from(reserved),
+            Some((policy, interface)),
         )
         .await
     }
@@ -158,24 +222,16 @@ impl Runner {
             .map(|listener| listener.local_addr().map(|addr| addr.port()))
             .collect::<io::Result<Vec<_>>>()
             .map_err(|_| startup("could not read probe ports"))?;
-        let ends = [
-            *ports.first().ok_or_else(|| startup("empty probe group"))?,
-            *ports.last().expect("nonempty ports"),
-        ];
         let bindings: Vec<_> = profiles
             .iter()
             .copied()
             .zip(ports.iter().copied())
             .collect();
-        let mut config =
-            render_probes(core, &bindings, self.background_balancing).map_err(|message| {
-                Failure::new(Scope::Client, Stage::Setup, Cause::InvalidInput, message)
-            })?;
-        if let Some(interface) = interface {
-            bind_outbounds(&mut config, core, interface);
-        }
+        let config = render_probes(core, &bindings, self.background_balancing, interface).map_err(
+            |message| Failure::new(Scope::Client, Stage::Setup, Cause::InvalidInput, message),
+        )?;
         let session = self
-            .launch_core(core, config, ends, log_context, lease, reserved)
+            .launch_core(core, config, log_context, lease, reserved, None)
             .await?;
         Ok(ProbeSession {
             session,
@@ -187,11 +243,17 @@ impl Runner {
         &self,
         core: Core,
         mut config: serde_json::Value,
-        [traffic, gateway]: [u16; 2],
         log_context: core_log::Context,
         guard: impl Send + 'static,
         reserved: Vec<StdListener>,
+        routing: Option<(&Policy, Option<&str>)>,
     ) -> Result<Session, Failure> {
+        let traffic = local_port(
+            reserved
+                .first()
+                .ok_or_else(|| startup("no core listeners"))?,
+        )?;
+        let gateway = local_port(reserved.last().expect("nonempty ports"))?;
         let binary = self.require(core)?;
         let _slot = self
             .slots
@@ -199,13 +261,27 @@ impl Runner {
             .acquire_owned()
             .await
             .map_err(|_| startup("core runner is unavailable"))?;
-        core_log::enable(core, &mut config);
-        let redactor = Arc::new(Redactor::config(&config));
+        core.enable_logs(&mut config);
         let directory = self
             .runtime
             .as_ref()
             .map_or_else(tempfile::tempdir, tempfile::tempdir_in)
             .map_err(|_| startup("could not create a private core directory"))?;
+        let stop = CancellationToken::new();
+        let reload = routing.and_then(|(policy, interface)| {
+            LiveReload::configure(core, &binary, directory.path(), &mut config, interface)
+                .map(|(adapter, config)| (adapter, config, policy))
+        });
+        let redactor = Arc::new(RwLock::new(Redactor::config(&config)));
+        let routing = reload.map(|(adapter, config, policy)| {
+            SessionRouting::new(
+                adapter,
+                config,
+                policy.clone(),
+                stop.clone(),
+                redactor.clone(),
+            )
+        });
         write_config(directory.path(), &config)
             .map_err(|_| startup("could not write core configuration"))?;
         drop(reserved);
@@ -224,7 +300,6 @@ impl Runner {
             redactor,
         );
         let (done_sender, done_receiver) = watch::channel(None);
-        let stop = CancellationToken::new();
         let process_stop = stop.clone();
         let pid = child.id();
         tokio::spawn(async move {
@@ -256,6 +331,7 @@ impl Runner {
             gateway: addr(gateway),
             done: done_receiver,
             stop,
+            routing,
         };
         let start = Instant::now();
         loop {
@@ -276,55 +352,6 @@ impl Runner {
             }
             sleep(Duration::from_millis(50)).await;
         }
-    }
-}
-
-fn sniff_captured_traffic(config: &mut serde_json::Value, core: Core) {
-    use serde_json::json;
-    match core {
-        Core::Xray => {
-            config["inbounds"][0]["sniffing"] =
-                json!({"enabled":true,"routeOnly":true,"destOverride":["http","tls","quic"]})
-        }
-        Core::SingBox => config["route"]["rules"]
-            .as_array_mut()
-            .expect("sing-box rules")
-            .insert(
-                0,
-                json!({"inbound":["traffic"],"action":"sniff","sniffer":["http","tls","quic"]}),
-            ),
-        Core::Mihomo => {
-            config["sniffer"] = json!({
-                "enable":true,"parse-pure-ip":true,"override-destination":false,
-                "sniff":{"HTTP":{"ports":["1-65535"]},"TLS":{"ports":["1-65535"]},"QUIC":{"ports":["1-65535"]}}
-            })
-        }
-    }
-}
-
-fn bind_outbounds(config: &mut serde_json::Value, core: Core, interface: &str) {
-    use serde_json::json;
-    match core {
-        Core::Xray => {
-            for outbound in config["outbounds"].as_array_mut().expect("Xray outbounds") {
-                if outbound["streamSettings"].is_null() {
-                    outbound["streamSettings"] = json!({});
-                }
-                if outbound["streamSettings"]["sockopt"].is_null() {
-                    outbound["streamSettings"]["sockopt"] = json!({});
-                }
-                outbound["streamSettings"]["sockopt"]["interface"] = json!(interface);
-                if let Some(tls) = outbound["streamSettings"].get_mut("tlsSettings")
-                    && tls["echConfigList"]
-                        .as_str()
-                        .is_some_and(|ech| ech.contains("://"))
-                {
-                    tls["echSockopt"]["interface"] = json!(interface);
-                }
-            }
-        }
-        Core::SingBox => config["route"]["default_interface"] = json!(interface),
-        Core::Mihomo => config["interface-name"] = json!(interface),
     }
 }
 
@@ -414,9 +441,51 @@ pub struct Session {
     pub gateway: SocketAddr,
     done: watch::Receiver<Option<Failure>>,
     stop: CancellationToken,
+    routing: Option<Arc<SessionRouting>>,
 }
 
 impl Session {
+    pub(crate) fn reconfigure(
+        &self,
+        epoch: u64,
+        replace_profile: bool,
+        cancel: CancellationToken,
+        cleanup: watch::Sender<Option<Failure>>,
+    ) -> Option<ReconfigureCore> {
+        Some(ReconfigureCore {
+            epoch,
+            reload: self.routing.clone()?,
+            replace_profile,
+            cancel,
+            cleanup,
+        })
+    }
+
+    pub(crate) fn routing_revision(&self) -> u64 {
+        self.routing
+            .as_ref()
+            .map_or(0, |routing| routing.revision())
+    }
+
+    pub(crate) fn gateway_lifetime(&self) -> CancellationToken {
+        self.routing
+            .as_ref()
+            .map_or_else(|| self.lifetime(), |routing| routing.gateway())
+    }
+
+    pub(crate) fn verification_gateway(
+        &self,
+    ) -> impl Future<Output = Option<CancellationToken>> + use<> {
+        let routing = self.routing.clone();
+        let fallback = self.lifetime();
+        async move {
+            match routing {
+                Some(routing) => routing.wait_gateway().await,
+                None => Some(fallback),
+            }
+        }
+    }
+
     pub fn lifetime(&self) -> CancellationToken {
         self.stop.clone()
     }

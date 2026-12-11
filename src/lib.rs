@@ -8,6 +8,7 @@ pub mod platform;
 pub mod profile;
 mod redaction;
 pub mod routing;
+mod ruleset;
 pub mod runtime;
 pub mod speed;
 pub mod state;

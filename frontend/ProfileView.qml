@@ -369,17 +369,17 @@ Item {
                     }
                 }
                 background: Rectangle { color: groupItem.surface }
-                TapHandler {
+                PressTapHandler {
                     acceptedButtons: Qt.RightButton
-                    onTapped: view.groupMenu(groupItem.modelData.id)
+                    onActivated: view.groupMenu(groupItem.modelData.id)
                 }
                 GroupPointer { group: groupItem.modelData.id; focusTarget: groupItem }
             }
 
-            TapHandler {
+            PressTapHandler {
                 acceptedButtons: Qt.RightButton
-                onTapped: function(point) {
-                    if (sidebar.indexAt(point.position.x, point.position.y + sidebar.contentY) < 0)
+                onActivated: function(position) {
+                    if (sidebar.indexAt(position.x, position.y + sidebar.contentY) < 0)
                         view.groupMenu("")
                 }
             }
@@ -681,9 +681,9 @@ Item {
                         }
                         onDoubleTapped: if (!row.groupHeader) view.activation(row.profileId)
                     }
-                    TapHandler {
+                    PressTapHandler {
                         acceptedButtons: Qt.RightButton
-                        onTapped: function() {
+                        onActivated: function() {
                             if (row.groupHeader) view.groupMenu(row.groupId)
                             else view.contextProfile(row.profileId, row.groupId)
                         }
