@@ -396,7 +396,8 @@ ApplicationWindow {
     }
 
     Shortcut {
-        sequence: "/"
+        id: filterShortcut
+        sequence: "Ctrl+F"
         autoRepeat: false
         enabled: window.canUseTableShortcut
         onActivated: profiles.showFilters()
@@ -580,7 +581,7 @@ ApplicationWindow {
                 ToolTip.visible: hovered
                 ToolTip.text: profiles.filtersVisible
                     ? qsTr("Hide filters (Esc). Applied filters stay active.")
-                    : qsTr("Show column filters (/)")
+                    : qsTr("Show column filters (%1)").arg(filterShortcut.nativeText)
             }
             ToolButton {
                 visible: profiles.filtersVisible && profiles.filterCount > 0

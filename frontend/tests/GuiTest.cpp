@@ -898,6 +898,8 @@ void GuiTest::essentialPaths()
     window->setWidth(1200);
 
     QTest::keyClick(window, Qt::Key_Slash);
+    QVERIFY(!view->property("filtersVisible").toBool());
+    QTest::keyClick(window, Qt::Key_F, Qt::ControlModifier);
     QTRY_VERIFY(view->property("filtersVisible").toBool());
     auto *filter = window->activeFocusItem();
     QVERIFY(filter);
@@ -910,7 +912,7 @@ void GuiTest::essentialPaths()
     QVERIFY(!view->property("filtersVisible").toBool());
     QCOMPARE(window->activeFocusItem(), table);
     QCOMPARE(profiles.rowCount(), 0);
-    QTest::keyClick(window, Qt::Key_Slash);
+    QTest::keyClick(window, Qt::Key_F, Qt::ControlModifier);
     QTRY_COMPARE(window->activeFocusItem(), filter);
     QCOMPARE(filter->property("text").toString(), "/");
     evaluate(view, "clearFilters()");
@@ -920,6 +922,7 @@ void GuiTest::essentialPaths()
 
     evaluate(window, "groupDialog.edit()");
     QTRY_VERIFY(evaluate(window, "groupDialog.opened").toBool());
+    QTest::keyClick(window, Qt::Key_F, Qt::ControlModifier);
     QTest::keyClick(window, Qt::Key_Slash);
     QCOMPARE(evaluate(window, "groupDialog.contentItem.text").toString(), "/");
     backend.copy("clipboard");

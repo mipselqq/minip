@@ -40,7 +40,7 @@ RSS and CPU cover the core process. Loopback throughput includes the synthetic c
 
 ## Profile table
 
-Press `/` or use **Filters** to show the per-column fields and focus the Name filter. Escape clears the group selection and closes the fields while keeping filters applied. The toolbar shows the active filter count and provides a clear action while the fields are open.
+Press **Ctrl+F** or use **Filters** to show the per-column fields and focus the Name filter. Escape clears the group selection and closes the fields while keeping filters applied. The toolbar shows the active filter count and provides a clear action while the fields are open.
 
 Measurement colors use fixed display thresholds. Lower connection times and higher measured download rates are greener. Missing measurements stay blank. The active profile's full row shows the last verification outcome. Selection changes the fill strength. A short mark at the left of the row indicates keyboard focus.
 
