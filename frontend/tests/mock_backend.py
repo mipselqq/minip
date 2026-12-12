@@ -372,6 +372,14 @@ for line in sys.stdin:
         state["groups"] = sorted(groups, key=lambda group: msg["groups"].index(group["id"]))
         changed("groups")
         reply(msg)
+    elif cmd in ("source_automatic", "refresh"):
+        source = next(item for item in state["sources"] if item["id"] == msg["source"])
+        if cmd == "source_automatic":
+            source["automatic"] = msg["enabled"]
+        else:
+            source["last_refresh"] = 1234
+        changed("sources")
+        reply(msg)
     elif cmd == "test_manual_sources":
         state["sources"] += [dict(id="manual-1", group="a", automatic=True),
                              dict(id="manual-2", group="a", automatic=False)]

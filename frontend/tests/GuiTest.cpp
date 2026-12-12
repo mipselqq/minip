@@ -1547,8 +1547,8 @@ void GuiTest::subscriptionRemoval()
     auto *view = window->findChild<QObject *>("profiles");
     auto *sidebar = window->findChild<QQuickItem *>("sidebar");
     auto *dialog = window->findChild<QObject *>("removeSubscription");
-    auto *sources = window->findChild<QObject *>("subscriptionSources");
-    QVERIFY(view && sidebar && dialog && sources);
+    QVERIFY(view && sidebar && dialog);
+    QVERIFY(!window->findChild<QQuickWindow *>("subscriptionSources"));
     backend.start();
     QTRY_COMPARE(sidebar->property("count").toInt(), 2);
     QVERIFY(QTest::qWaitForWindowActive(window));
@@ -1559,6 +1559,33 @@ void GuiTest::subscriptionRemoval()
     auto center = [](QQuickItem *item) {
         return item->mapToScene(QPointF(item->width() / 2, item->height() / 2)).toPoint();
     };
+    evaluate(window, "editSources('b')");
+    auto *sources = window->findChild<QQuickWindow *>("subscriptionSources");
+    QVERIFY(sources && QTest::qWaitForWindowActive(sources));
+    QCOMPARE(sources->transientParent(), window);
+    QCOMPARE(sources->modality(), Qt::WindowModal);
+    QVERIFY(sources->screen()->availableGeometry().contains(sources->geometry()));
+    auto *list = sources->findChild<QQuickItem *>("sourceList");
+    QVERIFY(list && list->window() == sources);
+    const auto firstSource = [list]() {
+        return qvariant_cast<QQuickItem *>(evaluate(list, "itemAtIndex(0)"));
+    };
+    QTRY_VERIFY(firstSource());
+    auto *managedRemove = firstSource()->findChild<QQuickItem *>("removeSource");
+    QVERIFY(managedRemove && !managedRemove->isVisible());
+    auto *automatic = firstSource()->findChild<QQuickItem *>("automaticUpdates");
+    QVERIFY(automatic && automatic->property("checked").toBool());
+    QTest::mouseClick(sources, Qt::LeftButton, Qt::NoModifier, center(automatic));
+    QTRY_VERIFY(!backend.state().value("sources").toList().first().toMap().value("automatic").toBool());
+    QTRY_VERIFY(firstSource());
+    auto *refresh = firstSource()->findChild<QQuickItem *>("refreshSource");
+    QVERIFY(refresh && refresh->isVisible());
+    QTest::mouseClick(sources, Qt::LeftButton, Qt::NoModifier, center(refresh));
+    QTRY_COMPARE(backend.state().value("sources").toList().first().toMap().value("last_refresh").toInt(), 1234);
+    QTest::keyClick(sources, Qt::Key_Escape);
+    QTRY_VERIFY(!sources->isVisible());
+    QVERIFY(QTest::qWaitForWindowActive(window));
+
     auto *imported = qvariant_cast<QQuickItem *>(evaluate(sidebar, "itemAtIndex(1)"));
     QVERIFY(imported);
     QTest::mouseClick(window, Qt::LeftButton, Qt::NoModifier, center(imported));
@@ -1589,23 +1616,38 @@ void GuiTest::subscriptionRemoval()
 
     backend.request("test_manual_sources");
     QTRY_COMPARE(backend.state().value("sources").toList().size(), 2);
-    evaluate(sources, "edit('a')");
-    QTRY_VERIFY(sources->property("opened").toBool());
-    QQuickItem *source = nullptr;
-    QTRY_VERIFY((source = qvariant_cast<QQuickItem *>(evaluate(sources, "contentItem.itemAtIndex(0)"))));
+    evaluate(window, "editSources('a')");
+    QVERIFY(QTest::qWaitForWindowActive(sources));
+    QTRY_COMPARE(list->property("count").toInt(), 2);
+    QTRY_VERIFY(firstSource());
+    auto *source = firstSource();
     auto *remove = source->findChild<QQuickItem *>("removeSource");
     QVERIFY(remove && remove->isVisible());
     QTRY_VERIFY(remove->width() > 0 && source->width() > 200
-                && center(remove).x() < window->width());
-    QTest::mouseClick(window, Qt::LeftButton, Qt::NoModifier, center(remove));
+                && center(remove).x() < sources->width());
+    QTest::mouseClick(sources, Qt::LeftButton, Qt::NoModifier, center(remove));
     QTRY_VERIFY(dialog->property("opened").toBool());
+    QCOMPARE(dialog->property("contentItem").value<QQuickItem *>()->window(), sources);
     QCOMPARE(dialog->property("sourceId").toString(), "manual-1");
-    QTest::keyClick(window, Qt::Key_Enter, Qt::KeypadModifier);
+    QTest::keyClick(sources, Qt::Key_Enter, Qt::KeypadModifier);
     QTRY_COMPARE(backend.state().value("sources").toList().size(), 1);
+    QTRY_VERIFY(!dialog->property("visible").toBool());
     QCOMPARE(sidebar->property("count").toInt(), 1);
     QTRY_VERIFY(profiles.profile("p3").isEmpty());
     QVERIFY(!profiles.profile("p5").isEmpty());
-    QCOMPARE(evaluate(sources, "contentItem.count").toInt(), 1);
+    QCOMPARE(list->property("count").toInt(), 1);
+    QVERIFY(sources->isVisible());
+    QTRY_VERIFY(firstSource());
+    auto *last = firstSource()->findChild<QQuickItem *>("removeSource");
+    QVERIFY(last);
+    QTRY_VERIFY(last->isVisible() && last->isEnabled() && last->width() > 0);
+    QTest::mouseClick(sources, Qt::LeftButton, Qt::NoModifier, center(last));
+    QTRY_VERIFY(dialog->property("opened").toBool());
+    QCOMPARE(dialog->property("sourceId").toString(), "manual-2");
+    QTest::keyClick(sources, Qt::Key_Return);
+    QTRY_VERIFY(backend.state().value("sources").toList().isEmpty());
+    QTRY_VERIFY(!sources->isVisible());
+    QCOMPARE(sidebar->property("count").toInt(), 1);
 
     QSignalSpy stopped(&backend, &Backend::stopped);
     backend.shutdown(false);

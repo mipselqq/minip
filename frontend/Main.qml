@@ -45,7 +45,7 @@ ApplicationWindow {
     readonly property alias speedtest: profiles.speedtest
     readonly property bool foreground: visible && visibility !== Window.Minimized && visibility !== Window.Hidden
     readonly property bool canUseTableShortcut: !(Overlay.overlay && Overlay.overlay.visible) && !archive.visible
-        && !advanced?.visible && !routingEditor?.visible
+        && !advanced?.visible && !routingEditor?.visible && !sourcesLoader.item?.visible
         && (!activeFocusItem || activeFocusItem.cursorPosition === undefined || activeFocusItem.readOnly === true)
 
     function activate(profile) {
@@ -144,6 +144,7 @@ ApplicationWindow {
         if (!backend.ready || removingSource || !source) return
         const group = currentGroup(source.group)
         if (!group) return
+        removeDialog.parent = sourcesLoader.item?.visible ? sourcesLoader.item.contentItem : window.contentItem
         removeDialog.sourceId = id
         removeDialog.groupName = group.name
         removeDialog.sourceName = label || source.label || ""
@@ -186,6 +187,11 @@ ApplicationWindow {
 
     readonly property var advanced: settingsLoader.item
     readonly property var routingEditor: routingLoader.item
+
+    function editSources(group) {
+        sourcesLoader.active = true
+        sourcesLoader.item.edit(group)
+    }
 
     function editSettings() {
         settingsLoader.active = true
@@ -774,7 +780,7 @@ ApplicationWindow {
             text: qsTr("Subscription Sources…")
             visible: groupMenu.sources.length > 0
             enabled: backend.ready && visible
-            onTriggered: sourcesDialog.edit(window.menuGroup)
+            onTriggered: window.editSources(window.menuGroup)
         }
         MenuItem {
             text: groupMenu.sources.length === 1 ? qsTr("Copy Subscription URL") : qsTr("Copy Subscription URLs")
@@ -980,87 +986,16 @@ ApplicationWindow {
         }
     }
 
-    Dialog {
-        id: sourcesDialog
-        objectName: "subscriptionSources"
-        width: Math.min(520, window.width - 30)
-        height: Math.min(360, implicitHeight, window.height - 30)
-        anchors.centerIn: parent
-        title: qsTr("Subscription Sources")
-        modal: true
-        property string group: ""
-        function edit(id) {
-            group = id
-            open()
-        }
-        standardButtons: Dialog.Close
-        contentItem: PixelListView {
-            id: sourceList
-            implicitHeight: contentHeight
-            readonly property int scrollbarGutter: contentHeight > height ? Math.ceil(sourceScroll.implicitWidth) : 0
-            wheelStep: count ? contentHeight / count : 24
-            model: (backend.state.sources || []).filter(source => source.group === sourcesDialog.group)
-            clip: true
-            onCountChanged: if (!count && sourcesDialog.opened) sourcesDialog.close()
-            ScrollBar.vertical: ScrollBar {
-                id: sourceScroll
-                policy: ScrollBar.AsNeeded
-            }
-            delegate: Item {
-                id: source
-                required property var modelData
-                required property int index
-                width: sourceList.width - sourceList.scrollbarGutter
-                height: sourceRow.implicitHeight + 2 * sourceRow.spacing
-                RowLayout {
-                    id: sourceRow
-                    anchors.fill: parent
-                    anchors.topMargin: spacing
-                    anchors.bottomMargin: spacing
-                    ColumnLayout {
-                        Layout.fillWidth: true
-                        spacing: 2
-                        Label {
-                            id: sourceTitle
-                            Layout.fillWidth: true
-                            textFormat: Text.PlainText
-                            text: source.modelData.label || qsTr("Source %1").arg(source.index + 1)
-                            elide: Text.ElideRight
-                        }
-                        Label {
-                            Layout.fillWidth: true
-                            text: source.modelData.last_refresh
-                                  ? qsTr("Updated %1").arg(new Date(source.modelData.last_refresh * 1000).toLocaleString(Qt.locale(), Locale.ShortFormat))
-                                  : qsTr("No recorded refresh")
-                            elide: Text.ElideRight
-                        }
-                    }
-                    CheckBox {
-                        text: qsTr("Automatic updates")
-                        checked: source.modelData.automatic
-                        onToggled: backend.request("source_automatic", {source: source.modelData.id, enabled: checked})
-                    }
-                    Button {
-                        text: qsTr("Refresh")
-                        onClicked: backend.request("refresh", {source: source.modelData.id})
-                    }
-                    Button {
-                        objectName: "removeSource"
-                        text: qsTr("Remove…")
-                        icon.name: "edit-delete"
-                        enabled: backend.ready && !window.removingSource
-                        visible: !window.currentGroup(sourcesDialog.group)?.managed_by
-                        onClicked: window.confirmRemoval(source.modelData.id, sourceTitle.text)
-                    }
-                }
-                ToolSeparator {
-                    orientation: Qt.Horizontal
-                    verticalPadding: 0
-                    anchors.bottom: parent.bottom
-                    width: parent.width
-                    visible: source.index + 1 < sourceList.count
-                }
-            }
+    Loader {
+        id: sourcesLoader
+        active: false
+        sourceComponent: SubscriptionSources {
+            objectName: "subscriptionSources"
+            transientParent: window
+            managed: !!window.currentGroup(group)?.managed_by
+            removingSource: !!window.removingSource
+            onRemoveRequested: (id, label) => window.confirmRemoval(id, label)
+            onClosing: if (removeDialog.visible) removeDialog.close()
         }
     }
 
@@ -1068,7 +1003,7 @@ ApplicationWindow {
         id: removeDialog
         objectName: "removeSubscription"
         title: qsTr("Remove Subscription?")
-        width: Math.min(510, window.width - 30)
+        width: Math.min(510, parent.width - 30)
         anchors.centerIn: parent
         modal: true
         standardButtons: Dialog.Cancel
