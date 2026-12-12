@@ -39,6 +39,7 @@ const DEVICE: &str = "miniptun";
 const TABLE: &str = "27453";
 const BYPASS: &str = "10807";
 const CAPTURE: &str = "10808";
+const BRIDGE_CAPTURE: &str = "10805";
 const OWNER: &str = "/run/minip-tun-owner.json";
 
 // pkexec forwards the helper's exit status. Keep these separate from its
@@ -417,7 +418,6 @@ async fn helper() -> Result<()> {
         .context(HelperFailure::RouteOwnership)?;
     let _lock = Flock::lock(run_lock, FlockArg::LockExclusiveNonblock)
         .map_err(|_| anyhow::anyhow!(HelperFailure::RouteOwnership))?;
-    let _owner = RouteOwner::claim(uid, &setup.interface).context(HelperFailure::RouteOwnership)?;
     let logs = LogHub::default();
     let (ready, status) = tokio::sync::oneshot::channel();
     let run = capture(
@@ -479,16 +479,21 @@ async fn write_capture_logs(
 struct RouteRecord {
     uid: u32,
     interface: String,
+    // Older leases predate container capture.
+    bridge_mark: Option<u32>,
 }
 
 struct RouteOwner;
 
 impl RouteOwner {
-    fn claim(uid: u32, interface: &str) -> Result<Self> {
+    fn claim(owner: &RouteRecord) -> Result<Self> {
         let path = Path::new(OWNER);
         match std::fs::read(path) {
             Ok(bytes) => {
                 let old: RouteRecord = serde_json::from_slice(&bytes)?;
+                if let Some(mark) = old.bridge_mark {
+                    remove_bridge_rules(mark);
+                }
                 let range = format!("{}-{}", old.uid, old.uid);
                 for version in ["-4", "-6"] {
                     for args in [
@@ -508,20 +513,13 @@ impl RouteOwner {
                             "main",
                         ],
                     ] {
-                        let _ = ip(
-                            version,
-                            &args.into_iter().map(str::to_owned).collect::<Vec<_>>(),
-                        );
+                        let _ = ip(version, &args);
                     }
                 }
             }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
             Err(error) => return Err(error.into()),
         }
-        let owner = RouteRecord {
-            uid,
-            interface: interface.into(),
-        };
         let file = tempfile::NamedTempFile::new_in("/run")?;
         serde_json::to_writer(&file, &owner)?;
         file.as_file().sync_all()?;
@@ -549,6 +547,20 @@ async fn capture(
     user: &str,
     output: CaptureOutput,
 ) -> Result<()> {
+    // Give each lease its own table and mark, including across helper crashes.
+    let mark = rand::random_range(0x1000_0000..=u32::MAX);
+    let _owner = if install_rule {
+        Some(
+            RouteOwner::claim(&RouteRecord {
+                uid,
+                interface: setup.interface.clone(),
+                bridge_mark: Some(mark),
+            })
+            .context(HelperFailure::RouteOwnership)?,
+        )
+    } else {
+        None
+    };
     ensure!(!device_exists(), HelperFailure::RouteOwnership);
     let ipv6 = capture_ipv6_available().context(HelperFailure::CaptureStartup)?;
     let dir = tempfile::tempdir().context(HelperFailure::CaptureStartup)?;
@@ -576,7 +588,7 @@ async fn capture(
     let core_output = core_log::Output::capture(
         &mut core,
         &output.logs,
-        origin,
+        origin.clone(),
         Arc::new(std::sync::RwLock::new(Redactor::config(&config))),
     );
     let result = async {
@@ -595,6 +607,14 @@ async fn capture(
         .context(HelperFailure::CaptureStartup)?
         .context(HelperFailure::CaptureStartup)?;
         rules.install(ipv6).context(HelperFailure::Routes)?;
+        if install_bridge_rules(mark, ipv6).is_ok() {
+            rules.bridge_mark = Some(mark);
+        } else {
+            output.logs.record(
+                &origin, core_log::Stream::Stderr, core_log::Severity::Warn,
+                "Container traffic is outside TUN. Check nftables and bridge connection tracking support.".into(),
+            );
+        }
         if install_rule {
             authorize_again(uid, user).context(HelperFailure::AuthorizationRule)?;
         }
@@ -637,6 +657,7 @@ fn device_ready() -> bool {
 }
 
 struct IpRules {
+    bridge_mark: Option<u32>,
     commands: Vec<(String, Vec<String>)>,
     uid: String,
     interface: String,
@@ -645,6 +666,7 @@ struct IpRules {
 impl IpRules {
     fn new(uid: u32, interface: &str) -> Self {
         Self {
+            bridge_mark: None,
             commands: Vec::new(),
             uid: format!("{uid}-{uid}"),
             interface: interface.to_owned(),
@@ -669,8 +691,7 @@ impl IpRules {
         // The requesting UID's ordinary unbound traffic uses the capture table.
         let uid = self.uid.clone();
         let interface = self.interface.clone();
-        let versions: &[_] = if ipv6 { &["-4", "-6"] } else { &["-4"] };
-        for &version in versions {
+        for &version in ip_versions(ipv6) {
             self.apply(
                 version,
                 "route",
@@ -695,13 +716,83 @@ impl IpRules {
 
 impl Drop for IpRules {
     fn drop(&mut self) {
+        if let Some(mark) = self.bridge_mark {
+            remove_bridge_rules(mark);
+        }
         for (version, command) in self.commands.drain(..).rev() {
             let _ = ip(&version, &command);
         }
     }
 }
 
-fn ip(version: &str, args: &[String]) -> Result<()> {
+fn ip_versions(ipv6: bool) -> &'static [&'static str] {
+    if ipv6 { &["-4", "-6"] } else { &["-4"] }
+}
+
+// Forwarded packets have no desktop UID. Only mark connections initiated by
+// veth peers entering the host on Docker bridges. Keep peer-to-peer frames,
+// replies to published ports, existing marks and the kernel local table intact.
+fn install_bridge_rules(mark: u32, ipv6: bool) -> Result<()> {
+    let families = if ipv6 { "{ ip, ip6 }" } else { "ip" };
+    let table = format!("bridge minip_tun_{mark}");
+    nft(&format!(
+        r#"
+        create table {table}
+        add chain {table} capture {{ type filter hook input priority 0; policy accept; }}
+        add rule {table} capture meta iifkind "veth" meta ibrname {{ "docker0", "br-*" }} \
+            meta pkttype host ether type {families} ct direction original meta mark 0 meta mark set {mark}
+    "#
+    ))?;
+    for &version in ip_versions(ipv6) {
+        if let Err(error) = bridge_rule(version, "add", mark) {
+            remove_bridge_rules(mark);
+            return Err(error);
+        }
+    }
+    Ok(())
+}
+
+fn bridge_rule(version: &str, action: &str, mark: u32) -> Result<()> {
+    ip(
+        version,
+        &[
+            "rule",
+            action,
+            "priority",
+            BRIDGE_CAPTURE,
+            "fwmark",
+            &mark.to_string(),
+            "lookup",
+            TABLE,
+        ],
+    )
+}
+
+fn remove_bridge_rules(mark: u32) {
+    let _ = nft(&format!("delete table bridge minip_tun_{mark}"));
+    for version in ["-4", "-6"] {
+        let _ = bridge_rule(version, "del", mark);
+    }
+}
+
+fn nft(script: &str) -> Result<()> {
+    let binary = if Path::new("/usr/sbin/nft").exists() {
+        "/usr/sbin/nft"
+    } else {
+        "/usr/bin/nft"
+    };
+    let status = std::process::Command::new(binary)
+        .arg(script)
+        .env_clear()
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()?;
+    ensure!(status.success(), "Linux refused the TUN bridge rules");
+    Ok(())
+}
+
+fn ip(version: &str, args: &[impl AsRef<std::ffi::OsStr>]) -> Result<()> {
     let status = std::process::Command::new(IP)
         .arg(version)
         .args(args)
@@ -911,32 +1002,32 @@ mod tests {
         let socks = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = socks.local_addr().unwrap().port();
         let server = tokio::spawn(async move {
-            let (mut socket, _) = socks.accept().await.unwrap();
-            let version = socket.read_u8().await.unwrap();
-            assert_eq!(version, 5);
-            let size = socket.read_u8().await.unwrap();
-            let mut methods = vec![0; usize::from(size)];
-            socket.read_exact(&mut methods).await.unwrap();
-            socket.write_all(&[5, 0]).await.unwrap();
-            let mut connect = [0; 10];
-            socket.read_exact(&mut connect).await.unwrap();
-            assert_eq!(&connect[..8], &[5, 1, 0, 1, 203, 0, 113, 42]);
-            socket
-                .write_all(&[5, 0, 0, 1, 127, 0, 0, 1, 0, 0])
-                .await
-                .unwrap();
-            let mut request = Vec::new();
-            while !request.ends_with(b"\r\n\r\n") {
-                request.push(socket.read_u8().await.unwrap());
+            for _ in 0..2 {
+                let (mut socket, _) = socks.accept().await.unwrap();
+                let version = socket.read_u8().await.unwrap();
+                assert_eq!(version, 5);
+                let size = socket.read_u8().await.unwrap();
+                let mut methods = vec![0; usize::from(size)];
+                socket.read_exact(&mut methods).await.unwrap();
+                socket.write_all(&[5, 0]).await.unwrap();
+                let mut connect = [0; 10];
+                socket.read_exact(&mut connect).await.unwrap();
+                assert_eq!(&connect[..8], &[5, 1, 0, 1, 203, 0, 113, 42]);
+                socket
+                    .write_all(&[5, 0, 0, 1, 127, 0, 0, 1, 0, 0])
+                    .await
+                    .unwrap();
+                let mut request = Vec::new();
+                while !request.ends_with(b"\r\n\r\n") {
+                    request.push(socket.read_u8().await.unwrap());
+                }
+                assert!(request.starts_with(b"GET "));
+                let reply =
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 8\r\nConnection: close\r\n\r\nvia-tun\n";
+                socket.write_all(reply).await.unwrap();
             }
-            assert!(request.starts_with(b"GET "));
-            socket
-                .write_all(
-                    b"HTTP/1.1 200 OK\r\nContent-Length: 8\r\nConnection: close\r\n\r\nvia-tun\n",
-                )
-                .await
-                .unwrap();
         });
+        let (ready, started) = tokio::sync::oneshot::channel();
         let capture = tokio::spawn(async move {
             capture(
                 Setup {
@@ -949,27 +1040,16 @@ mod tests {
                 "",
                 CaptureOutput {
                     logs: LogHub::default(),
-                    ready: tokio::sync::oneshot::channel().0,
+                    ready,
                 },
             )
             .await
             .unwrap();
         });
-        tokio::time::timeout(Duration::from_secs(8), async {
-            loop {
-                let output = std::process::Command::new(IP)
-                    .args(["rule", "show"])
-                    .output()
-                    .unwrap();
-                if String::from_utf8_lossy(&output.stdout).contains(TABLE) {
-                    break;
-                }
-                sleep(Duration::from_millis(50)).await;
-                assert!(!capture.is_finished(), "capture stopped during setup");
-            }
-        })
-        .await
-        .unwrap();
+        timeout(Duration::from_secs(8), started)
+            .await
+            .unwrap()
+            .unwrap();
         let ipv6_rules = std::process::Command::new(IP)
             .args(["-6", "rule", "show"])
             .output()
@@ -1000,6 +1080,7 @@ mod tests {
         .unwrap()
         .unwrap();
         assert_eq!(response.text().await.unwrap(), "via-tun\n");
+        check_container_egress(command).await;
         server.await.unwrap();
         capture.abort();
         let _ = capture.await;
@@ -1007,6 +1088,14 @@ mod tests {
         let wireless = crate::platform::snapshot().await;
         assert_eq!(wireless.interface.as_deref(), Some("wlp99s0"));
         assert_ne!(wireless.key, wired.key);
+        let tables = std::process::Command::new("nft")
+            .args(["list", "tables"])
+            .output()
+            .unwrap();
+        assert!(tables.status.success());
+        let tables = String::from_utf8(tables.stdout).unwrap();
+        assert!(tables.contains("table ip fixture"));
+        assert!(!tables.contains("minip_tun_"));
         for version in ["-4", "-6"] {
             let output = std::process::Command::new(IP)
                 .args([version, "rule", "show"])
@@ -1014,5 +1103,68 @@ mod tests {
                 .unwrap();
             assert!(!String::from_utf8_lossy(&output.stdout).contains(TABLE));
         }
+    }
+
+    async fn check_container_egress(command: impl Fn(&[&str])) {
+        // A Docker-style bridge can appear after the TUN is already running.
+        // Forward a real request from another network namespace through the relay.
+        std::fs::write("/proc/sys/net/ipv4/ip_forward", "1").unwrap();
+        let bridge = "br-0123456789ab";
+        // In unshare -Urn UID 0 also matches forwarded packets. Force traffic
+        // missed by the bridge rule onto the uplink before the UID lookup.
+        command(&["rule", "add", "priority", "10806", "lookup", "main"]);
+        command(&["link", "add", bridge, "type", "bridge"]);
+        command(&["addr", "add", "172.19.0.1/16", "dev", bridge]);
+        command(&["link", "set", bridge, "up"]);
+        nft("add table ip fixture
+             add chain ip fixture nat { type nat hook postrouting priority srcnat; }
+             add rule ip fixture nat ip saddr 172.19.0.0/16 masquerade")
+        .unwrap();
+        let mut container = Command::new("unshare")
+            .args([
+                "-n",
+                "sh",
+                "-ec",
+                r#"
+                echo ready
+                read start
+                ip link set eth0 up
+                ip addr add 172.19.0.2/16 dev eth0
+                ip route add default via 172.19.0.1
+                exec curl -fsS --noproxy '*' --max-time 4 http://203.0.113.42:8080/
+            "#,
+            ])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let mut ready = [0; 6];
+        container
+            .stdout
+            .as_mut()
+            .unwrap()
+            .read_exact(&mut ready)
+            .await
+            .unwrap();
+        assert_eq!(&ready, b"ready\n");
+        let pid = container.id().unwrap().to_string();
+        command(&[
+            "link", "add", "veth0", "type", "veth", "peer", "name", "eth0", "netns", &pid,
+        ]);
+        command(&["link", "set", "veth0", "master", bridge, "up"]);
+        container
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(b"go\n")
+            .await
+            .unwrap();
+        let response = container.wait_with_output().await.unwrap();
+        assert!(
+            response.status.success(),
+            "container failed to reach the TUN relay"
+        );
+        assert_eq!(response.stdout, b"via-tun\n");
     }
 }

@@ -10,6 +10,8 @@ Match hostnames supplied by the inbound or DNS mapping. Exact, substring, suffix
 
 Apply user policy to Proxy and TUN traffic. Keep core transport outside its own tunnel. Verification, subscriptions and scans retain their dedicated gateways.
 
+On Linux, apply the same TUN policy to outbound connections from local Docker bridges. Keep localhost callbacks, same-bridge traffic and replies to published ports on their original paths.
+
 ## Copy Help
 
 The backend supplies the [guide and example](../src/routing_help.txt) through the catalog. Append the editor draft verbatim after the final newline, including pending edits, empty or invalid text. Copying neither saves nor applies a policy.

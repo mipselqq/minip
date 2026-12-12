@@ -3,7 +3,7 @@
 <policyconfig>
   <action id="org.minip.tun">
     <description>Enable minip TUN networking</description>
-    <message>Administrator authentication is required to enable minip TUN networking</message>
+    <message>Enable minip TUN routing for your applications and local Docker bridges on this computer</message>
     <defaults>
       <allow_any>no</allow_any>
       <allow_inactive>no</allow_inactive>
