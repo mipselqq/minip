@@ -886,9 +886,27 @@ mod tests {
             );
         };
         command(&["link", "set", "lo", "up"]);
-        command(&["link", "add", "physical", "type", "dummy"]);
-        command(&["link", "set", "physical", "up"]);
-        command(&["addr", "add", "203.0.113.1/24", "dev", "physical"]);
+        let uplink = |dev: &str, address: &str, metric: &str| {
+            command(&["link", "add", dev, "type", "dummy"]);
+            command(&["link", "set", dev, "up"]);
+            command(&["addr", "add", address, "dev", dev]);
+            command(&[
+                "route",
+                "add",
+                "default",
+                "via",
+                "192.0.2.1",
+                "dev",
+                dev,
+                "metric",
+                metric,
+            ]);
+        };
+        uplink("enp99s0", "192.0.2.2/24", "100");
+        // Match NetworkManager's loose reverse-path filtering on this test link.
+        std::fs::write("/proc/sys/net/ipv4/conf/enp99s0/rp_filter", "2").unwrap();
+        let wired = crate::platform::snapshot().await;
+        assert_eq!(wired.interface.as_deref(), Some("enp99s0"));
 
         let socks = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = socks.local_addr().unwrap().port();
@@ -923,7 +941,7 @@ mod tests {
             capture(
                 Setup {
                     port,
-                    interface: "physical".into(),
+                    interface: wired.interface.unwrap(),
                 },
                 0,
                 &binary,
@@ -960,13 +978,19 @@ mod tests {
             String::from_utf8_lossy(&ipv6_rules.stdout).contains(TABLE),
             capture_ipv6_available().unwrap()
         );
+        // Wi-Fi joins the same LAN after capture starts, with a better kernel metric.
+        uplink("wlp99s0", "192.0.2.3/24", "10");
+        let both = crate::platform::snapshot().await;
+        assert_eq!(both.interface.as_deref(), Some("enp99s0"));
+        assert_eq!(both.key, wired.key);
         let route = std::process::Command::new(IP)
-            .args(["-j", "route", "get", "203.0.113.42", "oif", "physical"])
+            .args(["-j", "route", "get", "203.0.113.42", "oif", "enp99s0"])
             .output()
             .unwrap();
         assert!(route.status.success());
         let reply: Value = serde_json::from_slice(&route.stdout).unwrap();
-        assert_eq!(reply[0]["dev"], "physical");
+        assert_eq!(reply[0]["dev"], "enp99s0");
+        assert_eq!(reply[0]["prefsrc"], "192.0.2.2");
         let client = crate::http::client(None, None).unwrap();
         let response = tokio::time::timeout(
             Duration::from_secs(4),
@@ -979,6 +1003,10 @@ mod tests {
         server.await.unwrap();
         capture.abort();
         let _ = capture.await;
+        command(&["link", "set", "enp99s0", "down"]);
+        let wireless = crate::platform::snapshot().await;
+        assert_eq!(wireless.interface.as_deref(), Some("wlp99s0"));
+        assert_ne!(wireless.key, wired.key);
         for version in ["-4", "-6"] {
             let output = std::process::Command::new(IP)
                 .args([version, "rule", "show"])
