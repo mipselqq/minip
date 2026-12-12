@@ -32,15 +32,16 @@ ApplicationWindow {
     property int uiSaveRequest: 0
     property int settingsRequest: 0
     property int shareRequest: 0
-    property string shareObject: ""
     property string menuProfile: ""
     property var menuProfiles: []
     property string menuGroup: ""
+    property var menuSources: []
     property var importPreview: ({})
     property string problem: ""
     property string notice: ""
-    property string removingSource: ""
+    property bool removingSource: false
     property int removalRequest: 0
+    property bool undoPendingSnapshot: false
     readonly property alias operations: profiles.operations
     readonly property alias speedtest: profiles.speedtest
     readonly property bool foreground: visible && visibility !== Window.Minimized && visibility !== Window.Hidden
@@ -139,16 +140,27 @@ ApplicationWindow {
         return (backend.state.sources || []).find(item => item.id === id)
     }
 
-    function confirmRemoval(id, label) {
-        const source = id ? currentSource(id) : null
+    function groupSources(groups) {
+        const byGroup = Object.create(null)
+        for (const id of groups) byGroup[id] = []
+        for (const source of backend.state.sources || [])
+            byGroup[source.group]?.push(source.id)
+        const ids = []
+        for (const id of groups)
+            for (const source of byGroup[id]) ids.push(source)
+        return ids
+    }
+
+    function confirmRemoval(ids, label) {
+        const source = currentSource(ids[0])
         if (!backend.ready || removingSource || !source) return
         const group = currentGroup(source.group)
         if (!group) return
         removeDialog.parent = sourcesLoader.item?.visible ? sourcesLoader.item.contentItem : window.contentItem
-        removeDialog.sourceId = id
+        removeDialog.sourceIds = ids
         removeDialog.groupName = group.name
         removeDialog.sourceName = label || source.label || ""
-        removeDialog.managed = group.managed_by === id
+        removeDialog.managed = group.managed_by === source.id
         removeDialog.open()
     }
 
@@ -175,9 +187,8 @@ ApplicationWindow {
         backend.request("paste", {group: group, text: text})
     }
 
-    function share(group, kind) {
-        window.shareObject = kind
-        window.shareRequest = backend.request("share", {group: group})
+    function copySubscriptionUrls() {
+        shareRequest = backend.request("source_urls", {sources: menuSources})
     }
 
     function requestScan(withDeadlines, probeOnly) {
@@ -298,8 +309,9 @@ ApplicationWindow {
         target: backend
         function onStateChanged() {
             window.acceptedSettings = null
-            if (window.removingSource && !window.currentSource(window.removingSource)) {
-                window.removingSource = ""
+            if (window.undoPendingSnapshot || (window.removingSource && !window.removalRequest)) {
+                window.undoPendingSnapshot = false
+                if (!window.removalRequest) window.removingSource = false
                 profiles.discardRemovedProfiles()
             }
         }
@@ -310,8 +322,10 @@ ApplicationWindow {
             window.settingsRequest = 0
             window.pendingSettings = null
             window.modeRequests = ({})
+            window.shareRequest = 0
+            window.undoPendingSnapshot = false
             window.removalRequest = 0
-            window.removingSource = ""
+            window.removingSource = false
             clipboardDialog.unavailable(message)
             routingEditor?.unavailable()
             operations.lost()
@@ -321,7 +335,12 @@ ApplicationWindow {
             if (id === window.uiSaveRequest) window.uiSaveRequest = 0
             if (id === window.removalRequest) {
                 window.removalRequest = 0
-                if (!ok) window.removingSource = ""
+                if (!ok) window.removingSource = false
+            }
+            if (command === "undo" && ok) {
+                if (data.undone) window.undoPendingSnapshot = true
+                else window.showNotice(qsTr("Nothing to undo"))
+                return
             }
             if (command === "set_modes") {
                 for (const key of ["proxy", "tun"]) {
@@ -349,15 +368,15 @@ ApplicationWindow {
             if (id === window.shareRequest) {
                 window.shareRequest = 0
                 if (ok) {
-                    const entries = window.shareObject === "subscriptions"
+                    const entries = command === "source_urls"
                                   ? data.subscription_urls
                                   : data.profile_links || (data.manual_profiles || []).filter(item => typeof item === "string")
                     if (entries && entries.length) {
                         backend.copy(entries.join("\n"))
-                        window.showNotice(window.shareObject === "subscriptions"
+                        window.showNotice(command === "source_urls"
                             ? qsTr("Subscription URLs copied") : qsTr("Profile links copied"))
                     } else {
-                        window.problem = window.shareObject === "subscriptions"
+                        window.problem = command === "source_urls"
                             ? qsTr("This group has no subscription URLs.")
                             : qsTr("The backend did not supply shareable profile links for this group.")
                     }
@@ -412,14 +431,14 @@ ApplicationWindow {
     Shortcut {
         sequences: [StandardKey.Paste]
         autoRepeat: false
-        enabled: window.canUseTableShortcut && backend.ready
+        enabled: window.canUseTableShortcut && backend.ready && profiles.sidebarIds.length <= 1
         onActivated: window.paste(profiles.sidebarGroup)
     }
 
     Shortcut {
         sequence: "Esc"
         autoRepeat: false
-        enabled: window.canUseTableShortcut && (profiles.filtersVisible || profiles.sidebarGroup !== "")
+        enabled: window.canUseTableShortcut && (profiles.filtersVisible || profiles.sidebarIds.length > 0)
         onActivated: profiles.escapeTable()
     }
 
@@ -690,13 +709,15 @@ ApplicationWindow {
             window.menuProfiles = ids
             rowMenu.popup()
         }
-        onGroupMenu: function(group) {
-            window.menuGroup = group
-            groupMenu.popup()
+        onGroupMenu: function(ids) {
+            window.menuGroup = ids.length === 1 ? ids[0] : ""
+            window.menuSources = window.groupSources(ids)
+            if (ids.length > 1) multiGroupMenu.popup()
+            else groupMenu.popup()
         }
-        onRemoveGroupSubscription: function(group) {
-            if (window.canUseTableShortcut)
-                window.confirmRemoval(window.currentGroup(group)?.managed_by, "")
+        onRemoveGroupSubscriptions: function(ids) {
+            if (window.canUseTableShortcut && (ids.length > 1 || window.currentGroup(ids[0])?.managed_by))
+                window.confirmRemoval(window.groupSources(ids), "")
         }
     }
 
@@ -767,35 +788,58 @@ ApplicationWindow {
     }
 
     Menu {
-        id: groupMenu
-        readonly property var group: window.currentGroup(window.menuGroup)
-        readonly property var sources: (backend.state.sources || []).filter(item => item.group === window.menuGroup)
+        id: multiGroupMenu
+        readonly property bool available: backend.ready && window.menuSources.length > 0
         MenuItem {
-            text: qsTr("Refresh Subscription")
-            visible: groupMenu.sources.length === 1
-            enabled: backend.ready && visible
-            onTriggered: backend.request("refresh", {source: groupMenu.sources[0].id})
+            text: qsTr("Refresh")
+            enabled: multiGroupMenu.available
+            onTriggered: {
+                for (const id of window.menuSources)
+                    backend.request("refresh", {source: id})
+            }
         }
         MenuItem {
-            text: qsTr("Subscription Sources…")
-            visible: groupMenu.sources.length > 0
+            text: qsTr("Copy URLs")
+            enabled: multiGroupMenu.available && !window.shareRequest
+            onTriggered: window.copySubscriptionUrls()
+        }
+        MenuItem {
+            text: qsTr("Remove")
+            icon.name: "edit-delete"
+            enabled: multiGroupMenu.available && !window.removingSource
+            onTriggered: window.confirmRemoval(window.menuSources, "")
+        }
+    }
+
+    Menu {
+        id: groupMenu
+        readonly property var group: window.currentGroup(window.menuGroup)
+        MenuItem {
+            text: qsTr("Refresh")
+            visible: window.menuSources.length === 1
+            enabled: backend.ready && visible
+            onTriggered: backend.request("refresh", {source: window.menuSources[0]})
+        }
+        MenuItem {
+            text: qsTr("Sources…")
+            visible: window.menuSources.length > 0
             enabled: backend.ready && visible
             onTriggered: window.editSources(window.menuGroup)
         }
         MenuItem {
-            text: groupMenu.sources.length === 1 ? qsTr("Copy Subscription URL") : qsTr("Copy Subscription URLs")
-            visible: groupMenu.sources.length > 0
+            text: window.menuSources.length === 1 ? qsTr("Copy URL") : qsTr("Copy URLs")
+            visible: window.menuSources.length > 0
             enabled: backend.ready && visible && !window.shareRequest
-            onTriggered: window.share(window.menuGroup, "subscriptions")
+            onTriggered: window.copySubscriptionUrls()
         }
         MenuItem {
             text: qsTr("Copy Profile Links")
             visible: groupMenu.group && !groupMenu.group.managed_by ? true : false
             enabled: backend.ready && visible && !window.shareRequest
-            onTriggered: window.share(window.menuGroup, "profiles")
+            onTriggered: window.shareRequest = backend.request("share", {group: window.menuGroup})
         }
         MenuItem {
-            text: qsTr("Add Subscription to Group…")
+            text: qsTr("Add URL…")
             visible: groupMenu.group && !groupMenu.group.managed_by ? true : false
             enabled: backend.ready && visible
             onTriggered: subscriptionDialog.edit(window.menuGroup)
@@ -812,11 +856,11 @@ ApplicationWindow {
             onTriggered: groupDialog.edit()
         }
         MenuItem {
-            text: qsTr("Remove Subscription…")
+            text: qsTr("Remove…")
             icon.name: "edit-delete"
             visible: !!groupMenu.group?.managed_by
             enabled: backend.ready && !window.removingSource
-            onTriggered: window.confirmRemoval(groupMenu.group?.managed_by, "")
+            onTriggered: window.confirmRemoval(window.menuSources, "")
         }
     }
 
@@ -835,7 +879,10 @@ ApplicationWindow {
             groupName.forceActiveFocus()
         }
         contentItem: TextField { id: groupName; placeholderText: qsTr("Group name") }
-        onAccepted: if (groupName.text.trim()) backend.request("create_group", {name: groupName.text.trim()})
+        onAccepted: {
+            if (groupName.text.trim() && backend.request("create_group", {name: groupName.text.trim()}))
+                profiles.focusSidebar()
+        }
     }
 
     ConfirmDialog {
@@ -863,7 +910,7 @@ ApplicationWindow {
             if (url.text.trim()) {
                 const payload = {url: url.text.trim()}
                 if (group) payload.group = group
-                backend.request("add_subscription", payload)
+                if (backend.request("add_subscription", payload)) profiles.focusSidebar()
             }
             url.clear()
         }
@@ -929,6 +976,7 @@ ApplicationWindow {
             if (ok) {
                 operations.acknowledged(command, data)
                 close()
+                profiles.focusSidebar()
             } else {
                 detail = desktop.explain(failure) || qsTr("Import failed")
             }
@@ -993,8 +1041,8 @@ ApplicationWindow {
             objectName: "subscriptionSources"
             transientParent: window
             managed: !!window.currentGroup(group)?.managed_by
-            removingSource: !!window.removingSource
-            onRemoveRequested: (id, label) => window.confirmRemoval(id, label)
+            removingSource: window.removingSource
+            onRemoveRequested: (id, label) => window.confirmRemoval([id], label)
             onClosing: if (removeDialog.visible) removeDialog.close()
         }
     }
@@ -1002,35 +1050,43 @@ ApplicationWindow {
     ConfirmDialog {
         id: removeDialog
         objectName: "removeSubscription"
-        title: qsTr("Remove Subscription?")
+        title: multiple ? qsTr("Remove Subscriptions?") : qsTr("Remove Subscription?")
         width: Math.min(510, parent.width - 30)
         anchors.centerIn: parent
         modal: true
         standardButtons: Dialog.Cancel
         primaryButton: removeButton
-        property string sourceId: ""
+        property var sourceIds: []
+        readonly property bool multiple: sourceIds.length > 1
+        readonly property string sourceId: sourceIds[0] || ""
         property string groupName: ""
         property string sourceName: ""
         property bool managed: false
-        onClosed: sourceId = ""
+        onClosed: sourceIds = []
 
         function submit() {
             if (!backend.ready || window.removingSource || !window.currentSource(sourceId)) return
-            window.removalRequest = backend.request("remove_source", {source: sourceId})
+            window.removalRequest = multiple
+                ? backend.request("remove_sources", {sources: sourceIds})
+                : backend.request("remove_source", {source: sourceId})
             if (window.removalRequest) {
-                window.removingSource = sourceId
+                window.removingSource = true
                 close()
+                if (!sourcesLoader.item?.visible) profiles.focusSidebar()
             }
         }
 
         contentItem: Label {
             wrapMode: Text.Wrap
             textFormat: Text.PlainText
-            text: (removeDialog.managed
-                ? qsTr("Remove “%1” and its profiles?").arg(removeDialog.groupName)
-                : qsTr("Remove “%1” and its profiles from “%2”? The manual group will be kept.")
-                    .arg(removeDialog.sourceName).arg(removeDialog.groupName))
-                + "\n\n" + qsTr("If a profile from this subscription is active, it will disconnect.")
+            text: (removeDialog.multiple
+                ? qsTr("Remove %1 subscriptions and their profiles? Manual groups and manually added profiles will be kept.")
+                    .arg(removeDialog.sourceIds.length)
+                : removeDialog.managed
+                    ? qsTr("Remove “%1” and its profiles?").arg(removeDialog.groupName)
+                    : qsTr("Remove “%1” and its profiles from “%2”? The manual group will be kept.")
+                        .arg(removeDialog.sourceName).arg(removeDialog.groupName))
+                + "\n\n" + qsTr("If an affected profile is active, it will disconnect.")
         }
         footer: DialogButtonBox {
             standardButtons: Dialog.Cancel

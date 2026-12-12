@@ -1,4 +1,5 @@
 mod paste;
+mod undo;
 use paste::ManualGroup;
 
 use crate::{
@@ -92,6 +93,7 @@ pub enum Command {
     CreateGroup {
         name: String,
     },
+    Undo,
     ReorderGroups {
         groups: Vec<Id>,
     },
@@ -115,6 +117,12 @@ pub enum Command {
     },
     RemoveSource {
         source: Id,
+    },
+    RemoveSources {
+        sources: HashSet<Id>,
+    },
+    SourceUrls {
+        sources: Vec<Id>,
     },
     SourceAutomatic {
         source: Id,
@@ -444,6 +452,7 @@ impl LiveRanks {
 }
 
 pub struct Control {
+    history: undo::History,
     store: Store,
     runner: Runner,
     proxy_addr: SocketAddr,
@@ -496,6 +505,7 @@ impl Control {
         let (cleanup, cleaned) = mpsc::unbounded_channel();
         let ruleset_sources = saved_ruleset_sources(&store.state);
         Self {
+            history: undo::History::default(),
             loader: Arc::new(ChunkedLoader::new(store.state.settings.refresh_parallelism)),
             store,
             runner,
@@ -999,10 +1009,25 @@ impl Control {
                 let mut state = self.store.state.clone();
                 let group = state.group(name);
                 self.store.commit(state)?;
+                self.history.added(undo::Addition {
+                    group: Some(group.clone()),
+                    ..Default::default()
+                });
                 self.changed("groups").await;
                 return Ok(json!({"group":group}));
             }
+            Command::Undo => return Ok(json!({"undone":self.undo().await?})),
             Command::ReorderGroups { groups } => {
+                let previous: Vec<_> = self
+                    .store
+                    .state
+                    .groups
+                    .iter()
+                    .map(|g| g.id.clone())
+                    .collect();
+                if previous == groups {
+                    return Ok(Value::Null);
+                }
                 let mut state = self.store.state.clone();
                 let mut indexed: HashMap<_, _> = state
                     .groups
@@ -1016,6 +1041,7 @@ impl Control {
                 }
                 ensure!(indexed.is_empty(), "include every group");
                 self.store.commit(state)?;
+                self.history.reordered(previous);
                 self.changed("groups").await;
             }
             Command::InspectPaste { text } => {
@@ -1030,13 +1056,34 @@ impl Control {
             }
             Command::AddSubscription { url, group } => {
                 let id = self.start_fetch(FetchTarget::Add { url, group }).await?;
+                self.history.added(undo::Addition {
+                    pending: HashSet::from([id]),
+                    ..Default::default()
+                });
                 return Ok(json!({"operation":id}));
             }
             Command::Refresh { source } => {
                 let id = self.start_fetch(FetchTarget::Refresh { source }).await?;
                 return Ok(json!({"operation":id}));
             }
-            Command::RemoveSource { source } => self.remove_source(&source).await?,
+            Command::RemoveSource { source } => {
+                self.remove_sources(HashSet::from([source])).await?
+            }
+            Command::RemoveSources { sources } => self.remove_sources(sources).await?,
+            Command::SourceUrls { sources } => {
+                let urls: HashMap<_, _> = self
+                    .store
+                    .state
+                    .sources
+                    .iter()
+                    .map(|source| (&source.id, &source.url))
+                    .collect();
+                let ordered = sources
+                    .iter()
+                    .map(|id| urls.get(id).context("unknown subscription source"))
+                    .collect::<Result<Vec<_>>>()?;
+                return Ok(json!({"subscription_urls":ordered}));
+            }
             Command::SourceAutomatic { source, enabled } => {
                 let mut state = self.store.state.clone();
                 state
@@ -2322,15 +2369,36 @@ impl Control {
         }
     }
 
-    async fn remove_source(&mut self, source: &str) -> Result<()> {
+    async fn remove_sources(&mut self, sources: HashSet<Id>) -> Result<()> {
         let mut state = self.store.state.clone();
-        let removed = state.remove_source(source)?;
+        let removed = state.remove_sources(&sources)?;
+        let saved = undo::Removal::capture(&self.store.state, &sources, &removed);
         self.commit_profile_changes(state, removed).await?;
-        self.attempted_refresh
-            .remove(&RefreshSource::Subscription(source.into()));
-        self.cancel_refresh(source).await;
+        self.history.removed(saved);
+        self.cancel_removed_sources(sources).await;
         self.changed("subscriptions").await;
         Ok(())
+    }
+
+    async fn cancel_removed_sources(&mut self, sources: HashSet<Id>) {
+        if sources.is_empty() {
+            return;
+        }
+        let mut cancelled = Vec::new();
+        self.fetches.retain(|id, (target, _)| {
+            if matches!(target, FetchTarget::Refresh { source } if sources.contains(source)) {
+                cancelled.push(*id);
+                return false;
+            }
+            true
+        });
+        for source in sources {
+            self.attempted_refresh
+                .remove(&RefreshSource::Subscription(source));
+        }
+        for id in cancelled {
+            self.outcome(id, Err(Failure::cancelled())).await;
+        }
     }
 
     async fn commit_profile_changes(&mut self, state: State, removed: HashSet<Id>) -> Result<()> {
@@ -2649,7 +2717,7 @@ impl Control {
         target: FetchTarget,
         parsed: Import,
         interval: Option<u64>,
-    ) -> Result<Value> {
+    ) -> Result<(Id, Vec<crate::profile::Rejection>)> {
         let mut state = self.store.state.clone();
         let source = match target {
             FetchTarget::Add { url, group } => state.add_source(url, group)?,
@@ -2698,7 +2766,7 @@ impl Control {
         }
         self.commit_profile_changes(state, removed).await?;
         self.changed("subscriptions").await;
-        Ok(json!({"source":source,"rejected":rejected}))
+        Ok((source, rejected))
     }
 
     async fn start_scan(
@@ -3029,6 +3097,7 @@ impl Control {
     async fn import(&mut self, state: State) -> Result<()> {
         let enabled = state.settings.autostart;
         self.store.commit(state)?;
+        self.history = undo::History::default();
         self.stop_transition(false).await?;
         self.stop_check(Failure::cancelled()).await;
         self.drop_active();
@@ -3086,6 +3155,7 @@ impl Control {
         } else if let Some(scan) = self.scan.take_if(|scan| scan.task.id == operation) {
             self.cancel_scan(scan).await;
         } else if self.fetches.remove(&operation).is_some() {
+            self.history.fetched(operation, None);
             self.outcome(operation, Err(Failure::cancelled())).await;
         } else if self
             .ruleset_refresh
@@ -3310,7 +3380,13 @@ impl Control {
                         Err(error) => Err(error),
                     }
                 };
-                self.outcome(operation, result).await;
+                self.history
+                    .fetched(operation, result.as_ref().ok().map(|(id, _)| id));
+                self.outcome(
+                    operation,
+                    result.map(|(source, rejected)| json!({"source":source,"rejected":rejected})),
+                )
+                .await;
             }
             Completion::ArchivePreview(id, result) => {
                 if !self.archive.as_ref().is_some_and(|task| task.id == id) {

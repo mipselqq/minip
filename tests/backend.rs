@@ -1181,6 +1181,197 @@ async fn scheduled_subscriptions_use_twenty_slots_by_default() {
 }
 
 #[tokio::test]
+async fn selected_sources_share_in_order_and_remove_in_one_commit() {
+    let temp = tempfile::tempdir().unwrap();
+    let fixture = Fixture::new(temp.path()).await;
+    let mut store = minip_backend::state::Store::open(&temp.path().join("state")).unwrap();
+    let mut state = store.state.clone();
+    let manual = state.group("Manual".into());
+    let first = state.add_source(fixture.url("/list"), None).unwrap();
+    let keep = state.add_source(fixture.url("/keep"), None).unwrap();
+    let last = state
+        .add_source(fixture.url("/manual"), Some(manual.clone()))
+        .unwrap();
+    store.commit(state).unwrap();
+    drop(store);
+    let mut wire = Wire::open(temp.path(), temp.path().as_os_str()).await;
+    let before = wire.command(json!({"command":"snapshot"})).await;
+    let urls = wire
+        .command(json!({"command":"source_urls","sources":[last,first]}))
+        .await;
+    assert_eq!(
+        urls["subscription_urls"],
+        json!([fixture.url("/manual"), fixture.url("/list")])
+    );
+    for command in ["source_urls", "remove_sources"] {
+        let failed = wire
+            .request(json!({"command":command,"sources":[first,"missing"]}))
+            .await;
+        assert_eq!(failed["ok"], false);
+    }
+    fixture.delay_list.store(true, Ordering::Relaxed);
+    let refresh = wire
+        .command(json!({"command":"refresh","source":first}))
+        .await;
+    fixture.wait_for_lists(1).await;
+    wire.command(json!({"command":"remove_sources","sources":[last,first]}))
+        .await;
+    assert_eq!(
+        wire.operation(refresh["operation"].as_u64().unwrap()).await["phase"],
+        "cancelled"
+    );
+    let after = wire.command(json!({"command":"snapshot"})).await;
+    assert_eq!(after["revision"], before["revision"].as_u64().unwrap() + 1);
+    assert_eq!(after["sources"].as_array().unwrap().len(), 1);
+    assert_eq!(after["sources"][0]["id"], keep);
+    assert_eq!(after["groups"].as_array().unwrap().len(), 2);
+    assert_eq!(after["groups"][0]["id"], manual);
+    wire.command(json!({"command":"set_ui","value":{"test":true}}))
+        .await;
+    assert_eq!(
+        wire.command(json!({"command":"undo"})).await["undone"],
+        true
+    );
+    let restored = wire.command(json!({"command":"snapshot"})).await;
+    assert_eq!(restored["sources"], before["sources"]);
+    assert_eq!(restored["groups"], before["groups"]);
+    assert_eq!(restored["ui"]["test"], true);
+    assert_eq!(
+        wire.command(json!({"command":"undo"})).await["undone"],
+        false
+    );
+}
+
+#[tokio::test]
+async fn undo_groups_additions_and_cancels_pending_downloads() {
+    let temp = tempfile::tempdir().unwrap();
+    let fixture = Fixture::new(temp.path()).await;
+    let mut wire = Wire::open(temp.path(), temp.path().as_os_str()).await;
+    let url = fixture.url("/list");
+    let group = wire
+        .command(json!({"command":"create_group","name":"Keep"}))
+        .await;
+    let added = wire
+        .command(json!({"command":"import_text","name":"Mixed",
+        "text":format!("socks5://127.0.0.1:1010#manual\n{url}\n{url}")}))
+        .await;
+    for op in added["operations"].as_array().unwrap() {
+        assert_eq!(
+            wire.operation(op.as_u64().unwrap()).await["phase"],
+            "completed"
+        );
+    }
+    let before = wire.command(json!({"command":"snapshot"})).await;
+    let sources: Vec<_> = before["sources"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|s| &s["id"])
+        .collect();
+    assert_eq!(sources.len(), 2);
+    wire.command(json!({"command":"remove_sources","sources":sources}))
+        .await;
+    assert_eq!(
+        wire.command(json!({"command":"snapshot"})).await["profiles"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    wire.command(json!({"command":"undo"})).await;
+    let restored = wire.command(json!({"command":"snapshot"})).await;
+    assert_eq!(before["profiles"], restored["profiles"]);
+    assert_eq!(before["sources"], restored["sources"]);
+    wire.command(
+        json!({"command":"reorder_groups","groups":[before["groups"][1]["id"],group["group"]]}),
+    )
+    .await;
+    wire.command(json!({"command":"undo"})).await;
+    assert_eq!(
+        wire.command(json!({"command":"snapshot"})).await["groups"],
+        before["groups"]
+    );
+    wire.command(json!({"command":"undo"})).await;
+    let undone = wire.command(json!({"command":"snapshot"})).await;
+    assert_eq!(undone["sources"], json!([]));
+    assert_eq!(undone["profiles"], json!([]));
+    assert_eq!(undone["groups"][0]["id"], group["group"]);
+    assert_eq!(undone["groups"].as_array().unwrap().len(), 1);
+
+    fixture.delay_list.store(true, Ordering::Relaxed);
+    let pending = wire
+        .command(json!({"command":"paste","group":group["group"],
+        "text":format!("socks5://127.0.0.1:1010#manual\n{url}")}))
+        .await;
+    fixture.wait_for_lists(3).await;
+    wire.command(json!({"command":"undo"})).await;
+    assert_eq!(
+        wire.operation(pending["operations"][0].as_u64().unwrap())
+            .await["phase"],
+        "cancelled"
+    );
+    assert_eq!(
+        wire.command(json!({"command":"snapshot"})).await["profiles"],
+        json!([])
+    );
+    wire.command(json!({"command":"undo"})).await;
+    assert_eq!(
+        wire.command(json!({"command":"snapshot"})).await["groups"],
+        json!([])
+    );
+}
+
+#[tokio::test]
+async fn undo_keeps_history_on_write_failure_and_can_cancel_without_writing() {
+    let temp = tempfile::tempdir().unwrap();
+    let fixture = Fixture::new(temp.path()).await;
+    let mut wire = Wire::open(temp.path(), temp.path().as_os_str()).await;
+    let url = fixture.url("/list");
+    let started = wire
+        .command(json!({"command":"add_subscription","url":url}))
+        .await;
+    assert_eq!(
+        wire.operation(started["operation"].as_u64().unwrap()).await["phase"],
+        "completed"
+    );
+    fixture.delay_list.store(true, Ordering::Relaxed);
+    let pending = wire
+        .command(json!({"command":"add_subscription","url":url}))
+        .await;
+    fixture.wait_for_lists(2).await;
+    let file = temp.path().join("state/state.json");
+    let backup = file.with_extension("bak");
+    std::fs::rename(&file, &backup).unwrap();
+    std::fs::create_dir(&file).unwrap();
+    assert_eq!(
+        wire.command(json!({"command":"undo"})).await["undone"],
+        true
+    );
+    assert_eq!(
+        wire.operation(pending["operation"].as_u64().unwrap()).await["phase"],
+        "cancelled"
+    );
+    assert_eq!(wire.request(json!({"command":"undo"})).await["ok"], false);
+    assert_eq!(
+        wire.command(json!({"command":"snapshot"})).await["sources"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    std::fs::remove_dir(&file).unwrap();
+    std::fs::rename(backup, &file).unwrap();
+    assert_eq!(
+        wire.command(json!({"command":"undo"})).await["undone"],
+        true
+    );
+    assert_eq!(
+        wire.command(json!({"command":"snapshot"})).await["groups"],
+        json!([])
+    );
+}
+
+#[tokio::test]
 async fn subscriptions_refresh_in_chunks_and_queued_work_is_cancellable() {
     let temp = tempfile::tempdir().unwrap();
     let fixture = Fixture::new(temp.path()).await;

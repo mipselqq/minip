@@ -672,17 +672,20 @@ impl State {
         Ok(id)
     }
 
-    pub fn remove_source(&mut self, id: &str) -> Result<HashSet<Id>> {
-        let index = self
-            .sources
-            .iter()
-            .position(|source| source.id == id)
-            .context("unknown subscription source")?;
-        self.sources.remove(index);
-        self.groups
-            .retain(|group| group.managed_by.as_deref() != Some(id));
-
-        Ok(self.remove_profiles(|entry| entry.source.as_deref() == Some(id)))
+    pub fn remove_sources(&mut self, ids: &HashSet<Id>) -> Result<HashSet<Id>> {
+        ensure!(!ids.is_empty(), "expected subscription sources");
+        ensure!(
+            self.sources
+                .iter()
+                .filter(|source| ids.contains(&source.id))
+                .count()
+                == ids.len(),
+            "unknown subscription source"
+        );
+        let selected = |id: &Option<Id>| id.as_ref().is_some_and(|id| ids.contains(id));
+        self.sources.retain(|source| !ids.contains(&source.id));
+        self.groups.retain(|group| !selected(&group.managed_by));
+        Ok(self.remove_profiles(|entry| selected(&entry.source)))
     }
 
     pub fn remove_profiles(&mut self, mut remove: impl FnMut(&Entry) -> bool) -> HashSet<Id> {
@@ -1117,14 +1120,18 @@ mod tests {
         let profile = state.profiles[1].id.clone();
         state.intent.selected = Some(state.profiles[0].id.clone());
 
-        assert_eq!(state.remove_source(&a).unwrap(), HashSet::from([profile]));
+        let ids = HashSet::from([a]);
+        assert_eq!(
+            state.remove_sources(&ids).unwrap(),
+            HashSet::from([profile])
+        );
         assert_eq!(state.groups[0].id, group);
         assert_eq!(state.sources[0].id, b);
         assert_eq!(state.profiles.len(), 2);
         assert!(state.profiles[0].source.is_none());
         assert_eq!(state.profiles[1].source.as_ref(), Some(&b));
         assert_eq!(state.intent.selected.as_ref(), Some(&state.profiles[0].id));
-        assert!(state.remove_source(&a).is_err());
+        assert!(state.remove_sources(&ids).is_err());
         state.validate().unwrap();
     }
 

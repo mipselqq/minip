@@ -25,6 +25,7 @@ QString Backend::activityLabel(const QString &command) const
         {"paste", QT_TRANSLATE_NOOP("Backend", "Import profiles and subscriptions")},
         {"add_subscription", QT_TRANSLATE_NOOP("Backend", "Add subscription")},
         {"remove_source", QT_TRANSLATE_NOOP("Backend", "Remove subscription")},
+        {"remove_sources", QT_TRANSLATE_NOOP("Backend", "Remove subscriptions")},
         {"refresh", QT_TRANSLATE_NOOP("Backend", "Refresh subscription")},
         {"apply_routing", QT_TRANSLATE_NOOP("Backend", "Apply routing policy")},
         {"save_routing", QT_TRANSLATE_NOOP("Backend", "Save routing policy")},

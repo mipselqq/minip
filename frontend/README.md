@@ -44,6 +44,10 @@ Press **Ctrl+F** or use **Filters** to show the per-column fields and focus the 
 
 Measurement colors use fixed display thresholds. Lower connection times and higher measured download rates are greener. Missing measurements stay blank. The active profile's full row shows the last verification outcome. Selection changes the fill strength. A short mark at the left of the row indicates keyboard focus.
 
+In the sidebar, Ctrl+click toggles a group and Shift+click selects a range. With sidebar focus, Ctrl+A selects all groups, including those off screen. Right-click a selection to refresh its subscriptions, copy their URLs in sidebar order or remove them with one confirmation. Manual groups and local entries are kept.
+
+Ctrl+Z in the sidebar undoes up to 32 recent group edits during this session. Each import or removal counts as one edit, even across several subscriptions. Undo also covers group creation and reordering. Restoring a subscription leaves its connection stopped.
+
 Ctrl+V imports into the selected manual group. Without a selected group it opens the same import flow as **Add → Import from Clipboard**. Application lists scroll by pixels and stop when input stops. Profile table input uses three times the usual distance.
 
 ## Diagnostics

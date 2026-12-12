@@ -36,6 +36,9 @@ Request a snapshot after hello. Clear all live verification and active-session U
 | `add_subscription` | `url`, optional `group`: manual group ID | `operation` |
 | `refresh` | `source`: ID | `operation` |
 | `remove_source` | `source`: ID | null |
+| `remove_sources` | `sources`: nonempty array of source IDs | null. Remove all listed sources in one revision. |
+| `source_urls` | `sources`: ordered array of source IDs | `subscription_urls` in request order. Contains credentials. |
+| `undo` | | `undone` is true if the latest group edit was reversed, false for empty history. |
 | `source_automatic` | `source`: ID, `enabled`: boolean | null |
 | `save_routing` | `route`: existing custom ID or null for a new profile, `name`, `text` | `route`: ID. Names are unique after trimming and case normalization. |
 | `remove_routing` | `route`: custom routing profile ID | `operation` when switching an active session to Proxy All before removal, otherwise an empty reply |
@@ -122,6 +125,8 @@ A refresh commits only the affected source, marking an omitted active profile mi
 An explicit disconnect or a successful switch removes a departing missing profile and its measurements in the same revision as the connection change. The backend emits `state_changed` so clients can refresh the profile list and group counts.
 
 `remove_source` removes the source, its profiles and their stored measurements in one revision. It removes the group when that source owns the group. In a manual group, other sources and manually added profiles stay. A refresh of the removed source is cancelled. If one of its profiles is selected, clear that selection and its reconnect intent. An active session using a removed profile stops.
+
+Both bulk commands reject unknown source IDs without partial results. The backend keeps up to 32 group edits in memory in command order. Creating a group, adding a source, importing or pasting, reordering groups and removing one or more sources each count as one edit. Undo cancels unfinished downloads from that addition and removes its committed entries. Undo of removal restores the original IDs, configurations, order and saved measurements without reconnecting. Refreshes, connection changes and settings remain independent. Replacing application state or restarting the backend clears the history.
 
 The built-in routing IDs are `direct_all` and `proxy_all`. Profiles store the original text. The backend validates the syntax before accepting an edit or apply and changes the applied ID after startup succeeds. Save an edit of the currently applied policy under a new ID, then apply that ID. Copy Help uses the frontend's current draft and `catalog.routing_help`. The `resolving_rulesets` phase precedes core startup if an `srs:` link requires downloading and translation. `refreshing_rulesets` downloads draft or scheduled ruleset links. `inspect_rulesets` reads the applied rules or cached translation locally. The `auto_refresh_rulesets` setting enables automatic updates of saved links. `ruleset_refresh_interval_secs` sets the interval independently of subscriptions and defaults to 3600 seconds. Manual groups treat standalone HTTP(S) lines in plain link lists as subscription URLs. Structured JSON and YAML documents are parsed whole, including URL-valued fields. Use `http-proxy://` or `https-proxy://` with an explicit port for an HTTP proxy share link.
 

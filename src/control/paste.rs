@@ -1,4 +1,4 @@
-use super::{Control, FetchTarget};
+use super::{Control, FetchTarget, undo::Addition};
 use crate::{
     profile,
     state::{self, Id},
@@ -62,6 +62,7 @@ impl Control {
                 }
             }
         }
+        let mut added = Addition::default();
         let group = match destination {
             None => None,
             Some(manual) => {
@@ -73,7 +74,9 @@ impl Control {
                     }
                     ManualGroup::New(name) => {
                         ensure!(!name.trim().is_empty(), "expected a group name");
-                        state.group(name)
+                        let id = state.group(name);
+                        added.group = Some(id.clone());
+                        id
                     }
                 };
                 let parsed =
@@ -85,12 +88,17 @@ impl Control {
                         .into_iter()
                         .map(|profile| state::new_entry(group.clone(), None, profile)),
                 );
+                added.profiles = state.profiles[self.store.state.profiles.len()..]
+                    .iter()
+                    .map(|entry| entry.id.clone())
+                    .collect();
                 self.store.commit(state)?;
                 self.changed("profiles").await;
                 Some(group)
             }
         };
         let mut operations = Vec::new();
+        let mut remaining = None;
         for url in urls {
             match self
                 .start_fetch(FetchTarget::Add {
@@ -101,12 +109,17 @@ impl Control {
             {
                 Ok(id) => operations.push(id),
                 Err(error) => {
-                    return Ok(json!({
-                        "rejected":rejected, "operations":operations, "remaining":error.to_string()
-                    }));
+                    remaining = Some(error.to_string());
+                    break;
                 }
             }
         }
-        Ok(json!({"rejected":rejected,"operations":operations}))
+        added.pending.extend(&operations);
+        self.history.added(added);
+        let mut result = json!({"rejected":rejected,"operations":operations});
+        if let Some(error) = remaining {
+            result["remaining"] = Value::String(error);
+        }
+        Ok(result)
     }
 }

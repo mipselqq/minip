@@ -54,6 +54,7 @@ private slots:
     void backgroundWindow();
     void connectionModes();
     void connectionTests();
+    void groupSelection();
     void subscriptionRemoval();
     void dialogConfirmation();
     void routingEditor();
@@ -1022,10 +1023,10 @@ void GuiTest::essentialPaths()
     profiles.filter(3, "");
     const int rowHeight = evaluate(sidebar, "itemAtIndex(0).height").toInt();
     QCOMPARE(sidebar->property("wheelStep").toReal(), rowHeight);
-    evaluate(view, "sidebarGroup = ''");
+    evaluate(view, "clearGroupSelection()");
     const QPoint edge = sidebar->mapToScene(QPointF(30, rowHeight - 2)).toPoint();
     QTest::mousePress(window, Qt::LeftButton, Qt::NoModifier, edge);
-    QCOMPARE(view->property("sidebarGroup").toString(), "");
+    QCOMPARE(view->property("sidebarGroup").toString(), "a");
     QTest::mouseRelease(window, Qt::LeftButton, Qt::NoModifier, edge);
     QCOMPARE(view->property("sidebarGroup").toString(), "a");
     const QPoint start = sidebar->mapToScene(QPointF(30, rowHeight / 2.)).toPoint();
@@ -1528,6 +1529,116 @@ void GuiTest::stdoutClosure()
     QTRY_COMPARE(backend.coreLog()->rowCount(), 2);
     backend.request("test_eof");
     QTRY_VERIFY_WITH_TIMEOUT(!backend.ready(), 500);
+}
+
+void GuiTest::groupSelection()
+{
+    Backend backend;
+    Desktop desktop(backend);
+    ProfileTable profiles(backend);
+    QQmlApplicationEngine engine;
+    engine.addImageProvider("status", new StatusIcon);
+    engine.rootContext()->setContextProperty("backend", &backend);
+    engine.rootContext()->setContextProperty("desktop", &desktop);
+    engine.rootContext()->setContextProperty("profileTable", &profiles);
+    engine.rootContext()->setContextProperty("startInTray", false);
+    engine.load(QUrl::fromLocalFile(QStringLiteral(APP_DIR "/Main.qml")));
+    auto *window = qobject_cast<QQuickWindow *>(engine.rootObjects().value(0));
+    QVERIFY(window);
+    auto *view = window->findChild<QObject *>("profiles");
+    auto *sidebar = window->findChild<QQuickItem *>("sidebar");
+    auto *dialog = window->findChild<QObject *>("removeSubscription");
+    QVERIFY(view && sidebar && dialog);
+    QVERIFY(!window->findChild<QQuickWindow *>("subscriptionSources"));
+    backend.start();
+    QTRY_COMPARE(sidebar->property("count").toInt(), 2);
+    QVERIFY(QTest::qWaitForWindowActive(window));
+    const QPoint blank = sidebar->mapToScene(QPointF(35, sidebar->height() - 15)).toPoint();
+    QTest::mouseClick(window, Qt::RightButton, Qt::NoModifier, blank);
+    QTRY_VERIFY(evaluate(window, "groupMenu.opened").toBool());
+    QVERIFY(window->property("menuGroup").toString().isEmpty());
+    evaluate(window, "groupMenu.close()");
+    QTRY_VERIFY(!evaluate(window, "groupMenu.visible").toBool());
+    backend.request("test_more_groups");
+    QTRY_COMPARE(sidebar->property("count").toInt(), 52);
+    const int height = view->property("rowHeight").toInt();
+    auto click = [&](int row, Qt::KeyboardModifiers modifiers = Qt::NoModifier,
+                     Qt::MouseButton button = Qt::LeftButton) {
+        const auto point = sidebar->mapToScene(QPointF(35, row * height + height / 2.)).toPoint();
+        QTest::mouseClick(window, button, modifiers, point);
+    };
+    auto selected = [&]() { return evaluate(view, "sidebarIds.join(',')").toString(); };
+    evaluate(view, "restoreSelection('p1')");
+    click(3);
+    click(1, Qt::ControlModifier);
+    QCOMPARE(selected(), "g1,b");
+    click(1, Qt::ControlModifier);
+    QCOMPARE(selected(), "g1");
+    click(3, Qt::ShiftModifier);
+    QCOMPARE(selected(), "b,g0,g1");
+    QTest::keyClick(window, Qt::Key_A, Qt::ControlModifier);
+    QCOMPARE(evaluate(view, "sidebarIds.length").toInt(), 52);
+    QCOMPARE(evaluate(view, "Object.keys(selected).join(',')").toString(), "p1");
+    QTest::keyClick(window, Qt::Key_Escape);
+    QVERIFY(selected().isEmpty());
+
+    click(1);
+    click(3, Qt::ControlModifier);
+    click(2, Qt::NoModifier, Qt::RightButton);
+    QTRY_VERIFY(evaluate(window, "groupMenu.opened").toBool());
+    QCOMPARE(selected(), "g0");
+    QCOMPARE(evaluate(window, "groupMenu.itemAt(0).text").toString(), "Refresh");
+    QCOMPARE(evaluate(window, "groupMenu.itemAt(1).text").toString(), "Sources…");
+    QCOMPARE(evaluate(window, "groupMenu.itemAt(2).text").toString(), "Copy URL");
+    evaluate(window, "groupMenu.close()");
+    QTRY_VERIFY(!evaluate(window, "groupMenu.visible").toBool());
+
+    click(3);
+    click(1, Qt::ControlModifier);
+    auto openMenu = [&] {
+        click(1, Qt::NoModifier, Qt::RightButton);
+        QTRY_VERIFY(evaluate(window, "multiGroupMenu.opened").toBool());
+        QCOMPARE(evaluate(window, "multiGroupMenu.count").toInt(), 3);
+        QCOMPARE(evaluate(window, "menuSources.join(',')").toString(), "src,s1");
+    };
+    auto trigger = [&](int index) {
+        evaluate(window, QString("multiGroupMenu.itemAt(%1).triggered(); multiGroupMenu.close()").arg(index));
+        QTRY_VERIFY(!evaluate(window, "multiGroupMenu.visible").toBool());
+    };
+    openMenu();
+    trigger(1);
+    QTRY_COMPARE(backend.clipboard(), "https://example.invalid/src\nhttps://example.invalid/s1");
+    openMenu();
+    trigger(0);
+    QTRY_COMPARE(evaluate(window, "backend.state.sources.filter(s => s.last_refresh).map(s => s.id).join(',')").toString(), "src,s1");
+    openMenu();
+    trigger(2);
+    QTRY_VERIFY(dialog->property("opened").toBool());
+    QTest::keyClick(window, Qt::Key_Escape);
+    QTRY_VERIFY(!dialog->property("visible").toBool());
+    QCOMPARE(sidebar->property("count").toInt(), 52);
+    openMenu();
+    trigger(2);
+    QTRY_VERIFY(dialog->property("opened").toBool());
+    QTest::keyClick(window, Qt::Key_Return);
+    QTRY_COMPARE(sidebar->property("count").toInt(), 50);
+    QVERIFY(selected().isEmpty());
+    QVERIFY(profiles.profile("p2").isEmpty());
+    QTRY_VERIFY(sidebar->hasActiveFocus());
+    QTest::keyClick(window, Qt::Key_Z, Qt::ControlModifier);
+    QTRY_COMPARE(sidebar->property("count").toInt(), 52);
+    QVERIFY(!profiles.profile("p2").isEmpty());
+    evaluate(view, "showFilters()");
+    QSignalSpy replies(&backend, &Backend::reply);
+    QTest::keyClick(window, Qt::Key_Z, Qt::ControlModifier);
+    backend.request("test_counters");
+    QTRY_VERIFY(!replies.isEmpty());
+    QVERIFY(std::none_of(replies.cbegin(), replies.cend(), [](const auto &reply) {
+        return reply.at(1).toString() == "undo";
+    }));
+    QSignalSpy stopped(&backend, &Backend::stopped);
+    backend.shutdown(false);
+    QTRY_COMPARE(stopped.count(), 1);
 }
 
 void GuiTest::subscriptionRemoval()

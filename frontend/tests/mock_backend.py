@@ -65,6 +65,7 @@ ui_file = Path(os.environ["TEST_UI_STATE_FILE"]) if "TEST_UI_STATE_FILE" in os.e
 if ui_file and ui_file.exists():
     state["ui"] = json.loads(ui_file.read_text())
 
+saved_groups = None
 core_subscriptions = 0
 snapshots = 0
 rank_recoveries = 0
@@ -387,14 +388,31 @@ for line in sys.stdin:
         next(item for item in profiles if item["id"] == "p5")["source"] = "manual-2"
         changed("sources")
         reply(msg)
-    elif cmd == "remove_source":
-        source_id = msg["source"]
-        source = next(item for item in state["sources"] if item["id"] == source_id)
-        removed = {item["id"] for item in profiles if item["source"] == source_id}
+    elif cmd == "test_more_groups":
+        for i in range(50):
+            state["groups"].append(dict(id=f"g{i}", name=f"Group {i}", managed_by=f"s{i}"))
+            state["sources"].append(dict(id=f"s{i}", group=f"g{i}", automatic=True))
+        changed("groups")
+        reply(msg)
+    elif cmd == "source_urls":
+        reply(msg, dict(subscription_urls=[f"https://example.invalid/{s}" for s in msg["sources"]]))
+    elif cmd == "undo":
+        if saved_groups:
+            state["groups"], state["sources"], profiles[:] = saved_groups
+            saved_groups = None
+            changed("groups")
+            reply(msg, dict(undone=True))
+        else:
+            reply(msg, dict(undone=False))
+    elif cmd in ("remove_source", "remove_sources"):
+        ids = set(msg["sources"]) if cmd == "remove_sources" else {msg["source"]}
+        assert ids and ids <= {item["id"] for item in state["sources"]}
+        saved_groups = state["groups"], state["sources"], profiles[:]
+        removed = {item["id"] for item in profiles if item["source"] in ids}
         profiles[:] = [item for item in profiles if item["id"] not in removed]
-        state["sources"].remove(source)
-        state["groups"] = [group for group in state["groups"] if group.get("managed_by") != source_id]
-        if conn.get("active", {}).get("profile") in removed:
+        state["sources"] = [source for source in state["sources"] if source["id"] not in ids]
+        state["groups"] = [group for group in state["groups"] if group.get("managed_by") not in ids]
+        if (conn.get("active") or {}).get("profile") in removed:
             disconnect()
         if conn["intent"]["selected"] in removed:
             conn["intent"]["selected"] = None

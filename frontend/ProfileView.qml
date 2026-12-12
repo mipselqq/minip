@@ -17,7 +17,10 @@ Item {
     readonly property real minimumDiagnosticsHeight: Math.min(maximumDiagnosticsHeight,
         Math.max(132, traffic.minimumContentHeight))
     signal authorizeTun()
-    property string sidebarGroup: ""
+    property var selectedGroups: Object.create(null)
+    property string groupAnchor: ""
+    readonly property var sidebarIds: Object.keys(selectedGroups)
+    readonly property string sidebarGroup: sidebarIds.length === 1 ? sidebarIds[0] : ""
     property string focusedGroup: ""
     property string currentId: ""
     property string rangeAnchor: ""
@@ -42,16 +45,17 @@ Item {
     readonly property int rowHeight: Math.max(26, Math.ceil(tableMetrics.height + 8))
 
     signal rowMenu(string profile, var ids)
-    signal groupMenu(string group)
-    signal removeGroupSubscription(string group)
+    signal groupMenu(var ids)
+    signal removeGroupSubscriptions(var ids)
     signal activation(string profile)
     signal focusedProfileChanged(string profile)
 
     onGroupsChanged: {
-        if (sidebarGroup && !groups.some(group => group.id === sidebarGroup))
-            sidebarGroup = ""
-        if (focusedGroup && !groups.some(group => group.id === focusedGroup))
-            focusedGroup = ""
+        const remaining = selection(groups.map(group => group.id))
+        if (sidebarIds.some(id => !remaining[id]))
+            selectedGroups = selection(sidebarIds.filter(id => remaining[id]))
+        if (!remaining[groupAnchor]) groupAnchor = ""
+        if (!remaining[focusedGroup]) focusedGroup = ""
     }
 
     function clampDiagnosticsHeight(value) {
@@ -92,12 +96,14 @@ Item {
         focusTable()
     }
 
-    function choose(ids) {
+    function selection(ids) {
         const next = Object.create(null)
         for (const id of ids)
             next[id] = true
-        selected = next
+        return next
     }
+
+    function choose(ids) { selected = selection(ids) }
 
     function discardRemovedProfiles() {
         const remaining = id => !!profileTable.profile(id).id
@@ -155,19 +161,45 @@ Item {
     }
 
     function escapeTable() {
-        sidebarGroup = ""
+        clearGroupSelection()
         groupSelectedAll = false
         hideFilters()
     }
 
-    function groupClicked(group) {
-        sidebarGroup = group
+    function clearGroupSelection() {
+        selectedGroups = Object.create(null)
+        groupAnchor = ""
+    }
+
+    function groupClicked(group, modifiers = Qt.NoModifier) {
+        if ((modifiers & Qt.ShiftModifier) && groupAnchor) {
+            const ids = groups.map(item => item.id)
+            const start = ids.indexOf(groupAnchor)
+            const end = ids.indexOf(group)
+            selectedGroups = selection(ids.slice(Math.min(start, end), Math.max(start, end) + 1))
+        } else {
+            if (modifiers & Qt.ControlModifier)
+                selectedGroups = selection(selectedGroups[group]
+                    ? sidebarIds.filter(id => id !== group) : sidebarIds.concat([group]))
+            else
+                selectedGroups = selection([group])
+            groupAnchor = group
+        }
+
         if (!profileTable.grouped) return
         focusedGroup = group
         groupSelectedAll = false
         const row = profileTable.groupIndex(group)
         if (row >= 0)
             table.positionViewAtIndex(row, ListView.Beginning)
+    }
+
+    function groupTargets(group) {
+        if (!selectedGroups[group]) {
+            selectedGroups = selection([group])
+            groupAnchor = group
+        }
+        return groups.filter(item => selectedGroups[item.id]).map(item => item.id)
     }
 
     function reorder(group, target) {
@@ -199,13 +231,15 @@ Item {
         return Math.max(0, Math.floor((table.contentY - table.originY) / rowHeight))
     }
 
+    function focusSidebar() { sidebar.forceActiveFocus() }
+
     function focusTable() { table.forceActiveFocus() }
 
     function restoreSelection(id) {
         const profile = id ? profileTable.profile(id) : null
         currentId = profile && profile.id ? id : ""
         focusedGroup = profile && profile.group ? profile.group : ""
-        sidebarGroup = ""
+        clearGroupSelection()
         rangeAnchor = currentId
         groupSelectedAll = false
         choose(currentId ? [currentId] : [])
@@ -225,6 +259,10 @@ Item {
         onPressed: mouse => {
             pressedAt = Qt.point(mouse.x, mouse.y)
             draggingGroup = false
+            if (focusTarget) {
+                focusTarget.forceActiveFocus(Qt.MouseFocusReason)
+                view.groupClicked(group, mouse.modifiers)
+            }
         }
         onPositionChanged: mouse => {
             if (pressed && Math.abs(mouse.y - pressedAt.y) > 8)
@@ -234,10 +272,8 @@ Item {
             draggingGroup = false
             if (Math.abs(mouse.y - pressedAt.y) > 8)
                 view.dropGroup(group, pointer, Qt.point(mouse.x, mouse.y))
-            else if (containsMouse) {
-                if (focusTarget) focusTarget.forceActiveFocus(Qt.MouseFocusReason)
-                view.groupClicked(group)
-            }
+            else if (!focusTarget && containsMouse)
+                view.groupClicked(group, mouse.modifiers)
         }
         onCanceled: draggingGroup = false
     }
@@ -305,6 +341,21 @@ Item {
             SplitView.minimumWidth: 105
             clip: true
             model: view.groups
+            activeFocusOnTab: true
+            Keys.onPressed: event => {
+                if (event.matches(StandardKey.Undo)) {
+                    event.accepted = true
+                    if (!event.isAutoRepeat && backend.ready) backend.request("undo")
+                } else if (event.matches(StandardKey.SelectAll)) {
+                    event.accepted = true
+                    if (!event.isAutoRepeat)
+                        view.selectedGroups = view.selection(view.groups.map(group => group.id))
+                }
+            }
+            Keys.onDeletePressed: event => {
+                if (!event.isAutoRepeat && event.modifiers === Qt.NoModifier && view.sidebarIds.length)
+                    view.removeGroupSubscriptions(view.sidebarIds)
+            }
             reuseItems: true
             cacheBuffer: 80
 
@@ -328,16 +379,12 @@ Item {
                 height: sidebar.rowHeight
                 padding: 0
                 text: modelData.name
-                highlighted: view.sidebarGroup === modelData.id
+                highlighted: !!view.selectedGroups[modelData.id]
                 readonly property color stripe: index % 2 ? palette.alternateBase : palette.base
                 readonly property color surface: highlighted ? Colors.selectionSurface(stripe, palette.highlight)
                     : hovered ? Colors.blend(stripe, palette.highlight, 0.10) : stripe
                 onClicked: view.groupClicked(modelData.id)
-                Keys.onMenuPressed: view.groupMenu(modelData.id)
-                Keys.onDeletePressed: event => {
-                    if (!event.isAutoRepeat && event.modifiers === Qt.NoModifier && modelData.managed_by)
-                        view.removeGroupSubscription(modelData.id)
-                }
+                Keys.onMenuPressed: view.groupMenu(view.groupTargets(modelData.id))
                 ToolTip.visible: hovered && groupLabel.truncated
                 ToolTip.text: text
                 Accessible.name: profileCount.visible
@@ -366,16 +413,21 @@ Item {
                 background: Rectangle { color: groupItem.surface }
                 PressTapHandler {
                     acceptedButtons: Qt.RightButton
-                    onActivated: view.groupMenu(groupItem.modelData.id)
+                    onActivated: {
+                        groupItem.forceActiveFocus(Qt.MouseFocusReason)
+                        view.groupMenu(view.groupTargets(groupItem.modelData.id))
+                    }
                 }
                 GroupPointer { group: groupItem.modelData.id; focusTarget: groupItem }
             }
 
             PressTapHandler {
-                acceptedButtons: Qt.RightButton
+                acceptedButtons: Qt.LeftButton | Qt.RightButton
                 onActivated: function(position) {
-                    if (sidebar.indexAt(position.x, position.y + sidebar.contentY) < 0)
-                        view.groupMenu("")
+                    if (sidebar.indexAt(position.x, position.y + sidebar.contentY) >= 0) return
+                    view.focusSidebar()
+                    if (point.pressedButtons & Qt.RightButton) view.groupMenu([])
+                    else view.clearGroupSelection()
                 }
             }
 
@@ -679,7 +731,7 @@ Item {
                     PressTapHandler {
                         acceptedButtons: Qt.RightButton
                         onActivated: function() {
-                            if (row.groupHeader) view.groupMenu(row.groupId)
+                            if (row.groupHeader) view.groupMenu(view.groupTargets(row.groupId))
                             else view.contextProfile(row.profileId, row.groupId)
                         }
                     }
