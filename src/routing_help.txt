@@ -5,7 +5,7 @@ Use keyword:TEXT for a case-insensitive hostname substring, domain:NAME for an e
 ip: matches a destination IPv4 or IPv6 address or CIDR range without triggering DNS resolution.
 srs:URL inserts portable destination rules from a binary sing-box ruleset at that line. Use its HTTP(S) URL.
 Sections may repeat. The first matching rule wins. Unmatched destinations use the default.
-Blank lines are allowed. A default alone is a complete profile.
+Blank lines and full-line comments starting with # are allowed. A default alone is a complete profile.
 
 Example:
 default direct

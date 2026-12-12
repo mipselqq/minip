@@ -2,8 +2,10 @@ import QtQuick
 import QtQuick.Controls
 import QtQuick.Layouts
 
-ConfirmDialog {
+DialogWindow {
     id: editor
+    width: 1360
+    height: 880
     title: qsTr("Routing Profiles")
     primaryButton: builtin ? applyButton : saveButton
     confirmOnEnter: !draft.activeFocus || draft.readOnly
@@ -17,8 +19,6 @@ ConfirmDialog {
     property string inspectedText: ""
     property var rulesets: []
     property int hoveredLine: 0
-    property int previewLine: 0
-    property point previewAnchor
     readonly property var draftLines: draft.text.split("\n")
     readonly property var draftLinks: {
         const links = []
@@ -32,17 +32,31 @@ ConfirmDialog {
         return links
     }
     readonly property bool hasRulesets: draftLinks.length !== 0
-    readonly property var previewEntry: rulesets.find(entry => entry.line === previewLine) || null
+    readonly property var previewEntry: rulesets.find(entry => entry.line === hoveredLine) || null
     property bool applyAfterSave: false
     property string feedback: ""
     readonly property bool builtin: (backend.catalog.routes || []).some(route => route.id === routeId)
     readonly property bool busy: requestId !== 0 || deleteOperation !== 0
     readonly property string saveRouteId: routeId === desktop.appliedPolicy ? "" : routeId
     readonly property string profileName: routeName.text.trim()
-    readonly property bool duplicateName: profileName !== "" && choices.some(item =>
-        item.id && item.id !== saveRouteId && item.name.trim().toLowerCase() === profileName.toLowerCase())
+    readonly property bool duplicateName: profileName !== "" && nameTaken(profileName)
     readonly property bool canSave: backend.ready && !busy && (builtin || (profileName !== "" && !duplicateName))
     readonly property var choices: [{id: "", name: qsTr("New profile")}].concat(desktop.policies)
+
+    function nameTaken(name) {
+        const key = name.trim().toLowerCase()
+        return choices.some(item => item.id && item.id !== saveRouteId && item.name.trim().toLowerCase() === key)
+    }
+
+    function suggestEmbeddedName() {
+        // Applied policies must be saved as a copy. Respect an explicit new name.
+        const original = choices.find(item => item.id === routeId)
+        if (profileName && (saveRouteId || profileName !== original?.name.trim())) return
+        const base = profileName ? qsTr("%1 (embedded)").arg(profileName) : qsTr("Embedded rules")
+        let name = base
+        for (let n = 2; nameTaken(name); ++n) name = base + " " + n
+        routeName.text = name
+    }
 
     function edit() {
         let index = choices.findIndex(item => item.id === desktop.appliedPolicy)
@@ -53,7 +67,7 @@ ConfirmDialog {
     function choose(index) {
         const profile = choices[index]
         if (!profile) return
-        closePreview()
+        hoveredLine = 0
         routeId = profile.id
         routeName.text = routeId ? profile.name : ""
         draft.text = profile.text ?? backend.catalog.new_route_text ?? ""
@@ -89,15 +103,8 @@ ConfirmDialog {
         feedback = qsTr("Routing profile deleted")
     }
 
-    function closePreview() {
-        hoverDelay.stop()
-        leaveDelay.stop()
-        hoveredLine = 0
-        preview.close()
-    }
-
     function hoverRuleset(point) {
-        if (!hasRulesets || previewHover.hovered) return
+        if (!hasRulesets) return
         const offset = draft.positionAt(point.x, point.y)
         const caret = draft.positionToRectangle(offset)
         const overText = point.y >= caret.y && point.y <= caret.y + caret.height
@@ -105,24 +112,22 @@ ConfirmDialog {
         const link = overText ? draftLinks.find(entry => offset >= entry.start && offset <= entry.end) : null
         const target = link?.line || 0
         if (!target) {
-            leaveRuleset()
+            if (hoveredLine) leaveDelay.restart()
             return
         }
         leaveDelay.stop()
         if (target === hoveredLine) return
+        if (!hoveredLine) {
+            const fieldTop = rulesScroll.mapToGlobal(0, 0).y
+            desktop.positionPreview(preview, Math.round(fieldTop - preview.fieldOffset))
+        }
         hoveredLine = target
-        previewAnchor = draft.mapToItem(preview.parent, point.x, caret.y + caret.height)
-        hoverDelay.restart()
-    }
-
-    function leaveRuleset() {
-        hoveredLine = 0
-        hoverDelay.stop()
-        if (preview.visible && !previewHover.hovered && !leaveDelay.running) leaveDelay.start()
+        if (!inspectRequest && (!rulesets.length || inspectedText !== draft.text)) inspect()
     }
 
     function inspect() {
-        if (!visible || !preview.visible || !backend.ready || !hasRulesets) return
+        if (!visible || !hoveredLine || !backend.ready) return
+        inspectDelay.stop()
         inspectedText = draft.text
         inspectRequest = backend.request("inspect_rulesets", {route: routeId || null, text: inspectedText})
     }
@@ -136,11 +141,18 @@ ConfirmDialog {
         if (!entry || draft.readOnly || inspectedText !== draft.text || entry.rules === null) return
         const lines = draftLines
         const index = entry.line - 1
-        const start = lines.slice(0, index).reduce((offset, text) => offset + text.length + 1, 0)
+        const link = draftLinks.find(item => item.line === entry.line)
+        if (!link) return
         const indentation = lines[index].match(/^\s*/)[0]
-        draft.remove(start, start + lines[index].length)
-        if (entry.rules.length)
-            draft.insert(start, entry.rules.split("\n").map(line => indentation + line).join("\n"))
+        const block = [indentation + "# " + lines[index].trim()]
+        if (lines[index - 1]?.trim()) block.unshift("")
+        if (entry.rules.length) {
+            for (const rule of entry.rules.split("\n")) block.push(indentation + rule)
+        }
+        if (lines[index + 1]?.trim()) block.push("")
+        draft.remove(link.start, link.end)
+        draft.insert(link.start, block.join("\n"))
+        suggestEmbeddedName()
     }
 
     function acceptsReply(id) {
@@ -223,28 +235,21 @@ ConfirmDialog {
         }
     }
 
-    onClosed: {
-        closePreview()
+    onVisibleChanged: if (!visible) {
+        hoveredLine = 0
         deleteConfirmation.close()
         inspectRequest = 0
         rulesets = []
     }
 
-    Timer {
-        id: hoverDelay
-        interval: 240
-        onTriggered: {
-            if (!editor.hoveredLine || previewHover.hovered) return
-            editor.previewLine = editor.hoveredLine
-            preview.open()
-            if (!editor.rulesets.length || editor.inspectedText !== draft.text) editor.inspect()
-        }
-    }
+    onActiveChanged: if (!active) hoveredLine = 0
 
+    // Only dismissal is delayed. Keep the same native window and text item
+    // alive across gaps between links and while entering the popup.
     Timer {
         id: leaveDelay
-        interval: 260
-        onTriggered: preview.close()
+        interval: 240
+        onTriggered: if (!previewHover.hovered) editor.hoveredLine = 0
     }
 
     Timer {
@@ -260,12 +265,14 @@ ConfirmDialog {
                 && editor.visible) {
                 editor.inspectedText = ""
                 editor.inspectRequest = 0
-                if (preview.visible) inspectDelay.restart()
+                if (editor.hoveredLine) inspectDelay.restart()
             }
         }
     }
 
-    contentItem: ColumnLayout {
+    ColumnLayout {
+        anchors.fill: parent
+        anchors.margins: 12
         spacing: 7
 
         RowLayout {
@@ -305,13 +312,14 @@ ConfirmDialog {
             wrapMode: Text.Wrap
         }
         Label {
-            text: qsTr("In [proxy] or [direct], use one rule per line, such as keyword:youtube.com, suffix:youtube.com or srs:URL. Hover over a ruleset link to preview it.")
+            text: qsTr("In [proxy] or [direct], use one rule per line, such as keyword:youtube.com, suffix:youtube.com or srs:URL. Hover over a link to view its rules.")
             textFormat: Text.PlainText
             Layout.fillWidth: true
             wrapMode: Text.Wrap
         }
         ScrollView {
             id: rulesScroll
+            objectName: "routingRulesScroll"
             Layout.fillWidth: true
             Layout.fillHeight: true
             contentWidth: availableWidth
@@ -323,21 +331,24 @@ ConfirmDialog {
                 readOnly: editor.builtin || editor.busy
                 wrapMode: TextEdit.WrapAnywhere
                 Accessible.name: qsTr("Routing rules")
+                onPressed: editor.hoveredLine = 0
                 onTextChanged: {
-                    editor.closePreview()
+                    editor.hoveredLine = 0
                     editor.inspectRequest = 0
                     editor.rulesets = []
                 }
                 HoverHandler {
                     onPointChanged: if (hovered) editor.hoverRuleset(point.position)
-                    onHoveredChanged: if (hovered) editor.hoverRuleset(point.position)
-                                     else editor.leaveRuleset()
+                    onHoveredChanged: {
+                        if (hovered) editor.hoverRuleset(point.position)
+                        else if (editor.hoveredLine) leaveDelay.restart()
+                    }
                 }
             }
         }
         Connections {
             target: rulesScroll.contentItem
-            function onContentYChanged() { editor.closePreview() }
+            function onContentYChanged() { editor.hoveredLine = 0 }
         }
         RowLayout {
             visible: editor.hasRulesets || editor.refreshOperation !== 0
@@ -366,70 +377,67 @@ ConfirmDialog {
         }
     }
 
-    Popup {
+    Window {
         id: preview
         objectName: "routingRulesetPreview"
-        parent: Overlay.overlay
-        z: editor.z + 1
-        margins: 8
-        modal: false
-        focus: false
-        closePolicy: Popup.CloseOnPressOutside
-        readonly property real expandedHeight: Math.min(315, parent ? parent.height - 16 : 315)
-        width: Math.min(540, parent ? parent.width - 16 : 540)
-        height: editor.previewEntry?.rules ? expandedHeight : Math.min(100, expandedHeight)
-        x: Math.max(margins, Math.min(editor.previewAnchor.x + 8, (parent?.width ?? width) - width - margins))
-        y: editor.previewAnchor.y + expandedHeight + 4 <= (parent?.height ?? height) - margins
-           ? editor.previewAnchor.y + 4 : Math.max(margins, editor.previewAnchor.y - height - 24)
-        onClosed: {
-            editor.previewLine = 0
-            editor.hoveredLine = 0
-        }
+        transientParent: editor
+        flags: Qt.ToolTip | Qt.FramelessWindowHint | Qt.WindowDoesNotAcceptFocus
+        visible: editor.visible && editor.hoveredLine !== 0
+        color: editor.palette.window
+        readonly property real fieldOffset: previewFrame.topPadding + previewHeader.implicitHeight + previewLayout.spacing
 
-        contentItem: ColumnLayout {
+        Frame {
+            id: previewFrame
+            anchors.fill: parent
             HoverHandler {
                 id: previewHover
                 onHoveredChanged: {
-                    if (hovered) {
-                        hoverDelay.stop()
-                        leaveDelay.stop()
-                    } else {
-                        editor.leaveRuleset()
+                    if (hovered) leaveDelay.stop()
+                    else if (editor.hoveredLine) leaveDelay.restart()
+                }
+            }
+
+            contentItem: ColumnLayout {
+                id: previewLayout
+                RowLayout {
+                    id: previewHeader
+                    Layout.fillWidth: true
+                    Label {
+                        Layout.fillWidth: true
+                        text: editor.draftLines[editor.hoveredLine - 1]?.trim() || ""
+                        elide: Text.ElideMiddle
+                        textFormat: Text.PlainText
+                    }
+                    Button {
+                        objectName: "embedRuleset"
+                        text: qsTr("Embed")
+                        enabled: !draft.readOnly && editor.previewEntry !== null
+                                 && editor.previewEntry.rules !== null && editor.inspectedText === draft.text
+                        onClicked: editor.embed(editor.previewEntry)
                     }
                 }
-            }
-            RowLayout {
-                Layout.fillWidth: true
-                Label {
+                ScrollView {
+                    objectName: "resolvedRulesScroll"
                     Layout.fillWidth: true
-                    text: editor.draftLines[editor.previewLine - 1]?.trim() || ""
-                    elide: Text.ElideMiddle
-                    textFormat: Text.PlainText
-                }
-                Button {
-                    objectName: "embedRuleset"
-                    text: qsTr("Embed")
-                    enabled: !draft.readOnly && editor.previewEntry !== null
-                             && editor.previewEntry.rules !== null && editor.inspectedText === draft.text
-                    onClicked: editor.embed(editor.previewEntry)
-                }
-            }
-            ScrollView {
-                Layout.fillWidth: true
-                Layout.fillHeight: true
-                contentWidth: availableWidth
-                clip: true
-                TextArea {
-                    objectName: "resolvedRules"
-                    text: editor.previewEntry === null ? (editor.inspectRequest ? qsTr("Loading ruleset preview…")
-                        : qsTr("Ruleset preview unavailable."))
-                        : editor.previewEntry.rules === null ? qsTr("Use Refresh Rulesets to load this link.")
-                        : editor.previewEntry.rules || qsTr("This ruleset contains no rules.")
-                    readOnly: true
-                    selectByMouse: true
-                    font.family: "monospace"
-                    textFormat: TextEdit.PlainText
-                    wrapMode: TextEdit.WrapAnywhere
+                    Layout.fillHeight: true
+                    contentWidth: availableWidth
+                    clip: true
+                    TextArea {
+                        objectName: "resolvedRules"
+                        Accessible.name: qsTr("Ruleset preview")
+                        text: {
+                            if (!editor.hoveredLine) return ""
+                            if (!editor.previewEntry)
+                                return editor.inspectRequest ? qsTr("Loading ruleset preview…") : qsTr("Ruleset preview unavailable.")
+                            if (editor.previewEntry.rules === null) return qsTr("Use Refresh Rulesets to load this link.")
+                            return editor.previewEntry.rules || qsTr("This ruleset contains no rules.")
+                        }
+                        readOnly: true
+                        selectByMouse: true
+                        font.family: "monospace"
+                        textFormat: TextEdit.PlainText
+                        wrapMode: TextEdit.WrapAnywhere
+                    }
                 }
             }
         }
@@ -481,7 +489,7 @@ ConfirmDialog {
                 if (editor.deleteOperation) {
                     backend.request("cancel", {operation: editor.deleteOperation})
                 } else {
-                    editor.closePreview()
+                    editor.hoveredLine = 0
                     deleteConfirmation.savedName = editor.choices.find(item => item.id === editor.routeId)?.name
                         || editor.profileName
                     deleteConfirmation.open()

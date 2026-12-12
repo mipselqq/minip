@@ -221,7 +221,7 @@ impl Document {
                 message,
             };
             let line = line.trim();
-            if line.is_empty() {
+            if line.is_empty() || line.starts_with('#') {
                 continue;
             }
             if fallback.is_none() {

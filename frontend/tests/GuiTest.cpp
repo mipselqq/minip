@@ -54,6 +54,7 @@ private slots:
     void connectionTests();
     void subscriptionRemoval();
     void dialogConfirmation();
+    void routingEditor();
     void liveRanks_data();
     void liveRanks();
     void benchmark();
@@ -398,18 +399,22 @@ void GuiTest::dialogConfirmation()
     QTRY_VERIFY(!evaluate(window, "clipboardDialog.visible").toBool());
     QTRY_COMPARE(backend.state().value("groups").toList().size(), 3);
 
-    auto *advanced = window->findChild<QObject *>("advanced");
-    QVERIFY(advanced);
+    QVERIFY(!window->findChild<QQuickWindow *>("advanced"));
     const int initialWidth = window->width();
     window->setWidth(window->minimumWidth());
     evaluate(window, "editSettings()");
-    QTRY_VERIFY(advanced->property("opened").toBool());
+    auto *advanced = window->findChild<QQuickWindow *>("advanced");
+    QVERIFY(advanced);
+    QTRY_COMPARE(QGuiApplication::focusWindow(), advanced);
+    QCOMPARE(advanced->transientParent(), window);
+    QCOMPARE(advanced->modality(), Qt::WindowModal);
+    QVERIFY(advanced->screen()->availableGeometry().contains(advanced->geometry()));
     auto *preferredCore = advanced->findChild<QQuickItem *>("preferredCore");
     QVERIFY(preferredCore);
     const auto midpoint = [](QQuickItem *item) {
         return item->mapToScene(QPointF(item->width() / 2, item->height() / 2)).toPoint();
     };
-    QTest::mouseClick(window, Qt::LeftButton, Qt::NoModifier, midpoint(preferredCore));
+    QTest::mouseClick(advanced, Qt::LeftButton, Qt::NoModifier, midpoint(preferredCore));
     QTRY_VERIFY(evaluate(preferredCore, "popup.opened").toBool());
     QTRY_COMPARE(advanced->property("happAgent").toString(), "Happ/mock-preview");
     const QStringList expectedTips = {"Choose for XHTTP", "Choose for Hysteria 2", "Choose for Snell"};
@@ -422,6 +427,7 @@ void GuiTest::dialogConfirmation()
         QTRY_VERIFY((option = qvariant_cast<QQuickItem *>(evaluate(preferredCore, item))));
         auto *tip = option->findChild<QObject *>("coreOptionTip");
         QVERIFY(tip);
+        QTRY_VERIFY(option->isVisible() && option->window() && option->window()->isExposed());
         QTest::mouseMove(option->window(), midpoint(option));
         QTRY_VERIFY(tip->property("opened").toBool());
         QVERIFY(tip->property("text").toString().startsWith(expectedTips.at(index)));
@@ -440,7 +446,7 @@ void GuiTest::dialogConfirmation()
     const auto optionPoint = midpoint(singBox);
     QTest::mousePress(popupWindow, Qt::LeftButton, Qt::NoModifier, optionPoint);
     QCOMPARE(preferredCore->property("currentValue").toString(), "sing_box");
-    QTest::mouseRelease(popupWindow ? popupWindow.data() : window, Qt::LeftButton, Qt::NoModifier, optionPoint);
+    QTest::mouseRelease(popupWindow ? popupWindow.data() : advanced, Qt::LeftButton, Qt::NoModifier, optionPoint);
     QTRY_COMPARE(preferredCore->property("currentValue").toString(), "sing_box");
     QTRY_VERIFY(!evaluate(preferredCore, "popup.visible").toBool());
     auto *automatic = advanced->findChild<QObject *>("autoRefreshRulesets");
@@ -456,8 +462,9 @@ void GuiTest::dialogConfirmation()
     QVERIFY(QMetaObject::invokeMethod(interval, "valueModified"));
     automatic->setProperty("checked", true);
     QVERIFY(QMetaObject::invokeMethod(automatic, "toggled"));
-    QTest::keyClick(window, Qt::Key_Return);
-    QTRY_VERIFY(!advanced->property("visible").toBool());
+    QTest::keyClick(advanced, Qt::Key_Return);
+    QTRY_VERIFY(!advanced->isVisible());
+    QTRY_COMPARE(QGuiApplication::focusWindow(), window);
     window->setWidth(initialWidth);
     QTRY_COMPARE(backend.state().value("settings").toMap().value("preferred_core").toString(), "sing_box");
     QVERIFY(backend.state().value("settings").toMap().value("auto_refresh_rulesets").toBool());
@@ -468,17 +475,61 @@ void GuiTest::dialogConfirmation()
     QTest::keyClick(window, Qt::Key_Enter, Qt::KeypadModifier);
     QTRY_VERIFY(profiles.grouped());
 
-    auto *editor = window->findChild<QObject *>("routingEditor");
+    backend.shutdown(false);
+    QTRY_VERIFY(!backend.ready());
+}
+
+void GuiTest::routingEditor()
+{
+    Backend backend;
+    Desktop desktop(backend);
+    ProfileTable profiles(backend);
+    QQmlApplicationEngine engine;
+    engine.addImageProvider("status", new StatusIcon);
+    engine.rootContext()->setContextProperty("backend", &backend);
+    engine.rootContext()->setContextProperty("desktop", &desktop);
+    engine.rootContext()->setContextProperty("profileTable", &profiles);
+    engine.rootContext()->setContextProperty("startInTray", false);
+    engine.load(QUrl::fromLocalFile(QStringLiteral(APP_DIR "/Main.qml")));
+    auto *window = qobject_cast<QQuickWindow *>(engine.rootObjects().value(0));
+    QVERIFY(window);
+    backend.start();
+    QTRY_VERIFY(profiles.rowCount() > 0);
+    QVERIFY(QTest::qWaitForWindowActive(window));
+
+    QVERIFY(!window->findChild<QQuickWindow *>("routingEditor"));
+    backend.request("apply_routing", {{"route", "custom"}});
+    QTRY_COMPARE(desktop.appliedPolicy(), "custom");
+    evaluate(window, "editRouting()");
+    auto *editor = window->findChild<QQuickWindow *>("routingEditor");
     auto *rules = editor ? editor->findChild<QQuickItem *>("routingRules") : nullptr;
     QVERIFY(rules);
-    evaluate(editor, "edit(); choose(0)");
-    QTRY_VERIFY(editor->property("opened").toBool());
+    QCOMPARE(editor->property("routeId").toString(), "custom");
+    QTRY_COMPARE(QGuiApplication::focusWindow(), editor);
+    QCOMPARE(editor->transientParent(), window);
+    QCOMPARE(editor->modality(), Qt::WindowModal);
+    QCOMPARE(rules->window(), editor);
+    const auto screen = editor->screen()->availableGeometry();
+    QVERIFY(screen.contains(editor->geometry()));
+    QVERIFY(editor->width() >= qMin(1100, screen.width() - 48));
+    QVERIFY(editor->height() >= qMin(800, screen.height() - 80));
     rules->setProperty("text", "default direct");
     rules->setProperty("cursorPosition", 14);
     rules->forceActiveFocus();
-    QTest::keyClick(window, Qt::Key_Return);
+    QTRY_COMPARE(editor->activeFocusItem(), rules);
+    QTest::keyClick(editor, Qt::Key_Return);
     QCOMPARE(rules->property("text").toString(), "default direct\n");
-    QVERIFY(editor->property("opened").toBool());
+    QVERIFY(editor->isVisible());
+    auto *popup = editor->findChild<QQuickWindow *>("routingRulesetPreview");
+    QVERIFY(popup && !popup->isVisible());
+    QCOMPARE(popup->transientParent(), editor);
+    QVERIFY(popup->flags().testFlag(Qt::WindowDoesNotAcceptFocus));
+    auto *preview = popup->findChild<QQuickItem *>("resolvedRules");
+    auto *embed = popup->findChild<QQuickItem *>("embedRuleset");
+    QVERIFY(preview && preview->property("readOnly").toBool() && embed);
+    QCOMPARE(preview->window(), popup);
+    QTRY_VERIFY(rules->width() > editor->width() - 80);
+    const auto fullWidth = rules->width();
     const QString draft = "default direct\n[proxy]\nsrs:https://example.invalid/first.srs\n  srs:https://example.invalid/"
         + QString(110, 'a') + "/rules.srs\nkeyword:later\n";
     rules->setProperty("text", draft);
@@ -486,38 +537,119 @@ void GuiTest::dialogConfirmation()
     QVERIFY(copyHelp && QMetaObject::invokeMethod(copyHelp, "clicked"));
     QCOMPARE(backend.clipboard(), "Guide from backend\nCurrent configuration:\n" + draft);
     QCOMPARE(rules->property("text").toString(), draft);
-    auto *refresh = editor->findChild<QObject *>("refreshRulesets");
-    auto *popup = editor->findChild<QObject *>("routingRulesetPreview");
-    QVERIFY(refresh && popup);
+    auto *refresh = editor->findChild<QQuickItem *>("refreshRulesets");
+    QVERIFY(refresh && refresh->isVisible());
     const auto link = evaluate(rules, "positionToRectangle(text.indexOf('rules.srs') + 3)").toRectF();
-    QTest::mouseMove(window, rules->mapToScene(link.center()).toPoint());
-    QTRY_VERIFY(popup->property("opened").toBool());
-    QTRY_VERIFY(evaluate(editor, "previewLine === 4 && rulesets.length === 2 && rulesets[1].rules === null").toBool());
-    QTest::mouseMove(window, QPoint(2, 2));
-    QTRY_VERIFY(!popup->property("visible").toBool());
+    QTest::mouseMove(editor, rules->mapToScene(link.center()).toPoint());
+    QTRY_VERIFY(evaluate(editor, "hoveredLine === 4 && rulesets.length === 2 && rulesets[1].rules === null").toBool());
+    QTRY_VERIFY(popup->isExposed());
+    QCOMPARE(QGuiApplication::focusWindow(), editor);
+    // Wayland reports parent-relative popup positions, including negative offsets.
+    if (!QGuiApplication::platformName().startsWith("wayland"))
+        QVERIFY(screen.contains(popup->geometry()));
+    auto *configField = editor->findChild<QQuickItem *>("routingRulesScroll");
+    auto *previewField = popup->findChild<QQuickItem *>("resolvedRulesScroll");
+    QVERIFY(configField && previewField);
+    const auto aligned = [&] {
+        return popup->x() <= editor->x()
+            && qAbs(configField->mapToGlobal(QPointF()).y() - previewField->mapToGlobal(QPointF()).y()) <= 1;
+    };
+    QTRY_VERIFY(aligned());
+    QCOMPARE(rules->width(), fullWidth);
+    const auto previewSize = popup->size();
+    if (screen.height() >= 900)
+        QCOMPARE(previewSize.height(), 630);
+    else
+        QVERIFY(previewSize.height() > 420 && previewSize.height() <= 630);
+    QVERIFY(!embed->isEnabled());
+    QTest::mouseMove(editor, QPoint(2, 2));
+    QTRY_VERIFY(!popup->isVisible());
     QVERIFY(QMetaObject::invokeMethod(refresh, "clicked"));
     QTRY_COMPARE(editor->property("feedback").toString(), "Rulesets refreshed");
-    QTest::mouseMove(window, rules->mapToScene(link.center()).toPoint());
-    QTRY_VERIFY(popup->property("opened").toBool());
+    QTest::mouseMove(editor, rules->mapToScene(link.center()).toPoint());
     QTRY_VERIFY(evaluate(editor, "previewEntry?.rules?.startsWith('suffix:youtube.com')").toBool());
     QCOMPARE(rules->property("text").toString(), draft);
-    auto *preview = popup->findChild<QObject *>("resolvedRules");
-    auto *embed = popup->findChild<QQuickItem *>("embedRuleset");
-    QVERIFY(preview && preview->property("readOnly").toBool());
-    QVERIFY(embed && embed->isEnabled());
-    QTest::mouseMove(window, midpoint(embed));
-    QTest::qWait(300);
-    QVERIFY(popup->property("opened").toBool());
-    QTest::mouseClick(window, Qt::LeftButton, Qt::NoModifier, midpoint(embed));
-    QCOMPARE(rules->property("text").toString(),
-             "default direct\n[proxy]\nsrs:https://example.invalid/first.srs\n  suffix:youtube.com\n  ip:192.0.2.0/24\nkeyword:later\n");
-    QTRY_VERIFY(!popup->property("visible").toBool());
-
+    QCOMPARE(popup->size(), previewSize);
+    QVERIFY(embed->isVisible() && embed->isEnabled());
+    QTRY_VERIFY(popup->isExposed());
+    // Catch even a single hide or empty text change while crossing a gap.
+    QSignalSpy visibility(popup, &QWindow::visibleChanged);
+    QSignalSpy textChanges(preview, SIGNAL(textChanged()));
+    QVERIFY(textChanges.isValid());
+    const auto position = popup->position();
+    const auto first = evaluate(rules, "positionToRectangle(text.indexOf('first.srs'))").toRectF();
+    const auto second = evaluate(rules, "positionToRectangle(text.lastIndexOf('srs:') + 1)").toRectF();
+    QTest::mouseMove(editor, rules->mapToScene(QPointF(rules->width() - 20, first.center().y())).toPoint());
+    QTest::qWait(50);
+    QCOMPARE(preview->property("text").toString(), "suffix:youtube.com\nip:192.0.2.0/24");
+    QTest::mouseMove(editor, rules->mapToScene(first.center()).toPoint());
+    QTRY_COMPARE(editor->property("hoveredLine").toInt(), 3);
+    QCOMPARE(preview->property("text").toString(), "domain:first.invalid");
+    QTest::mouseMove(editor, rules->mapToScene(second.center()).toPoint());
+    QTRY_COMPARE(editor->property("hoveredLine").toInt(), 4);
+    QCOMPARE(preview->property("text").toString(), "suffix:youtube.com\nip:192.0.2.0/24");
+    QCOMPARE(popup->size(), previewSize);
+    QCOMPARE(popup->position(), position);
+    QVERIFY(aligned());
+    QCOMPARE(visibility.count(), 0);
+    QCOMPARE(textChanges.count(), 2);
+    const auto plain = evaluate(rules, "positionToRectangle(text.indexOf('keyword:later'))").toRectF();
+    QTest::mouseMove(editor, rules->mapToScene(plain.center()).toPoint());
+    QTRY_VERIFY(!popup->isVisible());
+    QTest::mouseMove(editor, rules->mapToScene(second.center()).toPoint());
+    QTRY_COMPARE(editor->property("hoveredLine").toInt(), 4);
+    QTRY_VERIFY(popup->isExposed());
+    QTRY_VERIFY(aligned());
+    QTest::mouseMove(editor, QPoint(2, 2));
+    const auto embedPoint = embed->mapToScene(embed->boundingRect().center()).toPoint();
+    QTest::mouseMove(popup, embedPoint);
+    QTest::qWait(350);
+    QVERIFY(popup->isVisible() && embed->isEnabled());
+    QCOMPARE(preview->property("text").toString(), "suffix:youtube.com\nip:192.0.2.0/24");
+    QTest::mouseClick(popup, Qt::LeftButton, Qt::NoModifier, embedPoint);
+    QTRY_VERIFY(!popup->isVisible());
     auto *name = editor->findChild<QObject *>("routingProfileName");
-    auto *save = editor->findChild<QObject *>("saveRouting");
+    auto *save = editor->findChild<QQuickItem *>("saveRouting");
+    auto *apply = editor->findChild<QQuickItem *>("saveApplyRouting");
     auto *remove = editor->findChild<QObject *>("deleteRouting");
     auto *confirm = editor->findChild<QObject *>("deleteRoutingConfirmation");
-    QVERIFY(name && save && remove && confirm);
+    QVERIFY(name && save && apply && remove && confirm);
+    QVERIFY(save->isEnabled() && apply->isEnabled());
+    const auto copyName = name->property("text").toString();
+    QVERIFY(!copyName.isEmpty() && copyName != "Custom route");
+    const auto expected = "default direct\n[proxy]\nsrs:https://example.invalid/first.srs\n\n  # "
+        + draft.section('\n', 3, 3).trimmed() + "\n  suffix:youtube.com\n  ip:192.0.2.0/24\n\nkeyword:later\n";
+    QCOMPARE(rules->property("text").toString(), expected);
+    QVERIFY(QMetaObject::invokeMethod(save, "clicked"));
+    QTRY_COMPARE(backend.state().value("rules").toList().size(), 2);
+    const auto saved = backend.state().value("rules").toList();
+    QCOMPARE(saved.first().toMap().value("text").toString(), "default direct\n");
+    QCOMPARE(saved.last().toMap().value("text").toString(), expected);
+    QCOMPARE(saved.last().toMap().value("name").toString(), copyName);
+    QCOMPARE(desktop.appliedPolicy(), "custom");
+    // Embed the remaining adjacent link into the saved copy. Reuse the
+    // separator, keep its name and apply only on explicit confirmation.
+    const auto copyId = saved.last().toMap().value("id").toString();
+    QTRY_COMPARE(editor->property("routeId").toString(), copyId);
+    QTest::mouseMove(editor, rules->mapToScene(first.center()).toPoint());
+    QTRY_VERIFY(popup->isExposed() && embed->isEnabled());
+    QCOMPARE(preview->property("text").toString(), "domain:first.invalid");
+    QVERIFY(QMetaObject::invokeMethod(embed, "clicked"));
+    auto detached = expected;
+    detached.replace("\nsrs:https://example.invalid/first.srs",
+                     "\n\n# srs:https://example.invalid/first.srs\ndomain:first.invalid");
+    QCOMPARE(rules->property("text").toString(), detached);
+    QCOMPARE(name->property("text").toString(), copyName);
+    QVERIFY(!refresh->isVisible());
+    QVERIFY(apply->isEnabled() && QMetaObject::invokeMethod(apply, "clicked"));
+    QTRY_COMPARE(desktop.appliedPolicy(), copyId);
+    QTRY_VERIFY(!editor->isVisible());
+    QTRY_COMPARE(backend.state().value("rules").toList().last().toMap().value("text").toString(), detached);
+    evaluate(editor, "edit(); choose(0)");
+    QTRY_COMPARE(QGuiApplication::focusWindow(), editor);
+    backend.request("remove_routing", {{"route", copyId}});
+    backend.request("apply_routing", {{"route", "proxy_all"}});
+    QTRY_COMPARE(desktop.appliedPolicy(), "proxy_all");
     name->setProperty("text", "  CUSTOM route ");
     QTRY_VERIFY(!save->property("enabled").toBool());
     QVERIFY(!remove->property("visible").toBool());
@@ -528,17 +660,23 @@ void GuiTest::dialogConfirmation()
     QTRY_VERIFY(remove->property("visible").toBool());
     QVERIFY(QMetaObject::invokeMethod(remove, "clicked"));
     QTRY_VERIFY(confirm->property("opened").toBool());
-    QTest::keyClick(window, Qt::Key_Escape);
+    QTest::keyClick(editor, Qt::Key_Escape);
     QTRY_VERIFY(!confirm->property("visible").toBool());
+    QVERIFY(editor->isVisible());
     QCOMPARE(editor->property("routeId").toString(), "custom");
     QVERIFY(QMetaObject::invokeMethod(remove, "clicked"));
     QTRY_VERIFY(confirm->property("opened").toBool());
     auto *confirmButton = confirm->findChild<QObject *>("confirmDeleteRouting");
     QVERIFY(confirmButton && QMetaObject::invokeMethod(confirmButton, "clicked"));
+    QTRY_VERIFY(!confirm->property("visible").toBool());
     QTRY_VERIFY(backend.state().value("rules").toList().isEmpty());
     QTRY_COMPARE(editor->property("routeId").toString(), QString());
     name->setProperty("text", "Custom route");
     QTRY_VERIFY(save->property("enabled").toBool());
+
+    QTest::keyClick(editor, Qt::Key_Escape);
+    QTRY_VERIFY(!editor->isVisible());
+    QTRY_COMPARE(QGuiApplication::focusWindow(), window);
 
     backend.shutdown(false);
     QTRY_VERIFY(!backend.ready());
@@ -633,8 +771,8 @@ void GuiTest::connectionModes()
     QCOMPARE(phase(), "active");
     evaluate(view, "hideFilters()");
 
-    evaluate(window, "advanced.edit()");
-    QTRY_VERIFY(evaluate(window, "advanced.opened").toBool());
+    evaluate(window, "editSettings()");
+    QTRY_VERIFY(evaluate(window, "advanced.visible").toBool());
     stopShortcut();
     QVERIFY(backendProcessedInput());
     QCOMPARE(phase(), "active");
@@ -712,13 +850,11 @@ void GuiTest::essentialPaths()
     auto *menu = window->findChild<QObject *>("rowMenu");
     auto *operations = window->findChild<QObject *>("operations");
     auto *confirmation = window->findChild<QObject *>("confirmation");
-    auto *advanced = window->findChild<QObject *>("advanced");
-    auto *editor = window->findChild<QObject *>("routingEditor");
     auto *drawer = window->findChild<QQuickItem *>("connectionDrawer");
     auto *connectionRows = window->findChild<QObject *>("connectionRows");
     auto *coreRows = window->findChild<QObject *>("coreLogRows");
     auto *coreLevel = window->findChild<QObject *>("coreLogLevel");
-    QVERIFY(view && table && sidebar && menu && operations && confirmation && advanced && editor);
+    QVERIFY(view && table && sidebar && menu && operations && confirmation);
     QVERIFY(drawer && connectionRows && coreRows && coreLevel);
     backend.start();
     QTRY_COMPARE(profiles.rowCount(), 2500);
@@ -1228,7 +1364,9 @@ void GuiTest::essentialPaths()
     evaluate(view, "trafficOpen = false");
 
     evaluate(window, "editSettings()");
-    QTRY_VERIFY(advanced->property("opened").toBool());
+    auto *advanced = window->findChild<QQuickWindow *>("advanced");
+    QVERIFY(advanced);
+    QTRY_VERIFY(advanced->isVisible());
     auto *settingsTabs = advanced->findChild<QObject *>("settingsTabs");
     QVERIFY(settingsTabs);
     settingsTabs->setProperty("currentIndex", 1);
@@ -1245,10 +1383,17 @@ void GuiTest::essentialPaths()
     QCOMPARE(expectation->property("currentText").toString(), "Plain IP address");
     settingsTabs->setProperty("currentIndex", 0);
     evaluate(advanced, "updateProbe(1, null); update('preferred_core', 'sing_box'); apply(draft)");
-    QTRY_VERIFY(!advanced->property("opened").toBool());
+    QTRY_VERIFY(!advanced->isVisible());
     QTRY_COMPARE(backend.state().value("settings").toMap().value("preferred_core").toString(), "sing_box");
 
-    evaluate(editor, "edit(); choose(3); save(false)");
+    evaluate(window, "editRouting()");
+    auto *editor = window->findChild<QQuickWindow *>("routingEditor");
+    QVERIFY(editor);
+    evaluate(editor, "choose(3)");
+    auto *invalidDraft = editor->findChild<QQuickItem *>("routingRules");
+    QVERIFY(invalidDraft);
+    invalidDraft->setProperty("text", "default direct\ninvalid");
+    evaluate(editor, "save(false)");
     QTRY_VERIFY(editor->property("feedback").toString().contains("Line 2"));
     evaluate(editor, "close()");
     backend.request("preview_import", {{"path", "/tmp/mock.minip"}});

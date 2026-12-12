@@ -415,7 +415,15 @@ for line in sys.stdin:
         changed("routing")
         reply(msg)
     elif cmd == "save_routing":
-        reply(msg, failure=dict(scope="operation", stage="validation", cause="invalid_input", line=2, message="Line 2: unknown directive"))
+        if msg["text"] == "default direct\ninvalid":
+            reply(msg, failure=dict(scope="operation", stage="validation", cause="invalid_input", line=2, message="Line 2: unknown directive"))
+        else:
+            assert msg["route"] != state["routing"]
+            route = msg["route"] or "new-route"
+            state["rules"] = [item for item in state["rules"] if item["id"] != route]
+            state["rules"].append(dict(id=route, name=msg["name"], text=msg["text"]))
+            changed("routing")
+            reply(msg, {"route": route})
     elif cmd == "remove_routing":
         route = msg["route"]
         assert any(item["id"] == route for item in state["rules"])
@@ -425,7 +433,7 @@ for line in sys.stdin:
         changed("routing")
         reply(msg)
     elif cmd == "inspect_rulesets":
-        rows = [dict(line=index, rules=state.get("translated_rules"))
+        rows = [dict(line=index, rules=state.get("translated_rules", {}).get(line.strip()))
                 for index, line in enumerate(msg["text"].splitlines(), 1)
                 if line.strip().startswith("srs:")]
         reply(msg, {"rulesets": rows})
@@ -434,7 +442,11 @@ for line in sys.stdin:
         operation = 998
         op(operation, "refreshing_rulesets")
         reply(msg, {"operation": operation})
-        state["translated_rules"] = "suffix:youtube.com\nip:192.0.2.0/24"
+        state["translated_rules"] = {
+            line.strip(): "domain:first.invalid" if line.endswith("/first.srs")
+            else "suffix:youtube.com\nip:192.0.2.0/24"
+            for line in msg["text"].splitlines() if line.strip().startswith("srs:")
+        }
         op(operation, "completed")
     elif cmd == "inspect_paste" and msg["text"] == "https://example.invalid/delayed":
         delayed_preview = msg

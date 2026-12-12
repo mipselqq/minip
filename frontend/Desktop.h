@@ -3,6 +3,7 @@
 #include <QHash>
 #include <QSystemTrayIcon>
 #include <QVariantList>
+#include <QWindow>
 
 class Backend;
 
@@ -30,6 +31,8 @@ public:
     QString appliedPolicy() const;
 
     Q_INVOKABLE QString explain(const QVariantMap &failure) const;
+    Q_INVOKABLE void positionDialog(QWindow *dialog) const;
+    Q_INVOKABLE void positionPreview(QWindow *popup, int top) const;
     Q_INVOKABLE void notify(const QString &title, const QString &message);
 
 signals:

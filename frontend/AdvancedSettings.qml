@@ -2,8 +2,10 @@ import QtQuick
 import QtQuick.Controls
 import QtQuick.Layouts
 
-ConfirmDialog {
+DialogWindow {
     id: dialog
+    width: 780
+    height: 660
     title: qsTr("Advanced Settings")
     primaryButton: applyButton
 
@@ -114,7 +116,9 @@ ConfirmDialog {
         verticalPadding: 0
     }
 
-    contentItem: ColumnLayout {
+    ColumnLayout {
+        anchors.fill: parent
+        anchors.margins: 12
         spacing: 8
 
         TabBar {
@@ -187,7 +191,7 @@ ConfirmDialog {
                                     y: (coreOption.height - height) / 2
                                     width: Math.min(implicitWidth, widthLimit)
                                     onAboutToShow: {
-                                        const root = dialog.parent
+                                        const root = dialog.contentItem
                                         if (root) {
                                             const start = coreOption.mapToItem(root, coreOption.width + gap, 0)
                                             widthLimit = Math.min(maximumWidth, Math.max(1, root.width - start.x - rightMargin))

@@ -6,6 +6,7 @@
 #include <QApplication>
 #include <QEvent>
 #include <QMenu>
+#include <QScreen>
 
 Desktop::Desktop(Backend &backend, QObject *parent)
     : QObject(parent), m_backend(backend), m_menu(new QMenu),
@@ -141,6 +142,42 @@ QString Desktop::appliedPolicy() const
 QString Desktop::explain(const QVariantMap &failure) const
 {
     return Backend::failureText(failure);
+}
+
+void Desktop::positionDialog(QWindow *dialog) const
+{
+    auto *parent = dialog->transientParent();
+    auto *screen = parent->screen();
+    dialog->setScreen(screen);
+    const auto area = screen->availableGeometry().adjusted(16, 40, -16, -24);
+    dialog->resize(dialog->size().boundedTo(area.size()).expandedTo(dialog->minimumSize()));
+
+    // Wayland places transient windows through the compositor.
+    if (QGuiApplication::platformName().startsWith("wayland"))
+        return;
+    QRect bounds(QPoint(), dialog->size());
+    bounds.moveCenter(parent->geometry().center());
+    dialog->setPosition(qBound(area.left(), bounds.left(), qMax(area.left(), area.right() - bounds.width() + 1)),
+                        qBound(area.top(), bounds.top(), qMax(area.top(), area.bottom() - bounds.height() + 1)));
+}
+
+void Desktop::positionPreview(QWindow *popup, int top) const
+{
+    auto *editor = popup->transientParent();
+    popup->setScreen(editor->screen());
+    const auto area = editor->screen()->availableGeometry();
+    const int width = qMin(440, area.width() / 2 - 12);
+    QPoint position(editor->x() - width, top);
+    // Keep the text fields aligned by shortening the popup on small screens.
+    // On Wayland only the space within the parent is known to be available.
+    const bool wayland = QGuiApplication::platformName().startsWith("wayland");
+    const auto bounds = wayland ? editor->geometry() : area;
+    const int height = qBound(120, bounds.bottom() - top + 1, 630);
+    if (!wayland) {
+        position.setX(qBound(area.left(), position.x(), area.right() - width + 1));
+        position.setY(qBound(area.top(), position.y(), area.bottom() - height + 1));
+    }
+    popup->setGeometry(QRect(position, QSize(width, height)));
 }
 
 void Desktop::notify(const QString &title, const QString &message)

@@ -43,6 +43,7 @@ ApplicationWindow {
     readonly property alias speedtest: profiles.speedtest
     readonly property bool foreground: visible && visibility !== Window.Minimized && visibility !== Window.Hidden
     readonly property bool canUseTableShortcut: !(Overlay.overlay && Overlay.overlay.visible) && !archive.visible
+        && !advanced?.visible && !routingEditor?.visible
         && (!activeFocusItem || activeFocusItem.cursorPosition === undefined || activeFocusItem.readOnly === true)
 
     function activate(profile) {
@@ -181,8 +182,17 @@ ApplicationWindow {
         speedtest.start(menuProfiles, withDeadlines, probeOnly)
     }
 
+    readonly property var advanced: settingsLoader.item
+    readonly property var routingEditor: routingLoader.item
+
     function editSettings() {
+        settingsLoader.active = true
         advanced.edit()
+    }
+
+    function editRouting() {
+        routingLoader.active = true
+        routingEditor.edit()
     }
 
     onClosing: function(event) {
@@ -274,7 +284,7 @@ ApplicationWindow {
             window.removalRequest = 0
             window.removingSource = ""
             clipboardDialog.unavailable(message)
-            routingEditor.unavailable()
+            routingEditor?.unavailable()
             operations.lost()
         }
         function onReply(id, command, ok, data, failure) {
@@ -323,13 +333,13 @@ ApplicationWindow {
                     }
                 }
             }
-            if (routingEditor.acceptsReply(id)) {
+            if (routingEditor?.acceptsReply(id)) {
                 routingEditor.handleReply(id, ok, data, failure)
                 if (ok && (command === "refresh_rulesets" || command === "remove_routing"))
                     operations.acknowledged(command, data)
                 return
             }
-            if (advanced.acceptsReply(id)) {
+            if (advanced?.acceptsReply(id)) {
                 advanced.handleReply(id, ok, data, failure)
                 return
             }
@@ -346,7 +356,7 @@ ApplicationWindow {
         }
         function onEventReceived(name, event) {
             if (name === "operation") {
-                routingEditor.observe(event)
+                routingEditor?.observe(event)
                 if (!speedtest.observe(event)) operations.observe(event)
             } else if (name === "scan_metrics") speedtest.update(event)
             else if (name === "diagnostic") window.problem = desktop.explain(event.failure || {})
@@ -581,7 +591,7 @@ ApplicationWindow {
                         onObjectRemoved: (index, item) => routingMenu.removeItem(item)
                     }
                     MenuSeparator {}
-                    MenuItem { text: qsTr("Edit Routing Profiles…"); onTriggered: routingEditor.edit() }
+                    MenuItem { text: qsTr("Edit Routing Profiles…"); onTriggered: window.editRouting() }
                 }
             }
             ToolbarAction {
@@ -1112,28 +1122,28 @@ ApplicationWindow {
         onClosed: window.importPreview = ({})
     }
 
-    RoutingEditor {
-        id: routingEditor
-        objectName: "routingEditor"
-        modal: true
-        anchors.centerIn: parent
-        width: Math.min(700, window.width - 32)
-        height: Math.min(700, window.height - 32)
+    Loader {
+        id: routingLoader
+        active: false
+        sourceComponent: RoutingEditor {
+            objectName: "routingEditor"
+            transientParent: window
+        }
     }
 
-    AdvancedSettings {
-        id: advanced
-        objectName: "advanced"
-        modal: true
-        anchors.centerIn: parent
-        width: Math.min(780, window.width - 32)
-        height: Math.min(660, window.height - 32)
-        currentSettings: window.settings
-        onApply: update => { advanced.requestId = window.applySettings(update) }
-        onOpenArchive: function(save) {
-            advanced.close()
-            archive.fileMode = save ? NativeDialogs.FileDialog.SaveFile : NativeDialogs.FileDialog.OpenFile
-            archive.open()
+    Loader {
+        id: settingsLoader
+        active: false
+        sourceComponent: AdvancedSettings {
+            objectName: "advanced"
+            transientParent: window
+            currentSettings: window.settings
+            onApply: update => { advanced.requestId = window.applySettings(update) }
+            onOpenArchive: function(save) {
+                advanced.close()
+                archive.fileMode = save ? NativeDialogs.FileDialog.SaveFile : NativeDialogs.FileDialog.OpenFile
+                archive.open()
+            }
         }
     }
 }

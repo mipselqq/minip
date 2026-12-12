@@ -4,7 +4,7 @@
 
 Keep the original UTF-8 document in storage and exports. Names are unique after trimming and case normalization. Direct All and Proxy All are immutable single-default policies. Deleting the selected custom policy requires successful replacement with Proxy All first.
 
-Parse one ordered policy for all adapters. Require exactly one direct or proxy default. Allow repeated sections and blank lines. Trim surrounding whitespace, validate matchers and report the offending line before applying anything. First match wins. Use the default for unmatched destinations. A failed proxy never falls back to direct.
+Parse one ordered policy for all adapters. Require exactly one direct or proxy default. Allow repeated sections, blank lines and full-line comments starting with `#`. Trim surrounding whitespace, validate matchers and report the offending line before applying anything. First match wins. Use the default for unmatched destinations. A failed proxy never falls back to direct.
 
 Match hostnames supplied by the inbound or DNS mapping. Exact, substring, suffix and regular expression semantics follow the [shared syntax guide](../src/routing_help.txt). Match IPv4 and IPv6 destinations only when known, without initiating resolution. Bare IPs match exactly. CIDRs ignore host bits.
 
@@ -18,7 +18,7 @@ The backend supplies the [guide and example](../src/routing_help.txt) through th
 
 Resolve missing `srs:` links before core startup. Use raw file endpoints for GitHub file links. Translate destination domains, suffixes, keywords, regexes, IP ranges and logical OR at the link's original position. Reject unsupported fields and combinations at that source line.
 
-Persist translated rules in the archive. Preview the active translation or local cache without fetching. Embedding replaces the link in the draft at the same position. Manual refresh uses draft links. Optional automatic refresh uses saved links on an independent schedule, hourly by default. Bind downloads to the active gateway when available, otherwise the host route. Commit changes affecting an active session only after successful application.
+Persist translated rules in the archive. Preview the active translation or local cache without fetching. Embedding replaces the link in place and preserves its source as a comment. Save edits to the applied policy as a separate profile. Manual refresh uses draft links. Optional automatic refresh uses saved links on an independent schedule, hourly by default. Bind downloads to the active gateway when available, otherwise the host route. Commit changes affecting an active session only after successful application.
 
 ## Adapter mapping
 

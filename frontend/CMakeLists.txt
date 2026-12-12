@@ -8,7 +8,7 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
 add_executable(minip main.cpp Backend.cpp Backend.h Desktop.cpp Desktop.h MinipApplication.cpp MinipApplication.h StatusIcon.cpp StatusIcon.h ProfileTable.cpp ProfileTable.h LogModel.cpp LogModel.h)
 target_link_libraries(minip PRIVATE Qt6::Network Qt6::Quick Qt6::QuickControls2 Qt6::Widgets)
-qt_add_resources(minip "ui" PREFIX "/" FILES Main.qml ProfileView.qml Operations.qml RoutingEditor.qml AdvancedSettings.qml ConfirmDialog.qml MeasurementColors.js ConnectionDrawer.qml LogView.qml PixelListView.qml PressTapHandler.qml SpeedtestPage.qml)
+qt_add_resources(minip "ui" PREFIX "/" FILES Main.qml ProfileView.qml Operations.qml RoutingEditor.qml AdvancedSettings.qml ConfirmDialog.qml ConfirmShortcut.qml DialogWindow.qml MeasurementColors.js ConnectionDrawer.qml LogView.qml PixelListView.qml PressTapHandler.qml SpeedtestPage.qml)
 install(TARGETS minip RUNTIME DESTINATION bin)
 
 option(MINIP_FRONTEND_TESTS "Build the Qt frontend regression checks" OFF)

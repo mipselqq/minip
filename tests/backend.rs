@@ -225,6 +225,27 @@ async fn routing_changes_keep_open_streams_when_the_core_supports_live_reload() 
 }
 
 #[tokio::test]
+async fn embedded_rules_keep_their_source_comment_without_a_live_reference() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut wire = Wire::open(temp.path(), temp.path().as_os_str()).await;
+    let text = "default direct\n[proxy]\n\n  # srs:https://example.invalid/original.srs\n  suffix:example.org\n\nkeyword:foo#bar\n";
+    let saved = wire
+        .command(json!({"command":"save_routing", "name":"Embedded", "text":text}))
+        .await;
+    let snapshot = wire.command(json!({"command":"snapshot"})).await;
+    assert_eq!(snapshot["rules"][0]["id"], saved["route"]);
+    assert_eq!(snapshot["rules"][0]["text"], text);
+    let inspect = |draft: String| json!({"command":"inspect_rulesets", "text":draft});
+    let inspected = wire.command(inspect(text.to_owned())).await;
+    assert_eq!(inspected["rulesets"], json!([]));
+    let mixed = format!("{text}srs:https://example.invalid/live.srs");
+    let inspected = wire.command(inspect(mixed)).await;
+    assert_eq!(inspected["rulesets"], json!([{"line":8,"rules":null}]));
+    let invalid = wire.request(inspect(format!("{text}invalid"))).await;
+    assert_eq!(invalid["failure"]["line"], 8);
+}
+
+#[tokio::test]
 async fn routing_profiles_require_unique_names_and_can_be_deleted() {
     let temp = tempfile::tempdir().unwrap();
     let mut wire = Wire::open(temp.path(), temp.path().as_os_str()).await;
