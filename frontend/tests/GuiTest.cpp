@@ -1971,6 +1971,28 @@ void GuiTest::liveRanks()
     QCOMPARE(dataFor(after).value("snapshots").toInt(), snapshots + 2);
     QCOMPARE(dataFor(after).value("rank_recoveries").toInt(), 3);
 
+    // Keep the live rank until the committed snapshot arrives, even on Cancel.
+    backend.request("test_rank_begin", {{"operation", 43}});
+    const auto confirmed = rank("p4", 1, 12000, 100);
+    chunk(1, {confirmed});
+    QTRY_COMPARE(cell("p4", 5), "100.00 Mbps");
+    const QVariantMap screening{{"outcome", "screening"}, {"headers_us", 2500},
+                                {"body_us", 3000}, {"bytes", 15000}};
+    const int cancel = backend.request("test_rank_publish",
+        {{"phase", "cancelled"}, {"hold", true}, {"ranks", QVariantList{confirmed}},
+         {"outcomes", QVariantMap{{"p3", screening}}}});
+    QTRY_VERIFY(std::any_of(replies.cbegin(), replies.cend(), [cancel](const auto &reply) {
+        return reply.at(0).toInt() == cancel && reply.at(2).toBool();
+    }));
+    QTest::qWait(150);
+    QCOMPARE(cell("p4", 5), "100.00 Mbps");
+    backend.request("test_rank_release");
+    QTRY_COMPARE(cell("p3", 5), "~40.00 Mbps");
+    QCOMPARE(cell("p3", 4), "~2.5 ms");
+    QVERIFY(cell("p3", 6).isEmpty());
+    QCOMPARE(cell("p4", 5), "100.00 Mbps");
+    QCOMPARE(resets.size(), 0);
+
     QSignalSpy stopped(&backend, &Backend::stopped);
     backend.shutdown(false);
     QTRY_COMPARE(stopped.size(), 1);

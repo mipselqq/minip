@@ -280,12 +280,11 @@ void ProfileTable::processEvent(const QString &name, const QVariantMap &event)
             m_generation = generation;
             scheduleRefresh();
         } else if (m_scan && operation == m_scan && (!generation.isValid() || generation == m_generation)) {
-            const bool publishes = phase == "completed" ||
-                (phase == "failed" && event.value("data").toMap().contains("coverage"));
-            if (publishes) {
+            const bool stopped = phase == "cancelled" || phase == "failed";
+            if (phase == "completed" || (stopped && event.value("data").toMap().contains("coverage"))) {
                 m_scanPublishing = true;
                 resetRankFetch();
-            } else if (phase == "cancelled" || phase == "failed") {
+            } else if (stopped) {
                 clearScan();
             }
             scheduleRefresh();
@@ -575,9 +574,10 @@ ProfileTable::Row ProfileTable::makeRow(const QVariantMap &item, int number) con
         headers = rank.value("headers_us").toDouble() / 1000.0;
     const auto place = rank.value("place");
     const auto estimate = rank.value("estimated_ms");
-    if (outcome == "screening" && !progress.isEmpty()) {
+    const bool screening = outcome == "screening" && rank.isEmpty();
+    if (screening) {
         const auto body = result.value("body_us").toDouble();
-        if (body > 0 && rate.isNull()) {
+        if (body > 0) {
             rate = 8.0 * result.value("bytes").toDouble() / body;
             headers = result.value("headers_us").toDouble() / 1000.0;
         }
@@ -605,8 +605,7 @@ ProfileTable::Row ProfileTable::makeRow(const QVariantMap &item, int number) con
         row.values[Rx] = addTraffic(row.values[Rx], active.value("rx"));
         row.values[Tx] = addTraffic(row.values[Tx], active.value("tx"));
     }
-    const bool provisional = outcome == "screening" && !progress.isEmpty() && rank.isEmpty();
-    const QString prefix = provisional && !rate.isNull() ? "~" : "";
+    const QString prefix = screening && !rate.isNull() ? "~" : "";
     row.cells = {QString::number(number), row.values[Type], row.values[Core], row.values[Name],
                  prefix + displayNumber(headers, 1, tr(" ms")),
                  prefix + displayNumber(rate, 2, tr(" Mbps")),

@@ -347,9 +347,14 @@ for line in sys.stdin:
         state["ranks"] = msg["ranks"]
         if "outcomes" in msg:
             state["scan_outcomes"] = msg["outcomes"]
-        op(state.pop("scan"), "completed", data=dict(coverage=dict(attempted=1, total=1, confirmed=1)))
+        op(state.pop("scan"), msg.get("phase", "completed"),
+           data=dict(coverage=dict(attempted=2, total=2, confirmed=1)))
         state.pop("scan_ranks")
         state.pop("scan_rank_revision")
+        if not msg.get("hold"):
+            changed("measurements")
+        reply(msg)
+    elif cmd == "test_rank_release":
         changed("measurements")
         reply(msg)
     elif cmd == "cancel":

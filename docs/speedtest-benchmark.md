@@ -120,7 +120,7 @@ A paired comparison on seeds 16–25 used the previous exhaustive scheduler befo
 
 ## Real verification
 
-The paced loopback HTTPS test uses a real core at 1, 10, 30, 100 and 300 Mbps. Every successful profile must land within 15% of the target at 1–100 Mbps and within 25% at 300 Mbps. It also checks early ranking with a stalled neighbor, rollback on cancellation, no overlapping speed downloads when starting a replacement, preserving ranks on a shared 503, and exhaustive normal mode.
+The paced loopback HTTPS test uses a real core at 1, 10, 30, 100 and 300 Mbps. Every successful profile must land within 15% of the target at 1–100 Mbps and within 25% at 300 Mbps. It also checks early ranking with a stalled neighbor, retention of completed measurements on cancellation, no overlapping speed downloads when starting a replacement, preserving ranks on a shared 503, and exhaustive normal mode.
 
 The live subscription run used the same scheduler on an unshaped link. Connection Time first attempted all 574 profiles and confirmed 424 in 21 min 19 s. The first three confirmed profiles were all in that run’s top quartile, by 5.10 s. The first top-decile profile appeared at 7.17 s and the first exact top-three profile at 30.36 s. The full run read 1.53 GB of HTTP bodies. The numbers describe one live run and inherit variation in the remote paths.
 

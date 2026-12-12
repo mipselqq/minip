@@ -664,12 +664,19 @@ impl Control {
         .await;
     }
 
+    fn operation_failure(id: u64, failure: Failure) -> Value {
+        let phase = if failure.cause == Cause::Cancelled {
+            "cancelled"
+        } else {
+            "failed"
+        };
+        json!({"event":"operation","operation":id,"phase":phase,"failure":failure})
+    }
+
     async fn outcome(&self, id: u64, result: Result<Value, Failure>) {
         let value = match result {
             Ok(data) => json!({"event":"operation","operation":id,"phase":"completed","data":data}),
-            Err(failure) => {
-                json!({"event":"operation","operation":id,"phase":if failure.cause == Cause::Cancelled { "cancelled" } else { "failed" },"failure":failure})
-            }
+            Err(failure) => Self::operation_failure(id, failure),
         };
         self.emit(value).await;
     }
@@ -2825,6 +2832,41 @@ impl Control {
         }
     }
 
+    // Only an explicit Cancel saves partial results. A superseded or invalidated
+    // scan must never publish observations into its replacement.
+    async fn cancel_scan(&mut self, mut scan: ActiveScan) {
+        let id = scan.task.id;
+        drop(scan.task);
+        let mut samples = Vec::new();
+        let mut probes = 0;
+        scan.outcomes.retain(|_, progress| {
+            match &progress.status {
+                Status::Confirmed { measurement } => samples.push(measurement.clone()),
+                Status::Probed { .. } => probes += 1,
+                Status::Screening { .. } => {}
+                _ => return false,
+            }
+            true
+        });
+        if scan.outcomes.is_empty() {
+            self.outcome(id, Err(Failure::cancelled())).await;
+            return;
+        }
+        let counts = scan.telemetry.counters();
+        let result = ResultSet {
+            coverage: state::ScanCoverage {
+                total: counts.total,
+                attempted: counts.attempted,
+                confirmed: samples.len() + probes,
+                skipped: counts.fall_short_skipped,
+                stop: "cancelled".into(),
+            },
+            samples,
+            failure: Some(Failure::cancelled()),
+        };
+        self.publish_scan(id, result, scan.outcomes).await;
+    }
+
     async fn publish_scan(
         &mut self,
         id: u64,
@@ -2876,7 +2918,9 @@ impl Control {
                     }
                 }
                 if let Some(failure) = result.failure {
-                    self.emit(json!({"event":"operation","operation":id,"phase":"failed","failure":failure,"data":data})).await;
+                    let mut event = Self::operation_failure(id, failure);
+                    event["data"] = data;
+                    self.emit(event).await;
                 } else {
                     self.outcome(id, Ok(data)).await;
                 }
@@ -3012,12 +3056,8 @@ impl Control {
                 .as_ref()
                 .map(|active| Instant::now() + retry_delay(active.failures));
             self.connection().await;
-        } else if self
-            .scan
-            .as_ref()
-            .is_some_and(|scan| scan.task.id == operation)
-        {
-            self.stop_scan(Failure::cancelled()).await;
+        } else if let Some(scan) = self.scan.take_if(|scan| scan.task.id == operation) {
+            self.cancel_scan(scan).await;
         } else if self.fetches.remove(&operation).is_some() {
             self.outcome(operation, Err(Failure::cancelled())).await;
         } else if self
@@ -3595,6 +3635,67 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn manual_cancel_keeps_unranked_samples_but_withdrawal_does_not() {
+        let temp = tempfile::tempdir().unwrap();
+        let (mut control, _output, samples) = scan_fixture(&temp);
+        let generation = control.network.generation;
+        for (operation, sample) in (1..).zip(&samples) {
+            begin_scan(&mut control, operation);
+            let status = if operation == 1 {
+                control.scan.as_mut().unwrap().probe_only = true;
+                Status::Probed {
+                    key: sample.clone().into(),
+                    headers_us: sample.headers_us,
+                }
+            } else {
+                Status::Screening {
+                    key: sample.clone().into(),
+                    headers_us: sample.headers_us,
+                    body_us: sample.body_us,
+                    bytes: sample.bytes,
+                }
+            };
+            control
+                .complete(Completion::ScanProgress(
+                    operation,
+                    generation,
+                    Progress {
+                        profile: sample.profile.clone(),
+                        completed_at: Instant::now(),
+                        status,
+                    },
+                ))
+                .await;
+            if operation == 3 {
+                control.stop_scan(Failure::cancelled()).await;
+            } else {
+                control
+                    .command(Command::Cancel { operation })
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    control.snapshot()["scan_coverage"]["confirmed"],
+                    u64::from(operation == 1)
+                );
+            }
+        }
+        let snapshot = control.snapshot();
+        assert_eq!(snapshot["ranks"], json!([]));
+        let outcomes = &snapshot["scan_outcomes"];
+        assert_eq!(
+            outcomes[&samples[0].profile]["headers_us"],
+            samples[0].headers_us
+        );
+        assert_eq!(outcomes[&samples[1].profile]["outcome"], "screening");
+        assert_eq!(outcomes[&samples[1].profile]["bytes"], samples[1].bytes);
+        assert!(outcomes.get(&samples[2].profile).is_none());
+        drop(control);
+        let reopened = Store::open(&temp.path().join("state")).unwrap();
+        assert_eq!(json!(reopened.state.scan_outcomes), *outcomes);
+        assert!(reopened.state.measurements.is_empty());
+    }
+
+    #[tokio::test]
     async fn deferral_and_retained_failure_have_independent_networks() {
         let temp = tempfile::tempdir().unwrap();
         let (mut control, _output, samples) = scan_fixture(&temp);
@@ -3787,7 +3888,7 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn live_rank_control_preserves_global_scope_and_commits_only_on_completion() {
+    async fn live_rank_control_preserves_global_scope_and_commits_on_manual_cancel() {
         let temp = tempfile::tempdir().unwrap();
         let path = temp.path().join("state");
         let mut store = Store::open(&path).unwrap();
@@ -3899,7 +4000,8 @@ mod tests {
             .unwrap();
         assert_eq!(output.try_recv().unwrap()["phase"], "cancelled");
         assert!(control.command(checkpoint(41, 3)).await.unwrap().is_null());
-        assert_eq!(control.ranks(None)[1].place, 2.0);
+        assert_eq!(control.snapshot()["ranks"], recovered["ranks"]);
+        assert_eq!(output.try_recv().unwrap()["domain"], "measurements");
         begin_scan(&mut control, 42);
         control.complete(progress(41, 3)).await;
         assert!(control.scan.as_ref().unwrap().outcomes.is_empty());

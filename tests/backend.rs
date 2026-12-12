@@ -1190,7 +1190,7 @@ async fn disconnected_modes_are_gated_persisted_and_restored_from_archive() {
 
 #[tokio::test]
 #[cfg_attr(not(test_cores), ignore = "requires MINIP_TEST_CORE_DIR")]
-async fn speedtest_confirms_on_slow_and_fast_links_and_cancels_live_ranks() {
+async fn speedtest_confirms_on_slow_and_fast_links_and_keeps_results_on_cancel() {
     let cores = std::env::var_os("MINIP_TEST_CORE_DIR").expect("set MINIP_TEST_CORE_DIR");
     let temp = tempfile::tempdir().unwrap();
     let fixture = Fixture::new(temp.path()).await;
@@ -1249,11 +1249,18 @@ async fn speedtest_confirms_on_slow_and_fast_links_and_cancels_live_ranks() {
     assert_eq!(live["scan_ranks"][0]["place"], 1.0);
     wire.command(json!({"command":"cancel","operation":old}))
         .await;
-    assert_eq!(wire.operation(old).await["phase"], "cancelled");
+    let cancelled = wire.operation(old).await;
+    assert_eq!(cancelled["phase"], "cancelled");
+    let saved = wire.command(json!({"command":"snapshot"})).await;
+    assert!(saved["scan"].is_null());
+    assert_eq!(saved["ranks"], live["scan_ranks"]);
     assert_eq!(
-        wire.command(json!({"command":"snapshot"})).await["ranks"],
-        json!([])
+        saved["scan_outcomes"][ids[0].as_str().unwrap()]["outcome"],
+        "confirmed"
     );
+    assert_eq!(cancelled["data"]["coverage"]["stop"], "cancelled");
+    assert_eq!(cancelled["data"]["coverage"]["confirmed"], 1);
+    assert_eq!(saved["scan_coverage"], cancelled["data"]["coverage"]);
     release.send_replace(true);
 
     let interrupted = wire.command(scan.clone()).await["operation"]
@@ -1268,6 +1275,12 @@ async fn speedtest_confirms_on_slow_and_fast_links_and_cancels_live_ranks() {
     .unwrap();
     wire.command(json!({"command":"cancel","operation":interrupted}))
         .await;
+
+    assert_eq!(wire.operation(interrupted).await["phase"], "cancelled");
+    assert_eq!(
+        wire.command(json!({"command":"snapshot"})).await["ranks"],
+        saved["ranks"]
+    );
 
     for (mbps, tolerance) in [
         (1.0, 0.15),
