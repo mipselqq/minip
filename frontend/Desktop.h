@@ -10,6 +10,7 @@ class Backend;
 class Desktop final : public QObject
 {
     Q_OBJECT
+    Q_PROPERTY(QWindow *focusWindow READ focusWindow NOTIFY focusWindowChanged)
     Q_PROPERTY(bool trayAvailable READ trayAvailable CONSTANT)
     Q_PROPERTY(QString marker READ marker NOTIFY statusChanged)
     Q_PROPERTY(QString healthProfile READ healthProfile NOTIFY statusChanged)
@@ -22,6 +23,7 @@ public:
     explicit Desktop(Backend &backend, QObject *parent = nullptr);
     ~Desktop() override;
 
+    QWindow *focusWindow() const;
     bool trayAvailable() const { return m_trayAvailable; }
     QString marker() const;
     QString healthProfile() const;
@@ -36,6 +38,7 @@ public:
     Q_INVOKABLE void notify(const QString &title, const QString &message);
 
 signals:
+    void focusWindowChanged();
     void statusChanged();
     void policiesChanged();
     void appliedPolicyChanged();

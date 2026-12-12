@@ -1,17 +1,47 @@
 import QtQuick
 import QtQuick.Controls
+import QtQuick.Layouts
 
-Dialog {
+DialogWindow {
     id: dialog
-    focus: true
+    default property alias contents: body.data
+    property int primaryStandardButton: DialogButtonBox.Ok
+    signal accepted()
+    signal closed()
 
-    property Item primaryButton: null
-    property int primaryStandardButton: Dialog.Ok
-    property bool confirmOnEnter: true
+    minimumWidth: 320
+    minimumHeight: Math.ceil(Math.min(340, body.implicitHeight) + 2 * scroll.anchors.margins + footer.implicitHeight)
+    height: minimumHeight
+    primaryButton: visible ? footer.standardButton(primaryStandardButton) : null
+    // Measure wrapped text before centering and showing the window.
+    onAboutToOpen: body.ensurePolished()
+    onVisibleChanged: if (!visible) closed()
+    onActiveChanged: {
+        if (!active && visible && canClose) close()
+    }
 
-    ConfirmShortcut {
-        enabled: dialog.opened && dialog.activeFocus && dialog.confirmOnEnter
-        primaryButton: enabled ? dialog.primaryButton || dialog.standardButton(dialog.primaryStandardButton) : null
-        footer: dialog.footer
+    ScrollView {
+        id: scroll
+        anchors.fill: parent
+        anchors.margins: 12
+        contentWidth: availableWidth
+        contentHeight: body.implicitHeight
+        clip: true
+
+        ColumnLayout {
+            id: body
+            width: scroll.availableWidth
+        }
+    }
+
+    footer: DialogButtonBox {
+        standardButtons: dialog.primaryStandardButton | DialogButtonBox.Cancel
+        onAccepted: {
+            if (dialog.confirmOnEnter) {
+                dialog.accepted()
+                dialog.close()
+            }
+        }
+        onRejected: dialog.close()
     }
 }

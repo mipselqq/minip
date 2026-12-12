@@ -10,15 +10,24 @@ ApplicationWindow {
 
     required property Item primaryButton
     property bool confirmOnEnter: true
-    readonly property bool acceptsShortcuts: active && !Overlay.overlay.visible
+    property bool canClose: true
+    readonly property bool acceptsShortcuts: desktop.focusWindow === dialog && !Overlay.overlay.visible
+    signal aboutToOpen()
 
     function open() {
+        aboutToOpen()
         desktop.positionDialog(dialog)
         show()
         requestActivate()
     }
 
-    onClosing: if (active && transientParent.visible) transientParent.requestActivate()
+    onClosing: function(event) {
+        if (!canClose) {
+            event.accepted = false
+            return
+        }
+        if (active && transientParent.visible) transientParent.requestActivate()
+    }
 
     ConfirmShortcut {
         enabled: dialog.acceptsShortcuts && dialog.confirmOnEnter

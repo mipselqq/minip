@@ -45,7 +45,7 @@ ApplicationWindow {
     readonly property alias operations: profiles.operations
     readonly property alias speedtest: profiles.speedtest
     readonly property bool foreground: visible && visibility !== Window.Minimized && visibility !== Window.Hidden
-    readonly property bool canUseTableShortcut: !(Overlay.overlay && Overlay.overlay.visible) && !archive.visible
+    readonly property bool canUseTableShortcut: desktop.focusWindow === window && !(Overlay.overlay && Overlay.overlay.visible) && !archive.visible
         && !advanced?.visible && !routingEditor?.visible && !sourcesLoader.item?.visible
         && (!activeFocusItem || activeFocusItem.cursorPosition === undefined || activeFocusItem.readOnly === true)
 
@@ -156,7 +156,7 @@ ApplicationWindow {
         if (!backend.ready || removingSource || !source) return
         const group = currentGroup(source.group)
         if (!group) return
-        removeDialog.parent = sourcesLoader.item?.visible ? sourcesLoader.item.contentItem : window.contentItem
+        removeDialog.transientParent = sourcesLoader.item?.visible ? sourcesLoader.item : window
         removeDialog.sourceIds = ids
         removeDialog.groupName = group.name
         removeDialog.sourceName = label || source.label || ""
@@ -866,11 +866,9 @@ ApplicationWindow {
 
     ConfirmDialog {
         id: groupDialog
-        width: Math.min(390, window.width - 30)
-        anchors.centerIn: parent
+        transientParent: window
+        width: 390
         title: qsTr("Create Manual Group")
-        modal: true
-        standardButtons: Dialog.Ok | Dialog.Cancel
         confirmOnEnter: backend.ready && groupName.text.trim() !== ""
         function edit() {
             clipboardDialog.cancelPreview()
@@ -878,7 +876,11 @@ ApplicationWindow {
             open()
             groupName.forceActiveFocus()
         }
-        contentItem: TextField { id: groupName; placeholderText: qsTr("Group name") }
+        TextField {
+            id: groupName
+            Layout.fillWidth: true
+            placeholderText: qsTr("Group name")
+        }
         onAccepted: {
             if (groupName.text.trim() && backend.request("create_group", {name: groupName.text.trim()}))
                 profiles.focusSidebar()
@@ -887,12 +889,10 @@ ApplicationWindow {
 
     ConfirmDialog {
         id: subscriptionDialog
+        transientParent: window
         property string group: ""
-        width: Math.min(560, window.width - 30)
-        anchors.centerIn: parent
+        width: 560
         title: qsTr("Add Subscription")
-        modal: true
-        standardButtons: Dialog.Ok | Dialog.Cancel
         confirmOnEnter: backend.ready && url.text.trim() !== ""
         function edit(id, initial) {
             clipboardDialog.cancelPreview()
@@ -901,8 +901,9 @@ ApplicationWindow {
             open()
             url.forceActiveFocus()
         }
-        contentItem: TextField {
+        TextField {
             id: url
+            Layout.fillWidth: true
             placeholderText: qsTr("Subscription URL")
             inputMethodHints: Qt.ImhUrlCharactersOnly
         }
@@ -912,19 +913,17 @@ ApplicationWindow {
                 if (group) payload.group = group
                 if (backend.request("add_subscription", payload)) profiles.focusSidebar()
             }
-            url.clear()
         }
-        onRejected: url.clear()
+        onClosed: url.clear()
     }
 
     ConfirmDialog {
         id: clipboardDialog
+        transientParent: window
         objectName: "clipboardImport"
-        anchors.centerIn: parent
-        width: Math.min(460, window.width - 30)
+        width: 460
         title: qsTr("Import from Clipboard")
-        modal: true
-        closePolicy: request ? Popup.NoAutoClose : Popup.CloseOnEscape
+        canClose: !request
         primaryButton: clipboardImportButton
         property int request: 0
         property string importedText: ""
@@ -992,28 +991,26 @@ ApplicationWindow {
 
         onClosed: importedText = ""
 
-        contentItem: ColumnLayout {
-            Label {
-                Layout.fillWidth: true
-                wrapMode: Text.Wrap
-                text: clipboardDialog.subscriptions
-                    ? qsTr("Add %1 subscriptions as separate groups?").arg(clipboardDialog.subscriptions)
-                    : qsTr("Import the clipboard into a new manual group.")
-            }
-            TextField {
-                id: importGroupName
-                Layout.fillWidth: true
-                visible: !clipboardDialog.subscriptions
-                enabled: !clipboardDialog.request
-                placeholderText: qsTr("Group name")
-            }
-            Label {
-                Layout.fillWidth: true
-                visible: text.length > 0
-                text: clipboardDialog.detail
-                textFormat: Text.PlainText
-                wrapMode: Text.Wrap
-            }
+        Label {
+            Layout.fillWidth: true
+            wrapMode: Text.Wrap
+            text: clipboardDialog.subscriptions
+                ? qsTr("Add %1 subscriptions as separate groups?").arg(clipboardDialog.subscriptions)
+                : qsTr("Import the clipboard into a new manual group.")
+        }
+        TextField {
+            id: importGroupName
+            Layout.fillWidth: true
+            visible: !clipboardDialog.subscriptions
+            enabled: !clipboardDialog.request
+            placeholderText: qsTr("Group name")
+        }
+        Label {
+            Layout.fillWidth: true
+            visible: text.length > 0
+            text: clipboardDialog.detail
+            textFormat: Text.PlainText
+            wrapMode: Text.Wrap
         }
 
         footer: DialogButtonBox {
@@ -1049,12 +1046,10 @@ ApplicationWindow {
 
     ConfirmDialog {
         id: removeDialog
+        transientParent: window
         objectName: "removeSubscription"
         title: multiple ? qsTr("Remove Subscriptions?") : qsTr("Remove Subscription?")
-        width: Math.min(510, parent.width - 30)
-        anchors.centerIn: parent
-        modal: true
-        standardButtons: Dialog.Cancel
+        width: 510
         primaryButton: removeButton
         property var sourceIds: []
         readonly property bool multiple: sourceIds.length > 1
@@ -1076,7 +1071,8 @@ ApplicationWindow {
             }
         }
 
-        contentItem: Label {
+        Label {
+            Layout.fillWidth: true
             wrapMode: Text.Wrap
             textFormat: Text.PlainText
             text: (removeDialog.multiple
@@ -1118,16 +1114,14 @@ ApplicationWindow {
 
     ConfirmDialog {
         id: confirmation
+        transientParent: window
         objectName: "confirmation"
-        width: Math.min(510, window.width - 30)
-        anchors.centerIn: parent
+        width: 510
         title: qsTr("Replace Application State?")
-        modal: true
-        standardButtons: Dialog.Yes | Dialog.Cancel
-        primaryStandardButton: Dialog.Yes
+        primaryStandardButton: DialogButtonBox.Yes
         confirmOnEnter: backend.ready && !!window.importPreview.token
         Label {
-            width: confirmation.availableWidth
+            Layout.fillWidth: true
             wrapMode: Text.Wrap
             textFormat: Text.PlainText
             text: qsTr("Archive schema %1, revision %2. It contains %3 groups, %4 subscriptions and %5 profiles. Import replaces all local application state, including connection intent.")

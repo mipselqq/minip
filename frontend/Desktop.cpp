@@ -12,6 +12,7 @@ Desktop::Desktop(Backend &backend, QObject *parent)
     : QObject(parent), m_backend(backend), m_menu(new QMenu),
       m_trayAvailable(QSystemTrayIcon::isSystemTrayAvailable())
 {
+    connect(qApp, &QGuiApplication::focusWindowChanged, this, &Desktop::focusWindowChanged);
     m_statusAction = m_menu->addAction(QString());
     m_statusAction->setEnabled(false);
     m_menu->addAction(tr("Show minip"), this, &Desktop::showWindow);
@@ -142,6 +143,11 @@ QString Desktop::appliedPolicy() const
 QString Desktop::explain(const QVariantMap &failure) const
 {
     return Backend::failureText(failure);
+}
+
+QWindow *Desktop::focusWindow() const
+{
+    return QGuiApplication::focusWindow();
 }
 
 void Desktop::positionDialog(QWindow *dialog) const

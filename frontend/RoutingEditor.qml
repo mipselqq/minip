@@ -440,14 +440,13 @@ DialogWindow {
     ConfirmDialog {
         id: deleteConfirmation
         objectName: "deleteRoutingConfirmation"
-        parent: Overlay.overlay
-        anchors.centerIn: parent
-        width: Math.min(470, (parent?.width ?? 500) - 30)
-        modal: true
+        transientParent: editor
+        width: 470
         title: qsTr("Delete Routing Profile?")
         primaryButton: confirmDeleteButton
         property string savedName: ""
-        contentItem: Label {
+        Label {
+            Layout.fillWidth: true
             text: qsTr("Delete “%1”?").arg(deleteConfirmation.savedName)
                 + (editor.routeId === desktop.appliedPolicy ? "\n\n" + qsTr("Routing will switch to Proxy All.") : "")
             wrapMode: Text.Wrap

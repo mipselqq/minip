@@ -7,8 +7,7 @@ DialogWindow {
     title: qsTr("Subscription Sources")
     width: 560
     minimumWidth: 500
-    // Manual groups also host the removal confirmation.
-    minimumHeight: group && !managed ? 220 : 120
+    minimumHeight: 120
     primaryButton: closeButton
 
     required property bool managed

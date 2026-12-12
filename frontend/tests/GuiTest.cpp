@@ -385,21 +385,33 @@ void GuiTest::dialogConfirmation()
     }));
     QCOMPARE(evaluate(window, "subscriptionDialog.group").toString(), "a");
     QCOMPARE(evaluate(window, "url.text").toString(), "https://example.invalid/new");
-    QTRY_VERIFY(evaluate(window, "subscriptionDialog.opened").toBool());
-    QTest::keyClick(window, Qt::Key_Escape);
+    auto *subscriptionWindow = qvariant_cast<QQuickWindow *>(evaluate(window, "subscriptionDialog"));
+    QVERIFY(subscriptionWindow);
+    QTRY_COMPARE(QGuiApplication::focusWindow(), subscriptionWindow);
+    QCOMPARE(subscriptionWindow->transientParent(), window);
+    QTest::keyClick(subscriptionWindow, Qt::Key_Escape);
     QTRY_VERIFY(!evaluate(window, "subscriptionDialog.visible").toBool());
+    QTRY_COMPARE(QGuiApplication::focusWindow(), window);
 
     evaluate(window, "groupDialog.edit()");
-    QTRY_VERIFY(evaluate(window, "groupDialog.opened").toBool());
-    QTest::keyClick(window, Qt::Key_Return);
-    QVERIFY(evaluate(window, "groupDialog.opened").toBool());
-    QTest::keyClick(window, Qt::Key_Escape);
+    auto *groupWindow = qvariant_cast<QQuickWindow *>(evaluate(window, "groupDialog"));
+    QVERIFY(groupWindow);
+    QTRY_COMPARE(QGuiApplication::focusWindow(), groupWindow);
+    QCOMPARE(groupWindow->transientParent(), window);
+    QTest::keyClick(groupWindow, Qt::Key_Return);
+    QVERIFY(groupWindow->isVisible());
+    QTest::keyClick(groupWindow, Qt::Key_Escape);
     QTRY_VERIFY(!evaluate(window, "groupDialog.visible").toBool());
+    QTRY_COMPARE(QGuiApplication::focusWindow(), window);
 
     evaluate(window, "clipboardDialog.edit('vless://synthetic', 0)");
-    QTRY_VERIFY(evaluate(window, "clipboardDialog.opened").toBool());
-    QTest::keyClick(window, Qt::Key_Return);
+    auto *importWindow = qvariant_cast<QQuickWindow *>(evaluate(window, "clipboardDialog"));
+    QVERIFY(importWindow);
+    QTRY_COMPARE(QGuiApplication::focusWindow(), importWindow);
+    QCOMPARE(importWindow->transientParent(), window);
+    QTest::keyClick(importWindow, Qt::Key_Return);
     QTRY_VERIFY(!evaluate(window, "clipboardDialog.visible").toBool());
+    QTRY_COMPARE(QGuiApplication::focusWindow(), window);
     QTRY_COMPARE(backend.state().value("groups").toList().size(), 3);
 
     QVERIFY(!window->findChild<QQuickWindow *>("advanced"));
@@ -487,8 +499,11 @@ void GuiTest::dialogConfirmation()
     QCOMPARE(backend.state().value("settings").toMap().value("ruleset_refresh_interval_secs").toInt(), 1800);
 
     backend.request("preview_import", {{"path", "/tmp/mock.minip"}});
-    QTRY_VERIFY(evaluate(window, "confirmation.opened").toBool());
-    QTest::keyClick(window, Qt::Key_Enter, Qt::KeypadModifier);
+    auto *replaceWindow = qvariant_cast<QQuickWindow *>(evaluate(window, "confirmation"));
+    QVERIFY(replaceWindow);
+    QTRY_COMPARE(QGuiApplication::focusWindow(), replaceWindow);
+    QCOMPARE(replaceWindow->transientParent(), window);
+    QTest::keyClick(replaceWindow, Qt::Key_Enter, Qt::KeypadModifier);
     QTRY_VERIFY(profiles.grouped());
 
     backend.shutdown(false);
@@ -628,7 +643,7 @@ void GuiTest::routingEditor()
     auto *save = editor->findChild<QQuickItem *>("saveRouting");
     auto *apply = editor->findChild<QQuickItem *>("saveApplyRouting");
     auto *remove = editor->findChild<QObject *>("deleteRouting");
-    auto *confirm = editor->findChild<QObject *>("deleteRoutingConfirmation");
+    auto *confirm = editor->findChild<QQuickWindow *>("deleteRoutingConfirmation");
     QVERIFY(name && save && apply && remove && confirm);
     QVERIFY(save->isEnabled() && apply->isEnabled());
     const auto copyName = name->property("text").toString();
@@ -674,17 +689,30 @@ void GuiTest::routingEditor()
     evaluate(editor, "choose(choices.findIndex(item => item.id === 'custom'))");
     QTRY_VERIFY(save->property("enabled").toBool());
     QTRY_VERIFY(remove->property("visible").toBool());
+    const auto draftBeforeBlur = rules->property("text").toString() + "\n# unsaved draft";
+    QVERIFY(rules->setProperty("text", draftBeforeBlur));
     QVERIFY(QMetaObject::invokeMethod(remove, "clicked"));
-    QTRY_VERIFY(confirm->property("opened").toBool());
-    QTest::keyClick(editor, Qt::Key_Escape);
-    QTRY_VERIFY(!confirm->property("visible").toBool());
+    QTRY_COMPARE(QGuiApplication::focusWindow(), confirm);
+    QCOMPARE(confirm->transientParent(), editor);
+    // Moving to a different window dismisses the prompt and keeps the editor draft.
+    QWindow other;
+    other.resize(180, 120);
+    other.show();
+    other.requestActivate();
+    QTRY_COMPARE(QGuiApplication::focusWindow(), &other);
+    QTRY_VERIFY(!confirm->isVisible());
     QVERIFY(editor->isVisible());
+    QCOMPARE(rules->property("text").toString(), draftBeforeBlur);
+    other.close();
+    editor->requestActivate();
+    QTRY_COMPARE(QGuiApplication::focusWindow(), editor);
     QCOMPARE(editor->property("routeId").toString(), "custom");
     QVERIFY(QMetaObject::invokeMethod(remove, "clicked"));
-    QTRY_VERIFY(confirm->property("opened").toBool());
+    QTRY_COMPARE(QGuiApplication::focusWindow(), confirm);
     auto *confirmButton = confirm->findChild<QObject *>("confirmDeleteRouting");
     QVERIFY(confirmButton && QMetaObject::invokeMethod(confirmButton, "clicked"));
-    QTRY_VERIFY(!confirm->property("visible").toBool());
+    QTRY_COMPARE(QGuiApplication::focusWindow(), editor);
+    QVERIFY(!confirm->isVisible());
     QTRY_VERIFY(backend.state().value("rules").toList().isEmpty());
     QTRY_COMPARE(editor->property("routeId").toString(), QString());
     name->setProperty("text", "Custom route");
@@ -865,7 +893,7 @@ void GuiTest::essentialPaths()
     auto *sidebar = window->findChild<QQuickItem *>("sidebar");
     auto *menu = window->findChild<QObject *>("rowMenu");
     auto *operations = window->findChild<QObject *>("operations");
-    auto *confirmation = window->findChild<QObject *>("confirmation");
+    auto *confirmation = window->findChild<QQuickWindow *>("confirmation");
     auto *drawer = window->findChild<QQuickItem *>("connectionDrawer");
     auto *connectionRows = window->findChild<QObject *>("connectionRows");
     auto *coreRows = window->findChild<QObject *>("coreLogRows");
@@ -935,16 +963,20 @@ void GuiTest::essentialPaths()
     QTest::keyClick(window, Qt::Key_Escape);
 
     evaluate(window, "groupDialog.edit()");
-    QTRY_VERIFY(evaluate(window, "groupDialog.opened").toBool());
-    QTest::keyClick(window, Qt::Key_F, Qt::ControlModifier);
-    QTest::keyClick(window, Qt::Key_Slash);
-    QCOMPARE(evaluate(window, "groupDialog.contentItem.text").toString(), "/");
+    auto *groupWindow = qvariant_cast<QQuickWindow *>(evaluate(window, "groupDialog"));
+    QVERIFY(groupWindow);
+    QTRY_COMPARE(QGuiApplication::focusWindow(), groupWindow);
+    QCOMPARE(groupWindow->transientParent(), window);
+    QTest::keyClick(groupWindow, Qt::Key_F, Qt::ControlModifier);
+    QTest::keyClick(groupWindow, Qt::Key_Slash);
+    QCOMPARE(evaluate(window, "groupName.text").toString(), "/");
     backend.copy("clipboard");
-    QTest::keyClick(window, Qt::Key_V, Qt::ControlModifier);
-    QCOMPARE(evaluate(window, "groupDialog.contentItem.text").toString(), "/clipboard");
+    QTest::keyClick(groupWindow, Qt::Key_V, Qt::ControlModifier);
+    QCOMPARE(evaluate(window, "groupName.text").toString(), "/clipboard");
     QVERIFY(!view->property("filtersVisible").toBool());
-    QTest::keyClick(window, Qt::Key_Escape);
+    QTest::keyClick(groupWindow, Qt::Key_Escape);
     QTRY_VERIFY(!evaluate(window, "groupDialog.visible").toBool());
+    QTRY_COMPARE(QGuiApplication::focusWindow(), window);
 
     auto *header = window->findChild<QQuickItem *>("headerStrip");
     QVERIFY(header);
@@ -1055,19 +1087,27 @@ void GuiTest::essentialPaths()
 
     backend.copy("https://example.invalid/subscription");
     QTest::keyClick(window, Qt::Key_V, Qt::ControlModifier);
-    QTRY_VERIFY(evaluate(window, "subscriptionDialog.opened").toBool());
-    QCOMPARE(evaluate(window, "subscriptionDialog.contentItem.text").toString(),
+    auto *subscriptionWindow = qvariant_cast<QQuickWindow *>(evaluate(window, "subscriptionDialog"));
+    QVERIFY(subscriptionWindow);
+    QTRY_COMPARE(QGuiApplication::focusWindow(), subscriptionWindow);
+    QCOMPARE(subscriptionWindow->transientParent(), window);
+    QCOMPARE(evaluate(window, "url.text").toString(),
              "https://example.invalid/subscription");
     QCOMPARE(evaluate(window, "subscriptionDialog.group").toString(), "");
-    QTest::keyClick(window, Qt::Key_Escape);
+    QTest::keyClick(subscriptionWindow, Qt::Key_Escape);
     QTRY_VERIFY(!evaluate(window, "subscriptionDialog.visible").toBool());
+    QTRY_COMPARE(QGuiApplication::focusWindow(), window);
 
     evaluate(view, "focusTable()");
     backend.copy("vless://synthetic");
     QTest::keyClick(window, Qt::Key_V, Qt::ControlModifier);
-    QTRY_VERIFY(evaluate(window, "clipboardDialog.opened").toBool());
+    auto *importWindow = qvariant_cast<QQuickWindow *>(evaluate(window, "clipboardDialog"));
+    QVERIFY(importWindow);
+    QTRY_COMPARE(QGuiApplication::focusWindow(), importWindow);
+    QCOMPARE(importWindow->transientParent(), window);
     evaluate(window, "clipboardDialog.submit()");
     QTRY_VERIFY(!evaluate(window, "clipboardDialog.visible").toBool());
+    QTRY_COMPARE(QGuiApplication::focusWindow(), window);
 
     auto *toolbar = window->findChild<QQuickItem *>("mainToolbar");
     auto *diagnostics = window->findChild<QQuickItem *>("diagnosticsButton");
@@ -1417,8 +1457,8 @@ void GuiTest::essentialPaths()
     QTRY_VERIFY(editor->property("feedback").toString().contains("Line 2"));
     evaluate(editor, "close()");
     backend.request("preview_import", {{"path", "/tmp/mock.minip"}});
-    QTRY_VERIFY(confirmation->property("opened").toBool());
-    evaluate(confirmation, "accept()");
+    QTRY_COMPARE(QGuiApplication::focusWindow(), confirmation);
+    QTest::keyClick(confirmation, Qt::Key_Return);
     QTRY_VERIFY(profiles.grouped());
     QCOMPARE(profiles.sortColumn(), 6);
     QCOMPARE(profiles.sortDirection(), -1);
@@ -1547,7 +1587,7 @@ void GuiTest::groupSelection()
     QVERIFY(window);
     auto *view = window->findChild<QObject *>("profiles");
     auto *sidebar = window->findChild<QQuickItem *>("sidebar");
-    auto *dialog = window->findChild<QObject *>("removeSubscription");
+    auto *dialog = window->findChild<QQuickWindow *>("removeSubscription");
     QVERIFY(view && sidebar && dialog);
     QVERIFY(!window->findChild<QQuickWindow *>("subscriptionSources"));
     backend.start();
@@ -1613,14 +1653,16 @@ void GuiTest::groupSelection()
     QTRY_COMPARE(evaluate(window, "backend.state.sources.filter(s => s.last_refresh).map(s => s.id).join(',')").toString(), "src,s1");
     openMenu();
     trigger(2);
-    QTRY_VERIFY(dialog->property("opened").toBool());
-    QTest::keyClick(window, Qt::Key_Escape);
-    QTRY_VERIFY(!dialog->property("visible").toBool());
+    QTRY_COMPARE(QGuiApplication::focusWindow(), dialog);
+    QCOMPARE(dialog->transientParent(), window);
+    QCOMPARE(dialog->modality(), Qt::WindowModal);
+    QVERIFY(dialog->close());
+    QTRY_COMPARE(QGuiApplication::focusWindow(), window);
     QCOMPARE(sidebar->property("count").toInt(), 52);
     openMenu();
     trigger(2);
-    QTRY_VERIFY(dialog->property("opened").toBool());
-    QTest::keyClick(window, Qt::Key_Return);
+    QTRY_COMPARE(QGuiApplication::focusWindow(), dialog);
+    QTest::keyClick(dialog, Qt::Key_Return);
     QTRY_COMPARE(sidebar->property("count").toInt(), 50);
     QVERIFY(selected().isEmpty());
     QVERIFY(profiles.profile("p2").isEmpty());
@@ -1657,7 +1699,7 @@ void GuiTest::subscriptionRemoval()
     QVERIFY(window);
     auto *view = window->findChild<QObject *>("profiles");
     auto *sidebar = window->findChild<QQuickItem *>("sidebar");
-    auto *dialog = window->findChild<QObject *>("removeSubscription");
+    auto *dialog = window->findChild<QQuickWindow *>("removeSubscription");
     QVERIFY(view && sidebar && dialog);
     QVERIFY(!window->findChild<QQuickWindow *>("subscriptionSources"));
     backend.start();
@@ -1710,15 +1752,16 @@ void GuiTest::subscriptionRemoval()
     evaluate(view, "hideFilters()");
     imported->forceActiveFocus();
     QTest::keyClick(window, Qt::Key_Delete);
-    QTRY_VERIFY(dialog->property("opened").toBool());
+    QTRY_COMPARE(QGuiApplication::focusWindow(), dialog);
     QCOMPARE(dialog->property("sourceId").toString(), "src");
-    QTest::keyClick(window, Qt::Key_Escape);
-    QTRY_VERIFY(!dialog->property("visible").toBool());
+    QTest::keyClick(dialog, Qt::Key_Escape);
+    QTRY_COMPARE(QGuiApplication::focusWindow(), window);
+    QVERIFY(!dialog->isVisible());
     QCOMPARE(sidebar->property("count").toInt(), 2);
     imported->forceActiveFocus();
     QTest::keyClick(window, Qt::Key_Delete);
-    QTRY_VERIFY(dialog->property("opened").toBool());
-    QTest::keyClick(window, Qt::Key_Return);
+    QTRY_COMPARE(QGuiApplication::focusWindow(), dialog);
+    QTest::keyClick(dialog, Qt::Key_Return);
     QTRY_COMPARE(sidebar->property("count").toInt(), 1);
     QTRY_VERIFY(view->property("sidebarGroup").toString().isEmpty());
     QCOMPARE(view->property("currentId").toString(), "p1");
@@ -1737,12 +1780,13 @@ void GuiTest::subscriptionRemoval()
     QTRY_VERIFY(remove->width() > 0 && source->width() > 200
                 && center(remove).x() < sources->width());
     QTest::mouseClick(sources, Qt::LeftButton, Qt::NoModifier, center(remove));
-    QTRY_VERIFY(dialog->property("opened").toBool());
-    QCOMPARE(dialog->property("contentItem").value<QQuickItem *>()->window(), sources);
+    QTRY_COMPARE(QGuiApplication::focusWindow(), dialog);
+    QCOMPARE(dialog->transientParent(), sources);
     QCOMPARE(dialog->property("sourceId").toString(), "manual-1");
-    QTest::keyClick(sources, Qt::Key_Enter, Qt::KeypadModifier);
+    QTest::keyClick(dialog, Qt::Key_Enter, Qt::KeypadModifier);
     QTRY_COMPARE(backend.state().value("sources").toList().size(), 1);
-    QTRY_VERIFY(!dialog->property("visible").toBool());
+    QTRY_COMPARE(QGuiApplication::focusWindow(), sources);
+    QVERIFY(!dialog->isVisible());
     QCOMPARE(sidebar->property("count").toInt(), 1);
     QTRY_VERIFY(profiles.profile("p3").isEmpty());
     QVERIFY(!profiles.profile("p5").isEmpty());
@@ -1753,9 +1797,9 @@ void GuiTest::subscriptionRemoval()
     QVERIFY(last);
     QTRY_VERIFY(last->isVisible() && last->isEnabled() && last->width() > 0);
     QTest::mouseClick(sources, Qt::LeftButton, Qt::NoModifier, center(last));
-    QTRY_VERIFY(dialog->property("opened").toBool());
+    QTRY_COMPARE(QGuiApplication::focusWindow(), dialog);
     QCOMPARE(dialog->property("sourceId").toString(), "manual-2");
-    QTest::keyClick(sources, Qt::Key_Return);
+    QTest::keyClick(dialog, Qt::Key_Return);
     QTRY_VERIFY(backend.state().value("sources").toList().isEmpty());
     QTRY_VERIFY(!sources->isVisible());
     QCOMPARE(sidebar->property("count").toInt(), 1);
