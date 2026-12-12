@@ -44,6 +44,7 @@ public:
     Q_INVOKABLE int nextProfile(int from, int direction) const;
 
 signals:
+    void layoutRestored();
     void groupedChanged();
     void sortChanged();
     void filtersChanged();
@@ -112,6 +113,7 @@ private:
     QSet<QString> m_dirtyRows;
     bool m_fullRefresh = true;
     bool m_waitingForForegroundSnapshot = false;
+    bool m_restoreLayout = true;
 
     Backend &m_backend;
     QList<Row> m_rows;

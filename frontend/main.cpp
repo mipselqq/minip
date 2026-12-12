@@ -139,6 +139,11 @@ static int runApplication(QApplication &app, QLocalServer &activation, bool &res
     Backend backend;
     Desktop desktop(backend);
     ProfileTable profiles(backend);
+    const bool startInTray = app.arguments().contains("--tray") && desktop.trayAvailable();
+    backend.setForeground(!startInTray);
+    // Let the child initialize while Qt loads components and builds the window.
+    backend.start();
+
     QQmlApplicationEngine engine;
     if (qEnvironmentVariableIsEmpty("QT_QUICK_CONTROLS_STYLE")) {
         const bool kde = qEnvironmentVariable("XDG_CURRENT_DESKTOP").split(':').contains("KDE");
@@ -159,7 +164,7 @@ static int runApplication(QApplication &app, QLocalServer &activation, bool &res
     engine.rootContext()->setContextProperty("backend", &backend);
     engine.rootContext()->setContextProperty("desktop", &desktop);
     engine.rootContext()->setContextProperty("profileTable", &profiles);
-    engine.rootContext()->setContextProperty("startInTray", app.arguments().contains("--tray"));
+    engine.rootContext()->setContextProperty("startInTray", startInTray);
     QObject::connect(&backend, &Backend::stopped, &app, [&](bool restart) {
         restartRequested = restart;
         app.quit();
@@ -174,7 +179,6 @@ static int runApplication(QApplication &app, QLocalServer &activation, bool &res
             window->installEventFilter(&resizeFilter);
     }
     receiveActivations(activation, desktop, backend);
-    backend.start();
     return app.exec();
 }
 

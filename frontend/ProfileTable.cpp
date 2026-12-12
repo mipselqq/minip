@@ -98,6 +98,16 @@ ProfileTable::ProfileTable(Backend &backend, QObject *parent)
         m_waitingForForegroundSnapshot = false;
         m_refreshTimer.stop();
         const auto state = m_backend.state();
+        const bool restoring = m_restoreLayout;
+        if (restoring) {
+            // Build rows once with the saved filters, grouping and sort already in place.
+            const auto ui = state.value("ui").toMap();
+            setFilters(ui.value("filters").toMap());
+            setGrouped(ui.value("grouped").toBool());
+            setSort(ui.value("sort_column", -1).toInt(), ui.value("sort_direction").toInt());
+            m_restoreLayout = false;
+            m_fullRefresh = true;
+        }
         const bool publishing = m_scanPublishing;
         if (publishing)
             clearScan();
@@ -117,9 +127,13 @@ ProfileTable::ProfileTable(Backend &backend, QObject *parent)
             m_snapshotGroups = groups;
             rebuild();
         }
+        if (restoring)
+            emit layoutRestored();
     });
-    connect(&backend, &Backend::reply, this, [this](int id, const QString &, bool ok,
+    connect(&backend, &Backend::reply, this, [this](int id, const QString &command, bool ok,
                                                    const QVariant &data, const QVariantMap &) {
+        if (ok && command == "import")
+            m_restoreLayout = true;
         if (!m_rankRequest || m_rankRequest != id)
             return;
         m_rankRequest = 0;
@@ -798,7 +812,7 @@ ProfileTable::Row ProfileTable::makeGroupHeader(const QVariantMap &group)
 
 void ProfileTable::rebuild()
 {
-    if (!m_backend.foreground() || m_waitingForForegroundSnapshot)
+    if (m_restoreLayout || !m_backend.foreground() || m_waitingForForegroundSnapshot)
         return;
     m_fullRefresh = false;
     m_dirtyRows.clear();

@@ -13,6 +13,7 @@ class Backend final : public QObject
 {
     Q_OBJECT
     Q_PROPERTY(bool ready READ ready NOTIFY readyChanged)
+    Q_PROPERTY(QString error READ error NOTIFY unavailable)
     Q_PROPERTY(bool stopping READ stopping NOTIFY stoppingChanged)
     Q_PROPERTY(bool foreground READ foreground NOTIFY foregroundChanged)
     Q_PROPERTY(QVariantMap state READ state NOTIFY stateChanged)
@@ -31,6 +32,7 @@ public:
     ~Backend() override;
 
     bool ready() const { return m_ready; }
+    QString error() const { return m_error; }
     bool stopping() const { return m_stopping; }
     bool foreground() const { return m_foreground; }
     Q_INVOKABLE void setForeground(bool foreground);
@@ -125,5 +127,5 @@ private:
     bool m_ready = false;
     bool m_stopping = false;
     bool m_restart = false;
-    bool m_lost = false;
+    QString m_error;
 };

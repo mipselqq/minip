@@ -6,7 +6,9 @@ import QtQuick.Layouts
 ApplicationWindow {
     id: window
     objectName: "mainWindow"
-    visible: !startInTray || !desktop.trayAvailable
+    visible: false
+    property bool starting: true
+    property bool showOnStartup: !startInTray
     title: "minip"
     width: 1200
     height: 720
@@ -208,14 +210,44 @@ ApplicationWindow {
     onWidthChanged: if (loadedUi && foreground) rememberLayout.restart()
     onHeightChanged: if (loadedUi && foreground) rememberLayout.restart()
     onForegroundChanged: syncForeground()
-    Component.onCompleted: syncForeground()
+    Component.onCompleted: {
+        syncForeground()
+        // The backend starts before QML is loaded, including possible launch failures.
+        if (backend.error) {
+            problem = backend.error
+            finishStartup()
+        } else if (backend.ready && backend.state.profiles) {
+            restoreUi()
+        }
+    }
+
+    function finishStartup() {
+        if (!starting) return
+        starting = false
+        if (showOnStartup && !backend.stopping) show()
+    }
+
+    function restoreUi() {
+        if (loadedUi || !backend.foreground) return
+        const ui = backend.state.ui || {}
+        if (ui.width >= minimumWidth && ui.width <= Screen.width)
+            width = ui.width
+        if (ui.height >= minimumHeight && ui.height <= Screen.height)
+            height = ui.height
+        profiles.diagnosticsHeight = ui.diagnostics_height > 0 ? ui.diagnostics_height : 0
+        profiles.filters = profileTable.activeFilters
+        profiles.restoreSelection(intent.selected)
+        loadedUi = true
+        finishStartup()
+    }
 
     function syncForeground() {
         if (!foreground && rememberLayout?.running) {
             rememberLayout.stop()
             saveUi()
         }
-        backend.setForeground(foreground)
+        // The first table must be built before exposing the window.
+        backend.setForeground(foreground || (starting && showOnStartup))
         if (foreground && importPreview.token && !confirmation.visible)
             confirmation.open()
     }
@@ -234,6 +266,7 @@ ApplicationWindow {
 
     Connections {
         target: profileTable
+        function onLayoutRestored() { window.restoreUi() }
         function onGroupedChanged() { if (window.loadedUi && window.foreground) rememberLayout.restart() }
         function onSortChanged() { if (window.loadedUi && window.foreground) rememberLayout.restart() }
         function onFiltersChanged() { if (window.loadedUi && window.foreground) rememberLayout.restart() }
@@ -242,6 +275,11 @@ ApplicationWindow {
     Connections {
         target: desktop
         function onShowWindow() {
+            if (window.starting) {
+                window.showOnStartup = true
+                window.syncForeground()
+                return
+            }
             if (window.visibility === Window.Minimized) window.showNormal()
             else window.show()
             window.raise()
@@ -258,21 +296,6 @@ ApplicationWindow {
                 window.removingSource = ""
                 profiles.discardRemovedProfiles()
             }
-            if (window.loadedUi) return
-            const ui = backend.state.ui || {}
-            if (ui.width >= window.minimumWidth && ui.width <= Screen.width)
-                window.width = ui.width
-            if (ui.height >= window.minimumHeight && ui.height <= Screen.height)
-                window.height = ui.height
-            profiles.diagnosticsHeight = ui.diagnostics_height > 0 ? ui.diagnostics_height : 0
-            profiles.restoreFilters(ui.filters || {})
-            profileTable.grouped = !!ui.grouped
-            const column = ui.sort_column
-            const direction = ui.sort_direction
-            const validColumn = Number.isInteger(column) && column >= 0 && column < profiles.columns.length
-            profileTable.setSort(validColumn ? column : -1, direction === 1 || direction === -1 ? direction : 0)
-            profiles.restoreSelection(window.intent.selected)
-            window.loadedUi = true
         }
         function onReadyChanged() { if (!backend.ready) speedtest.lost() }
         function onUnavailable(message) {
@@ -286,6 +309,7 @@ ApplicationWindow {
             clipboardDialog.unavailable(message)
             routingEditor?.unavailable()
             operations.lost()
+            window.finishStartup()
         }
         function onReply(id, command, ok, data, failure) {
             if (id === window.uiSaveRequest) window.uiSaveRequest = 0
@@ -345,6 +369,7 @@ ApplicationWindow {
             }
             if (!ok) {
                 window.problem = desktop.explain(failure) || qsTr("The backend rejected the request.")
+                if (command === "snapshot") window.finishStartup()
                 if (!window.foreground && command === "apply_routing")
                     desktop.notify(qsTr("Routing policy could not be applied"), window.problem)
                 return

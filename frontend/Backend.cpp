@@ -322,7 +322,7 @@ void Backend::readOutput()
 void Backend::parseOutput()
 {
     qsizetype start = 0;
-    while (!m_lost) {
+    while (m_error.isEmpty()) {
         const qsizetype end = m_buffer.indexOf('\n', m_searchFrom);
         if (end < 0)
             break;
@@ -557,9 +557,9 @@ void Backend::setConnection(const QVariantMap &connection)
 
 void Backend::loseBackend(const QString &message)
 {
-    if (m_lost)
+    if (!m_error.isEmpty())
         return;
-    m_lost = true;
+    m_error = message;
     m_coreLogsEnabled = false;
     m_ready = false;
     m_capabilities.clear();

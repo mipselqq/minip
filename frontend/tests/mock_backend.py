@@ -114,6 +114,13 @@ for line in sys.stdin:
     cmd = msg["command"]
     if cmd == "snapshot":
         snapshots += 1
+        if snapshots == 1 and os.getenv("MINIP_TEST_HOLD_SNAPSHOT"):
+            held_snapshot = msg
+            event("test_snapshot_held")
+            continue
+        if os.getenv("MINIP_TEST_REJECT_SNAPSHOT"):
+            reply(msg, failure=dict(scope="operation", cause="invalid_input", message="Initial snapshot rejected"))
+            continue
         counts = {}
         for profile in state["profiles"]:
             group_id = profile["group"]
@@ -121,6 +128,9 @@ for line in sys.stdin:
         reply(msg, dict(state, connection=connection_view(), groups=[
             dict(group, profile_count=counts.get(group["id"], 0)) for group in state["groups"]
         ]))
+    elif cmd == "test_release_snapshot":
+        reply(held_snapshot, dict(state, connection=connection_view()))
+        reply(msg, {"snapshots": snapshots})
     elif cmd == "test_counters":
         reply(msg, {"snapshots": snapshots, "rank_recoveries": rank_recoveries,
                     "log_subscriptions": core_subscriptions})

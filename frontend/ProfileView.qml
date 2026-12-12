@@ -74,11 +74,6 @@ Item {
         profileTable.clearFilters()
     }
 
-    function restoreFilters(rules) {
-        profileTable.setFilters(rules)
-        filters = profileTable.activeFilters
-    }
-
     function showFilters() {
         filtersVisible = true
         const editor = filterFields.itemAt(nameColumn)

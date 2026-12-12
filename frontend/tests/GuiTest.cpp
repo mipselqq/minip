@@ -49,6 +49,8 @@ private slots:
     void columnFilters();
     void incompatibleBackend();
     void stdoutClosure();
+    void startupWindow_data();
+    void startupWindow();
     void backgroundWindow();
     void connectionModes();
     void connectionTests();
@@ -858,7 +860,8 @@ void GuiTest::essentialPaths()
     QVERIFY(drawer && connectionRows && coreRows && coreLevel);
     backend.start();
     QTRY_COMPARE(profiles.rowCount(), 2500);
-    QVERIFY(table->height() > 200);
+    QVERIFY(QTest::qWaitForWindowExposed(window));
+    QTRY_VERIFY(table->height() > 200);
     QCOMPARE(profiles.keyAt(1), "p1");
     auto cells = [&](const QString &id) {
         return profiles.data(profiles.index(profiles.indexOf(id)), Qt::UserRole + 5).toList();
@@ -1593,6 +1596,97 @@ void GuiTest::subscriptionRemoval()
     QTRY_COMPARE(stopped.count(), 1);
 }
 
+
+void GuiTest::startupWindow_data()
+{
+    QTest::addColumn<QString>("mode");
+    for (const auto *mode : {"populated", "empty", "activation", "tray", "rejected", "unavailable"})
+        QTest::newRow(mode) << QString::fromLatin1(mode);
+}
+
+void GuiTest::startupWindow()
+{
+    QFETCH(QString, mode);
+    const bool rejected = mode == "rejected";
+    const bool unavailable = mode == "unavailable";
+    const bool tray = mode == "tray";
+    QTemporaryDir directory;
+    QVERIFY(directory.isValid());
+    QFile ui(directory.filePath("ui.json"));
+    QVERIFY(ui.open(QIODevice::WriteOnly));
+    ui.write(R"({"width":716,"height":534,"sort_column":3,"sort_direction":1,"grouped":true,"filters":{"3":"Sample 1"}})");
+    ui.close();
+    qputenv("TEST_UI_STATE_FILE", ui.fileName().toUtf8());
+    qputenv("TEST_PROFILE_COUNT", mode == "empty" ? "0" : "10");
+    const auto flag = rejected ? "MINIP_TEST_REJECT_SNAPSHOT" : unavailable ? "MINIP_TEST_LEGACY" : "MINIP_TEST_HOLD_SNAPSHOT";
+    qputenv(flag, "1");
+    const auto resetEnv = qScopeGuard([&] {
+        qunsetenv(flag);
+        qunsetenv("TEST_UI_STATE_FILE");
+        qunsetenv("TEST_PROFILE_COUNT");
+    });
+    Backend backend;
+    Desktop desktop(backend);
+    ProfileTable profiles(backend);
+    QQmlApplicationEngine engine;
+    engine.addImageProvider("status", new StatusIcon);
+    engine.rootContext()->setContextProperty("backend", &backend);
+    engine.rootContext()->setContextProperty("desktop", &desktop);
+    engine.rootContext()->setContextProperty("profileTable", &profiles);
+    engine.rootContext()->setContextProperty("startInTray", tray);
+    engine.load(QUrl::fromLocalFile(QStringLiteral(APP_DIR "/Main.qml")));
+    auto *window = qobject_cast<QQuickWindow *>(engine.rootObjects().value(0));
+    QVERIFY(window);
+    auto *view = window->findChild<QObject *>("profiles");
+    auto *table = window->findChild<QObject *>("table");
+    QVERIFY(view && table);
+    QVERIFY(!window->isVisible());
+    QSignalSpy visible(window, &QWindow::visibleChanged);
+    QSignalSpy resets(&profiles, &QAbstractItemModel::modelReset);
+    QSignalSpy events(&backend, &Backend::eventReceived);
+    QSignalSpy snapshots(&backend, &Backend::stateChanged);
+    bool populatedOnShow = false;
+    connect(window, &QWindow::visibleChanged, window, [&](bool shown) {
+        if (shown) {
+            populatedOnShow = window->property("loadedUi").toBool() && window->size() == QSize(716, 534)
+                && table->property("count").toInt() == (mode == "empty" ? 0 : 2)
+                && profiles.grouped() && profiles.sortColumn() == 3 && profiles.sortDirection() == 1;
+        }
+    });
+    backend.start();
+    if (rejected || unavailable) {
+        QTRY_VERIFY(window->isVisible());
+        QVERIFY(!window->property("problem").toString().isEmpty());
+        QVERIFY(!window->property("loadedUi").toBool());
+    } else {
+        QTRY_VERIFY(!events.isEmpty());
+        QCOMPARE(events.first().first().toString(), "test_snapshot_held");
+        QVERIFY(backend.ready());
+        if (mode == "activation")
+            emit desktop.showWindow();
+        QCOMPARE(visible.size(), 0);
+        backend.request("test_release_snapshot");
+        QTRY_COMPARE(snapshots.size(), 1);
+        if (tray) {
+            QVERIFY(!backend.foreground());
+            QCOMPARE(profiles.rowCount(), 0);
+            QCOMPARE(visible.size(), 0);
+            emit desktop.showWindow();
+            QTRY_COMPARE(snapshots.size(), 2);
+        }
+        QTRY_VERIFY(window->isVisible());
+        QVERIFY(populatedOnShow);
+        QCOMPARE(visible.size(), 1);
+        QCOMPARE(resets.size(), mode == "empty" ? 0 : 1);
+        QCOMPARE(profiles.matching(), mode == "empty" ? QVariantList{} : QVariantList{"p1"});
+        auto *empty = window->findChild<QQuickItem *>("profileTableEmpty");
+        QVERIFY(empty);
+        QCOMPARE(empty->isVisible(), mode == "empty");
+        QCOMPARE(snapshots.size(), tray ? 2 : 1);
+    }
+    backend.shutdown(false);
+    QTRY_VERIFY(!backend.ready());
+}
 
 void GuiTest::backgroundWindow()
 {
