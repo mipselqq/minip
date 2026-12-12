@@ -7,6 +7,7 @@ pub mod http;
 pub mod platform;
 pub mod profile;
 mod redaction;
+mod refresh;
 pub mod routing;
 mod ruleset;
 pub mod runtime;

@@ -217,11 +217,26 @@ DialogWindow {
                             ToolTip.visible: hovered
                             ToolTip.text: qsTr("Probe servers in Xray pools. When off, use the pool’s configured fallback server. Applying this change reconnects an active pool.")
                         }
+                        Label { text: qsTr("Refresh parallelism"); wrapMode: Text.Wrap }
+                        SpinBox {
+                            objectName: "refreshParallelism"
+                            Layout.fillWidth: true
+                            from: 1
+                            to: dialog.context?.max_refresh_parallelism ?? dialog.draft.refresh_parallelism ?? from
+                            value: dialog.draft.refresh_parallelism ?? from
+                            enabled: !!dialog.context?.max_refresh_parallelism
+                            editable: true
+                            onValueModified: dialog.update("refresh_parallelism", value)
+                            Accessible.name: qsTr("Refresh parallelism")
+                            ToolTip.visible: hovered
+                            ToolTip.text: qsTr("Maximum number of subscription and ruleset requests in each batch.")
+                        }
                         RestoreButton {
+                            objectName: "restoreGeneralDefaults"
                             Layout.columnSpan: 2
                             Layout.alignment: Qt.AlignLeft
                             text: qsTr("Restore General Defaults")
-                            keys: ["autostart", "preferred_core", "background_balancing"]
+                            keys: ["autostart", "preferred_core", "background_balancing", "refresh_parallelism"]
                         }
                         FormDivider { Layout.columnSpan: 2 }
                         CheckBox {

@@ -2,12 +2,15 @@ use crate::{
     adapter::Core,
     failure::{Cause, Failure, Scope, Stage},
     http,
+    refresh::ChunkedLoader,
     routing::{Matcher, Ruleset, RulesetRef, Rulesets},
     runtime::Runner,
 };
 use serde::Deserialize;
 use serde_json::{Map, Value};
-use std::{net::SocketAddr, path::Path, process::Stdio, sync::Arc, time::Duration};
+use std::{
+    collections::HashSet, net::SocketAddr, path::Path, process::Stdio, sync::Arc, time::Duration,
+};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     process::Command,
@@ -18,69 +21,102 @@ use url::Url;
 const MAX_BINARY: usize = 16 * 1024 * 1024;
 const MAX_SOURCE: usize = 32 * 1024 * 1024;
 
+pub enum LoadMode<'a> {
+    Atomic,
+    Scheduled(&'a mut Vec<Failure>),
+}
+
 pub async fn load(
     runner: &Runner,
     sources: &[RulesetRef],
     gateway: Option<SocketAddr>,
+    loader: &ChunkedLoader,
+    mut mode: LoadMode<'_>,
 ) -> Result<Rulesets, Failure> {
     let decoder = runner.require(Core::SingBox)?;
     let client = http::client(gateway, None)?;
     let mut loaded = Rulesets::new();
-    for source in sources {
-        if loaded.contains_key(source.key()) {
-            continue;
-        }
-        let result = async {
-            let body = http::download(&client, raw_url(&source.url), MAX_BINARY).await?;
-            if !body.starts_with(b"SRS") {
-                return Err(invalid("expected a binary sing-box ruleset"));
+    let mut seen = HashSet::new();
+    let unique: Vec<_> = sources
+        .iter()
+        .filter(|source| seen.insert(source.key()))
+        .collect();
+    for chunk in unique.chunks(loader.limit()) {
+        let requests = chunk
+            .iter()
+            .map(|source| load_one(&client, &decoder, source, loader));
+        // Inspect results in source order so diagnostics retain the first line.
+        let results = futures_util::future::join_all(requests).await;
+        for (source, result) in chunk.iter().zip(results) {
+            match result {
+                Ok(entry) => {
+                    loaded.insert(source.key().to_owned(), entry);
+                }
+                Err(mut failure) => {
+                    failure.line = Some(source.line);
+                    failure.message = format!(
+                        "Could not load ruleset from {}: {}",
+                        source.url.host_str().unwrap_or_default(),
+                        failure.message
+                    );
+                    match &mut mode {
+                        LoadMode::Atomic => return Err(failure),
+                        LoadMode::Scheduled(errors) => errors.push(failure),
+                    }
+                }
             }
-            let json = run_decoder(
-                &decoder,
-                &["decompile", "stdin", "--output", "/dev/stdout"],
-                &body,
-            )
-            .await?;
-            let rules = tokio::task::spawn_blocking(move || translate(&json))
-                .await
-                .map_err(|_| invalid("could not translate the sing-box ruleset"))??;
-            let patterns: Vec<_> = rules
-                .iter()
-                .filter_map(|rule| match rule {
-                    Matcher::Regex(pattern) => Some(pattern),
-                    _ => None,
-                })
-                .collect();
-            if !patterns.is_empty() {
-                let check = serde_json::json!({"version":3,"rules":[{"domain_regex":patterns}]})
-                    .to_string();
-                run_decoder(
-                    &decoder,
-                    &["match", "stdin", "example.invalid"],
-                    check.as_bytes(),
-                )
-                .await?;
-            }
-            Ok(Arc::new(Ruleset {
-                checked_at: chrono::Utc::now().timestamp(),
-                rules,
-            }))
         }
-        .await;
-        loaded.insert(
-            source.key().to_owned(),
-            result.map_err(|mut failure| {
-                failure.line = Some(source.line);
-                failure.message = format!(
-                    "Could not load ruleset from {}: {}",
-                    source.url.host_str().unwrap_or_default(),
-                    failure.message
-                );
-                failure
-            })?,
-        );
+    }
+    if loaded.is_empty()
+        && let LoadMode::Scheduled(errors) = mode
+        && !errors.is_empty()
+    {
+        return Err(errors.remove(0));
     }
     Ok(loaded)
+}
+
+async fn load_one(
+    client: &reqwest::Client,
+    decoder: &Path,
+    source: &RulesetRef,
+    loader: &ChunkedLoader,
+) -> Result<Arc<Ruleset>, Failure> {
+    let _slot = loader.acquire().await;
+    let body = http::download(client, raw_url(&source.url), MAX_BINARY).await?;
+    if !body.starts_with(b"SRS") {
+        return Err(invalid("expected a binary sing-box ruleset"));
+    }
+    let json = run_decoder(
+        decoder,
+        &["decompile", "stdin", "--output", "/dev/stdout"],
+        &body,
+    )
+    .await?;
+    let rules = tokio::task::spawn_blocking(move || translate(&json))
+        .await
+        .map_err(|_| invalid("could not translate the sing-box ruleset"))??;
+    let patterns: Vec<_> = rules
+        .iter()
+        .filter_map(|rule| match rule {
+            Matcher::Regex(pattern) => Some(pattern),
+            _ => None,
+        })
+        .collect();
+    if !patterns.is_empty() {
+        let check =
+            serde_json::json!({"version":3,"rules":[{"domain_regex":patterns}]}).to_string();
+        run_decoder(
+            decoder,
+            &["match", "stdin", "example.invalid"],
+            check.as_bytes(),
+        )
+        .await?;
+    }
+    Ok(Arc::new(Ruleset {
+        checked_at: chrono::Utc::now().timestamp(),
+        rules,
+    }))
 }
 
 async fn run_decoder(decoder: &Path, args: &[&str], body: &[u8]) -> Result<Vec<u8>, Failure> {

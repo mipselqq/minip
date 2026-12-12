@@ -133,7 +133,6 @@ DialogWindow {
     }
 
     function refresh() {
-        feedback = ""
         refreshRequest = backend.request("refresh_rulesets", {text: draft.text})
     }
 
@@ -181,12 +180,8 @@ DialogWindow {
         if (!["completed", "failed", "cancelled"].includes(event.phase)) return
         refreshOperation = 0
         if (event.phase === "completed") {
-            feedback = qsTr("Rulesets refreshed")
             inspectedText = ""
             inspect()
-        } else {
-            feedback = event.phase === "cancelled" ? qsTr("Ruleset refresh cancelled")
-                : desktop.explain(event.failure || {})
         }
     }
 
@@ -203,7 +198,6 @@ DialogWindow {
         if (id === refreshRequest) {
             refreshRequest = 0
             if (ok) refreshOperation = data.operation
-            else feedback = desktop.explain(failure)
             return
         }
         requestId = 0
@@ -362,7 +356,7 @@ DialogWindow {
                 }
             }
             BusyIndicator {
-                running: editor.refreshOperation !== 0
+                running: editor.refreshRequest !== 0 || editor.refreshOperation !== 0
                 visible: running
                 Layout.preferredWidth: 22
                 Layout.preferredHeight: 22

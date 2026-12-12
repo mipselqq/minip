@@ -228,6 +228,7 @@ pub struct Settings {
     pub preferred_core: Core,
     pub background_balancing: bool,
     pub probes: Vec<Probe>,
+    pub refresh_parallelism: usize,
     pub auto_refresh: bool,
     pub refresh_interval_secs: u64,
     pub honor_source_interval: bool,
@@ -254,6 +255,7 @@ impl Default for Settings {
                     expect: Expect::JsonIp("ip".into()),
                 },
             ],
+            refresh_parallelism: 20,
             auto_refresh: false,
             refresh_interval_secs: 3600,
             honor_source_interval: true,
@@ -268,6 +270,8 @@ impl Default for Settings {
 }
 
 impl Settings {
+    pub const MAX_REFRESH_PARALLELISM: usize = 64;
+
     pub fn validate(&self) -> Result<()> {
         ensure!(
             !self.probes.is_empty() && self.probes.len() <= 16,
@@ -292,6 +296,11 @@ impl Settings {
             .into_iter()
             .all(|value| (1.0..=100.0).contains(&value)),
             "deadline multipliers must be between 1 and 100"
+        );
+        ensure!(
+            (1..=Self::MAX_REFRESH_PARALLELISM).contains(&self.refresh_parallelism),
+            "refresh parallelism must be between 1 and {}",
+            Self::MAX_REFRESH_PARALLELISM
         );
         ensure!(
             (60..=31_536_000).contains(&self.refresh_interval_secs),
@@ -952,6 +961,24 @@ pub fn publish(file: tempfile::NamedTempFile, path: &Path) -> Result<()> {
 mod tests {
     use super::*;
     use crate::profile::parse;
+
+    #[test]
+    fn refresh_parallelism_defaults_for_older_settings_and_validates() {
+        let mut settings: Settings = serde_json::from_str("{}").unwrap();
+        assert_eq!(settings.refresh_parallelism, 20);
+        for value in [
+            0,
+            1,
+            Settings::MAX_REFRESH_PARALLELISM,
+            Settings::MAX_REFRESH_PARALLELISM + 1,
+        ] {
+            settings.refresh_parallelism = value;
+            assert_eq!(
+                settings.validate().is_ok(),
+                matches!(value, 1 | Settings::MAX_REFRESH_PARALLELISM)
+            );
+        }
+    }
 
     #[test]
     fn ruleset_refresh_interval_defaults_for_older_settings_and_validates() {

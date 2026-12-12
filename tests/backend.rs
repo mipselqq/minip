@@ -624,6 +624,8 @@ async fn rulesets_block_startup_and_refresh_atomically() {
                 }
                 let mut io = BufReader::new(socket);
                 let mut line = String::new();
+                io.read_line(&mut line).await.unwrap();
+                let broken = line.starts_with("/broken.srs ");
                 loop {
                     line.clear();
                     match io.read_line(&mut line).await {
@@ -637,7 +639,11 @@ async fn rulesets_block_startup_and_refresh_atomically() {
                     let _ = io.read_u8().await;
                     return;
                 }
-                let body = bodies.lock().unwrap().clone();
+                let body = if broken {
+                    b"invalid".to_vec()
+                } else {
+                    bodies.lock().unwrap().clone()
+                };
                 let socket = io.get_mut();
                 let header = format!(
                     "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
@@ -737,7 +743,31 @@ async fn rulesets_block_startup_and_refresh_atomically() {
         translated("second.invalid")
     );
 
-    let automatic = format!("{text}?automatic");
+    let automatic = format!(
+        "{text}?automatic\nsrs:http://{address}/other.srs\nsrs:http://{address}/other.srs\nsrs:http://{address}/broken.srs"
+    );
+    // A bad draft link prevents publication of every change in that manual request.
+    let manual = wire
+        .command(json!({"command":"refresh_rulesets","text":automatic}))
+        .await["operation"]
+        .as_u64()
+        .unwrap();
+    let failed = wire.operation(manual).await;
+    assert_eq!(failed["phase"], "failed");
+    assert_eq!(failed["failure"]["line"], 6);
+    let links = wire
+        .command(json!({"command":"inspect_rulesets","text":automatic}))
+        .await;
+    assert!(
+        links["rulesets"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|link| link["rules"].is_null())
+    );
+    assert_eq!(hits.load(Ordering::SeqCst), 7);
+
+    // Independent scheduled sources still refresh when one of their peers fails.
     wire.command(json!({"command":"save_routing","name":"Automatic","text":automatic}))
         .await;
     settings["auto_refresh_rulesets"] = json!(true);
@@ -746,7 +776,7 @@ async fn rulesets_block_startup_and_refresh_atomically() {
     let event = wire
         .wait(|event| {
             event["phase"] == "refreshing_rulesets"
-                && event["operation"].as_u64().is_some_and(|id| id > operation)
+                && event["operation"].as_u64().is_some_and(|id| id > manual)
         })
         .await;
     let automatic_operation = event["operation"].as_u64().unwrap();
@@ -754,13 +784,24 @@ async fn rulesets_block_startup_and_refresh_atomically() {
         wire.operation(automatic_operation).await["phase"],
         "completed"
     );
-    assert_eq!(
-        wire.command(json!({"command":"inspect_rulesets","text":automatic}))
-            .await["rulesets"][0]["rules"],
-        translated("second.invalid")
-    );
-    assert_eq!(hits.load(Ordering::SeqCst), 5);
+    let inspected = wire
+        .command(json!({"command":"inspect_rulesets","text":automatic}))
+        .await;
+    let resolved = inspected["rulesets"].as_array().unwrap();
+    assert_eq!(resolved.len(), 4);
+    assert!(resolved[3]["rules"].is_null());
+    let diagnostic = wire
+        .wait(|event| event["event"] == "diagnostic" && event["failure"]["line"] == 6)
+        .await;
+    assert_eq!(diagnostic["failure"]["cause"], "invalid_response");
+    for link in &resolved[..3] {
+        assert_eq!(link["rules"], translated("second.invalid"));
+    }
+    assert_eq!(hits.load(Ordering::SeqCst), 10);
 
+    settings["auto_refresh_rulesets"] = json!(false);
+    wire.command(json!({"command":"apply_settings","settings":settings}))
+        .await;
     let archive = temp.path().join("rulesets.minip");
     let operation = wire
         .command(json!({"command":"export","path":archive}))
@@ -790,7 +831,7 @@ async fn rulesets_block_startup_and_refresh_atomically() {
             .await["rulesets"][0]["rules"],
         translated("second.invalid")
     );
-    assert_eq!(hits.load(Ordering::SeqCst), 5);
+    assert_eq!(hits.load(Ordering::SeqCst), 10);
 }
 
 #[tokio::test]
@@ -1037,6 +1078,156 @@ async fn clipboard_preview_is_read_only_and_manual_import_commits_once() {
     assert_eq!(after["profiles"][0]["name"], "one");
     assert_eq!(after["profiles"][1]["name"], "two");
     assert_eq!(after["profiles"][1]["group"], after["groups"][0]["id"]);
+}
+
+#[tokio::test]
+#[cfg_attr(not(test_cores), ignore = "requires MINIP_TEST_CORE_DIR")]
+async fn subscriptions_and_rulesets_share_one_batch_limit() {
+    let cores = std::env::var_os("MINIP_TEST_CORE_DIR").unwrap();
+    let temp = tempfile::tempdir().unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let mut wire = Wire::open(temp.path(), &cores).await;
+    let mut settings = wire.command(json!({"command":"snapshot"})).await["settings"].clone();
+    settings["refresh_parallelism"] = json!(3);
+    wire.command(json!({"command":"apply_settings","settings":settings}))
+        .await;
+
+    // Hold one subscription and two distinct rulesets open at the same time.
+    let accept = async || {
+        tokio::time::timeout(Duration::from_secs(3), listener.accept())
+            .await
+            .unwrap()
+            .unwrap()
+            .0
+    };
+    let subscription = wire
+        .command(json!({"command":"add_subscription","url":format!("{url}/list")}))
+        .await["operation"]
+        .as_u64()
+        .unwrap();
+    let _list = accept().await;
+    let text =
+        format!("default direct\n[proxy]\nsrs:{url}/a\nsrs:{url}/a\nsrs:{url}/b\nsrs:{url}/c");
+    let refresh = wire
+        .command(json!({"command":"refresh_rulesets","text":text}))
+        .await["operation"]
+        .as_u64()
+        .unwrap();
+    let (_first, _second) = (accept().await, accept().await);
+    assert!(
+        tokio::time::timeout(Duration::from_millis(150), listener.accept())
+            .await
+            .is_err()
+    );
+    for operation in [refresh, subscription] {
+        wire.command(json!({"command":"cancel", "operation":operation}))
+            .await;
+        assert_eq!(wire.operation(operation).await["phase"], "cancelled");
+    }
+    let inspected = wire
+        .command(json!({"command":"inspect_rulesets","text":text}))
+        .await;
+    assert!(
+        inspected["rulesets"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|link| link["rules"].is_null())
+    );
+    assert!(
+        tokio::time::timeout(Duration::from_millis(150), listener.accept())
+            .await
+            .is_err()
+    );
+}
+
+#[tokio::test]
+async fn scheduled_subscriptions_use_twenty_slots_by_default() {
+    let temp = tempfile::tempdir().unwrap();
+    let fixture = Fixture::new(temp.path()).await;
+    let mut store = minip_backend::state::Store::open(&temp.path().join("state")).unwrap();
+    let mut state = store.state.clone();
+    state.settings.auto_refresh = true;
+    for _ in 0..22 {
+        state.add_source(fixture.url("/list"), None).unwrap();
+    }
+    state.sources[0].automatic = false;
+    store.commit(state).unwrap();
+    drop(store);
+    fixture.delay_list.store(true, Ordering::Relaxed);
+    let mut wire = Wire::open(temp.path(), temp.path().as_os_str()).await;
+    fixture.wait_for_lists(20).await;
+    let mut batch = Vec::new();
+    for _ in 0..20 {
+        let started = wire.wait(|event| event["phase"] == "fetching").await;
+        batch.push(started["operation"].as_u64().unwrap());
+    }
+    for (i, id) in batch.into_iter().enumerate() {
+        wire.command(json!({"command":"cancel","operation":id}))
+            .await;
+        assert_eq!(wire.operation(id).await["phase"], "cancelled");
+        if i == 0 {
+            assert_eq!(fixture.lists.load(Ordering::Relaxed), 20);
+            fixture.delay_list.store(false, Ordering::Relaxed);
+        }
+    }
+    let next = wire.wait(|event| event["phase"] == "fetching").await;
+    assert_eq!(
+        wire.operation(next["operation"].as_u64().unwrap()).await["phase"],
+        "completed"
+    );
+    assert_eq!(fixture.lists.load(Ordering::Relaxed), 21);
+}
+
+#[tokio::test]
+async fn subscriptions_refresh_in_chunks_and_queued_work_is_cancellable() {
+    let temp = tempfile::tempdir().unwrap();
+    let fixture = Fixture::new(temp.path()).await;
+    let mut wire = Wire::open(temp.path(), temp.path().as_os_str()).await;
+    let url = fixture.url("/list");
+    let added = wire
+        .command(json!({"command":"import_text","text":format!("{url}\n").repeat(5)}))
+        .await;
+    let ids = added["operations"].as_array().unwrap();
+    assert_eq!(ids.len(), 5);
+    let mut sources = Vec::new();
+    for id in ids {
+        let added = wire.operation(id.as_u64().unwrap()).await;
+        assert_eq!(added["phase"], "completed");
+        sources.push(added["data"]["source"].clone());
+    }
+    let mut settings = wire.command(json!({"command":"snapshot"})).await["settings"].clone();
+    assert_eq!(settings["refresh_parallelism"], 20);
+    settings["refresh_parallelism"] = json!(2);
+    wire.command(json!({"command":"apply_settings","settings":settings}))
+        .await;
+    fixture.delay_list.store(true, Ordering::Relaxed);
+    let mut operations = Vec::new();
+    for source in sources {
+        let started = wire
+            .command(json!({"command":"refresh","source":source}))
+            .await;
+        operations.push(started["operation"].as_u64().unwrap());
+        if operations.len() <= 2 {
+            fixture.wait_for_lists(5 + operations.len()).await;
+        }
+    }
+    for index in [4, 0, 1] {
+        let id = operations[index];
+        wire.command(json!({"command":"cancel","operation":id}))
+            .await;
+        assert_eq!(wire.operation(id).await["phase"], "cancelled");
+        if index == 0 {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            assert_eq!(fixture.lists.load(Ordering::Relaxed), 7);
+            fixture.delay_list.store(false, Ordering::Relaxed);
+        }
+    }
+    for id in &operations[2..4] {
+        assert_eq!(wire.operation(*id).await["phase"], "completed");
+    }
+    assert_eq!(fixture.lists.load(Ordering::Relaxed), 9);
 }
 
 #[tokio::test]

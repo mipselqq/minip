@@ -32,6 +32,8 @@ Every connectivity test requires a validated HTTPS GET through the target profil
 
 ## Subscriptions
 
+Subscriptions and [remote rulesets](0003-routing.md#remote-rulesets) share one configurable batch limit. Start the next batch after the current one drains.
+
 Each URL owns its entries independently, including in manual groups. Name standalone groups once from the hostname or GitHub `owner/repository`. Refresh only that source and preserve its name. Configure automatic refresh by source and interval, optionally honoring the provider's interval.
 
 Bind additions and refreshes to the active gateway at fetch start, including DNS and redirects, regardless of entry points or verification. Use the host route only when no session is active. Gateway loss interrupts the fetch. Never retry directly. A newer refresh supersedes the earlier one. Failure or cancellation preserves committed data and user traffic.

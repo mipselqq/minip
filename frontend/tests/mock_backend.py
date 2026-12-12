@@ -45,7 +45,7 @@ conn = dict(phase="disconnected", network=network,
             intent=dict(requested=False, modes=dict(proxy=False, tun=False), selected=None))
 groups = [dict(id="a", name="Manual"), dict(id="b", name="Imported", managed_by="src")]
 settings = dict(preferred_core="xray", autostart=False, auto_refresh=False, background_balancing=False,
-    honor_source_interval=True, refresh_interval_secs=3600, auto_refresh_rulesets=False,
+    refresh_parallelism=20, honor_source_interval=True, refresh_interval_secs=3600, auto_refresh_rulesets=False,
     ruleset_refresh_interval_secs=3600,
     deadline_multipliers=dict(headers=2, body=2),
     probes=[dict(url="https://example.invalid/", expect=dict(type="ip"))],
@@ -164,7 +164,7 @@ for line in sys.stdin:
                         for sequence in range(start, end)], end - 1, dropped=3)
         reply(msg)
     elif cmd == "settings_context":
-        reply(msg, dict(defaults=settings, happ_user_agent="Happ/mock-preview"))
+        reply(msg, dict(defaults=settings, max_refresh_parallelism=64, happ_user_agent="Happ/mock-preview"))
     elif cmd == "defaults":
         reply(msg, settings)
     elif cmd == "select":

@@ -27,6 +27,7 @@ Item {
         case "authorizing_tun": return qsTr("Requesting system authorization for TUN")
         case "verifying": return qsTr("Verifying connection over HTTPS")
         case "scanning": return qsTr("Scanning profiles")
+        case "queued": return qsTr("Waiting for a refresh slot")
         case "fetching": return qsTr("Fetching subscription")
         case "resolving_rulesets": return qsTr("Resolving routing rulesets")
         case "refreshing_rulesets": return qsTr("Refreshing routing rulesets")

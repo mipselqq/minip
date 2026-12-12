@@ -9,6 +9,7 @@ use crate::{
     http::{self, Verified},
     platform::{self, Network},
     profile::{Import, parse},
+    refresh::ChunkedLoader,
     routing::{self, Action, Document, Matcher, RulesetRef, Rulesets},
     ruleset,
     runtime::{ConfiguredCore, CoreRequest, Proxy, Runner, Session, Traffic},
@@ -334,11 +335,6 @@ enum RefreshSource {
     Ruleset(String),
 }
 
-enum AutomaticFetch {
-    Subscription(Id),
-    Ruleset(RulesetRef),
-}
-
 struct RulesetRefresh {
     task: Task,
     result: Option<Result<Rulesets, Failure>>,
@@ -352,7 +348,8 @@ enum Completion {
         core: Core,
         tun: bool,
     },
-    Rulesets(u64, Result<Rulesets, Failure>),
+    Rulesets(u64, Result<Rulesets, Failure>, Vec<Failure>),
+    Fetching(u64),
     ScanProgress(u64, u64, Progress),
     ScanMetrics(u64, u64, ScanCounters),
     ScanCompleted(u64, u64, ResultSet),
@@ -471,6 +468,7 @@ pub struct Control {
     recovery_attempts: usize,
     connection_error: Option<Failure>,
     authorization: Option<(Intent, Id)>,
+    loader: Arc<ChunkedLoader>,
     fetches: HashMap<u64, (FetchTarget, Task)>,
     attempted_refresh: HashMap<RefreshSource, i64>,
     ruleset_sources: BTreeMap<String, RulesetRef>,
@@ -498,6 +496,7 @@ impl Control {
         let (cleanup, cleaned) = mpsc::unbounded_channel();
         let ruleset_sources = saved_ruleset_sources(&store.state);
         Self {
+            loader: Arc::new(ChunkedLoader::new(store.state.settings.refresh_parallelism)),
             store,
             runner,
             proxy_addr,
@@ -558,7 +557,7 @@ impl Control {
         }
         self.connection().await;
         loop {
-            let auto = self.automatic_refresh();
+            let auto = self.next_refresh();
             let rank_due = self.scan.as_ref().and_then(|scan| scan.ranks.due);
             let rank_pending = self
                 .scan
@@ -618,17 +617,7 @@ impl Control {
                     let mut refresh = self.ruleset_refresh.take().expect("ready ruleset refresh");
                     self.finish_ruleset_refresh(refresh.task.id, refresh.result.take().expect("ready result")).await;
                 }
-                _ = deadline(auto.as_ref().map(|(when, _)| *when)) => {
-                    match auto.map(|(_, target)| target) {
-                        Some(AutomaticFetch::Subscription(source)) => {
-                            let _ = self.start_fetch(FetchTarget::Refresh { source }).await;
-                        }
-                        Some(AutomaticFetch::Ruleset(source)) => {
-                            self.start_ruleset_refresh(vec![source]).await;
-                        }
-                        None => {}
-                    }
-                }
+                _ = deadline(auto) => self.refresh_due_sources().await,
                 _ = forward_user_traffic(self.proxy.as_ref(), relay, self.active.as_ref()) => {}
             }
         }
@@ -886,6 +875,7 @@ impl Control {
                 if matches!(command, Command::SettingsContext) {
                     return Ok(json!({
                         "defaults":defaults,
+                        "max_refresh_parallelism":Settings::MAX_REFRESH_PARALLELISM,
                         "happ_user_agent":defaults.identity.user_agent(http::happ_day()),
                     }));
                 }
@@ -1152,7 +1142,7 @@ impl Control {
                     self.stop_transition(false).await?;
                     self.connection().await;
                 }
-                let id = self.start_ruleset_refresh(sources).await;
+                let id = self.start_ruleset_refresh(sources, false).await;
                 return Ok(json!({"operation":id}));
             }
             Command::ApplySettings { settings } => {
@@ -1175,6 +1165,8 @@ impl Control {
                     }
                     return Err(error);
                 }
+                self.loader
+                    .set_limit(self.store.state.settings.refresh_parallelism);
                 let mut operation = None;
                 if balancing_changed {
                     self.health_by_profile.retain(|id, _| {
@@ -1686,6 +1678,7 @@ impl Control {
         } else {
             "starting_core"
         };
+        let loader = self.loader.clone();
         let proxy_port = self.proxy_addr.port();
         let tun = self.tun.clone();
         let log_context = core_log::Context {
@@ -1701,7 +1694,14 @@ impl Control {
                 }
                 if needs_rulesets {
                     let loaded = http::bound(gateway, async |address| {
-                        ruleset::load(&runner, &missing, address).await
+                        ruleset::load(
+                            &runner,
+                            &missing,
+                            address,
+                            &loader,
+                            ruleset::LoadMode::Atomic,
+                        )
+                        .await
                     })
                     .await?;
                     cached.extend(loaded.clone());
@@ -2391,10 +2391,6 @@ impl Control {
         if let FetchTarget::Refresh { source } = &target {
             self.cancel_refresh(source).await;
         }
-        ensure!(
-            self.fetches.len() < 4,
-            "four subscription operations are already running"
-        );
         let url = match &target {
             FetchTarget::Add { url, group } => {
                 state::subscription_url(url)?;
@@ -2422,9 +2418,12 @@ impl Control {
         let gateway = self.active.as_ref().map(Active::gateway);
         let operation = self.next_id();
         let identity = self.store.state.settings.identity.clone();
+        let loader = self.loader.clone();
         let tx = self.completed.clone();
         let handle = tokio::spawn(async move {
             let result = http::bound(gateway, async |route| {
+                let _slot = loader.acquire().await;
+                let _ = tx.send(Completion::Fetching(operation)).await;
                 let result = http::subscription(&url, route, &identity).await?;
                 let parsed = tokio::task::spawn_blocking(move || parse(&result.bytes))
                     .await
@@ -2451,7 +2450,7 @@ impl Control {
             ),
         );
         self.emit(
-            json!({"event":"operation","operation":operation,"phase":"fetching","route":epoch}),
+            json!({"event":"operation","operation":operation,"phase":"queued","route":epoch}),
         )
         .await;
         Ok(operation)
@@ -2481,28 +2480,25 @@ impl Control {
         )
     }
 
-    fn automatic_refresh(&self) -> Option<(Instant, AutomaticFetch)> {
-        let state = &self.store.state;
-        if !self.network.online() {
-            return None;
-        }
-        let now = chrono::Utc::now().timestamp();
-        let subscriptions = state
+    fn subscription_schedule(&self, now: i64) -> impl Iterator<Item = (i64, &Id)> {
+        let settings = &self.store.state.settings;
+        let enabled = settings.auto_refresh && self.fetches.len() < settings.refresh_parallelism;
+        self.store
+            .state
             .sources
             .iter()
-            .filter(|source| {
-                state.settings.auto_refresh && self.fetches.len() < 4
-                    && source.automatic
+            .filter(move |source| {
+                enabled && source.automatic
                     && !self.fetches.values().any(|(target, _)|
                         matches!(target, FetchTarget::Refresh { source:id } if *id == source.id))
             })
-            .map(|source| {
-                let interval = if state.settings.honor_source_interval {
+            .map(move |source| {
+                let interval = if settings.honor_source_interval {
                     source
                         .advertised_interval_secs
-                        .unwrap_or(state.settings.refresh_interval_secs)
+                        .unwrap_or(settings.refresh_interval_secs)
                 } else {
-                    state.settings.refresh_interval_secs
+                    settings.refresh_interval_secs
                 };
                 let due = self.refresh_due(
                     RefreshSource::Subscription(source.id.clone()),
@@ -2510,34 +2506,56 @@ impl Control {
                     interval,
                     now,
                 );
-                (due, AutomaticFetch::Subscription(source.id.clone()))
-            });
-        let rulesets = self
-            .ruleset_sources
-            .values()
-            .filter(|_| {
-                state.settings.auto_refresh_rulesets
-                    && self.ruleset_refresh.is_none()
-                    && self.transition.is_none()
-            })
-            .map(|source| {
-                (
-                    self.ruleset_due(source, now),
-                    AutomaticFetch::Ruleset(source.clone()),
-                )
-            });
-        subscriptions
-            .chain(rulesets)
-            .min_by_key(|(due, _)| *due)
-            .map(|(due, target)| {
-                (
-                    Instant::now() + Duration::from_secs(due.saturating_sub(now).max(0) as u64),
-                    target,
-                )
+                (due, &source.id)
             })
     }
 
-    async fn start_ruleset_refresh(&mut self, sources: Vec<RulesetRef>) -> u64 {
+    fn ruleset_schedule(&self, now: i64) -> impl Iterator<Item = (i64, &RulesetRef)> {
+        let enabled = self.store.state.settings.auto_refresh_rulesets
+            && self.ruleset_refresh.is_none()
+            && self.transition.is_none();
+        self.ruleset_sources
+            .values()
+            .filter(move |_| enabled)
+            .map(move |source| (self.ruleset_due(source, now), source))
+    }
+
+    fn next_refresh(&self) -> Option<Instant> {
+        if !self.network.online() {
+            return None;
+        }
+        let now = chrono::Utc::now().timestamp();
+        self.subscription_schedule(now)
+            .map(|(due, _)| due)
+            .chain(self.ruleset_schedule(now).map(|(due, _)| due))
+            .min()
+            .map(|due| Instant::now() + Duration::from_secs(due.saturating_sub(now).max(0) as u64))
+    }
+
+    async fn refresh_due_sources(&mut self) {
+        let now = chrono::Utc::now().timestamp();
+        let limit = self.loader.limit();
+        let subscriptions: Vec<_> = self
+            .subscription_schedule(now)
+            .filter(|(due, _)| *due <= now)
+            .take(limit.saturating_sub(self.fetches.len()))
+            .map(|(_, id)| id.clone())
+            .collect();
+        for source in subscriptions {
+            let _ = self.start_fetch(FetchTarget::Refresh { source }).await;
+        }
+        let rulesets: Vec<_> = self
+            .ruleset_schedule(now)
+            .filter(|(due, _)| *due <= now)
+            .take(limit)
+            .map(|(_, source)| source.clone())
+            .collect();
+        if !rulesets.is_empty() {
+            self.start_ruleset_refresh(rulesets, true).await;
+        }
+    }
+
+    async fn start_ruleset_refresh(&mut self, sources: Vec<RulesetRef>, automatic: bool) -> u64 {
         if let Some(previous) = self.ruleset_refresh.take() {
             let id = previous.task.id;
             drop(previous);
@@ -2558,12 +2576,19 @@ impl Control {
             .filter(|active| active.usable())
             .map(Active::gateway);
         let tx = self.completed.clone();
+        let loader = self.loader.clone();
         let handle = tokio::spawn(async move {
+            let mut errors = Vec::new();
             let result = http::bound(gateway, async |address| {
-                ruleset::load(&runner, &sources, address).await
+                let mode = if automatic {
+                    ruleset::LoadMode::Scheduled(&mut errors)
+                } else {
+                    ruleset::LoadMode::Atomic
+                };
+                ruleset::load(&runner, &sources, address, &loader, mode).await
             })
             .await;
-            let _ = tx.send(Completion::Rulesets(id, result)).await;
+            let _ = tx.send(Completion::Rulesets(id, result, errors)).await;
         });
         self.ruleset_refresh = Some(RulesetRefresh {
             task: Task { id, handle },
@@ -3019,6 +3044,8 @@ impl Control {
         self.ruleset_sources = saved_ruleset_sources(&self.store.state);
         self.archive.take();
         self.stop_scan(Failure::cancelled()).await;
+        self.loader
+            .set_limit(self.store.state.settings.refresh_parallelism);
         self.attempted_refresh.clear();
         self.health_by_profile.clear();
         self.recovery_attempts = 0;
@@ -3096,13 +3123,23 @@ impl Control {
                     self.starting(operation, phase, core, tun).await;
                 }
             }
-            Completion::Rulesets(id, result) => {
+            Completion::Fetching(id) => {
+                if self.fetches.contains_key(&id) {
+                    self.emit(json!({"event":"operation","operation":id,"phase":"fetching"}))
+                        .await;
+                }
+            }
+            Completion::Rulesets(id, result, errors) => {
                 if let Some(refresh) = self
                     .ruleset_refresh
                     .as_mut()
                     .filter(|refresh| refresh.task.id == id)
                 {
                     refresh.result = Some(result);
+                    for failure in errors {
+                        self.emit(json!({"event":"diagnostic","failure":failure}))
+                            .await;
+                    }
                 }
             }
             Completion::AuthorizingTun(id) => {
