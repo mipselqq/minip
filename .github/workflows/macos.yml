@@ -26,7 +26,7 @@ jobs:
     env:
       ARCH: ${{ matrix.arch }}
       MACOSX_DEPLOYMENT_TARGET: '14.0'
-      QT_VERSION: '6.8.3'
+      QT_VERSION: '6.10.2'
       MINIP_MACOS_QT_TESTS: 'ON'
       MINIP_MACOS_PRODUCTS: ${{ github.workspace }}/target/products
       CARGO_TARGET_DIR: ${{ github.workspace }}/target
@@ -52,6 +52,7 @@ jobs:
         with:
           version: ${{ env.QT_VERSION }}
           arch: clang_64
+          archives: qtbase qtdeclarative qtsvg qttranslations
           cache: true
           cache-key-prefix: qt-macos-${{ matrix.arch }}
       - name: Restore Qt client and GUI tests

@@ -24,10 +24,10 @@ The archives use ad hoc code signing. They have no Developer ID signature or App
 
 ## Build from source
 
-Install stable Rust, Xcode or Command Line Tools with the macOS SDK, CMake 3.21 or later and desktop Qt 6.4 or newer with Quick, Quick Controls 2, Quick Dialogs, Widgets and `macdeployqt`. Set `CMAKE_PREFIX_PATH` to the Qt installation and add its `bin` directory to `PATH`. For example, with the same Qt version as CI:
+Install stable Rust, Xcode or Command Line Tools with the macOS SDK, CMake 3.21 or later and desktop Qt 6.9.3 or newer with Quick, Quick Controls 2, Quick Dialogs, Widgets and `macdeployqt`. Earlier Qt releases may try to link the obsolete AGL framework. Set `CMAKE_PREFIX_PATH` to the Qt installation and add its `bin` directory to `PATH`. For example, with the same Qt version as CI:
 
 ```sh
-export CMAKE_PREFIX_PATH="$HOME/Qt/6.8.3/macos"
+export CMAKE_PREFIX_PATH="$HOME/Qt/6.10.2/macos"
 export PATH="$CMAKE_PREFIX_PATH/bin:$PATH"
 ./install-macos.sh --archive "$PWD/minip-macos-$(uname -m).tar.gz"
 ```

@@ -2,7 +2,7 @@
 
 Both platforms build this client. For a self-contained macOS application, use the [macOS installer](../macos/README.md). On macOS use Command in place of Ctrl.
 
-Build with Qt 6.4 or newer and the Quick, Quick Controls 2, Widgets, and Quick Dialogs runtime modules.
+Build with Qt 6.4 or newer on Linux or Qt 6.9.3 or newer on macOS and the Quick, Quick Controls 2, Widgets, and Quick Dialogs runtime modules.
 
 ```sh
 cmake -S frontend -B build/frontend -DCMAKE_BUILD_TYPE=Release
