@@ -397,10 +397,8 @@ struct ProbeCapacity {
 
 impl ProbeCapacity {
     fn new(metered: bool) -> Self {
-        use nix::sys::resource::{Resource, getrlimit};
-
-        let available = getrlimit(Resource::RLIMIT_NOFILE)
-            .map_or(1024, |(soft, _)| soft.saturating_sub(64))
+        let available = crate::platform::descriptor_limit()
+            .map_or(1024, |soft| soft.saturating_sub(64))
             .min(3072) as usize;
         let parallel = (if metered { 64 } else { MAX_PROBE_WINDOW }).min((available / 4).max(1));
         // The core with the most candidates needs one listener per profile,

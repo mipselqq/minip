@@ -1,16 +1,15 @@
 use crate::{
     adapter::{Core, select},
+    platform::{self, StateLock},
     profile::{Import, Profile, Rejection},
     routing::{self, Document, Matcher, Policy, Rulesets},
 };
 use anyhow::{Context, Result, bail, ensure};
-use nix::fcntl::{Flock, FlockArg};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, HashSet},
-    fs::{self, File, OpenOptions},
+    fs::File,
     io::{BufReader, BufWriter, Write},
-    os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt},
     path::{Path, PathBuf},
 };
 use url::Url;
@@ -187,9 +186,7 @@ impl Default for Identity {
             hwid: new_id(),
             model: "Desktop".into(),
             os: "Linux".into(),
-            os_version: std::fs::read_to_string("/proc/sys/kernel/osrelease")
-                .map(|os| os.trim().to_owned())
-                .unwrap_or_else(|_| "Linux".into()),
+            os_version: platform::happ_os_version(),
             http: HttpVersion::Auto,
             tls: TlsVersion::Auto,
         }
@@ -828,33 +825,13 @@ pub fn new_entry(group: Id, source: Option<Id>, profile: Profile) -> Entry {
 
 pub struct Store {
     path: PathBuf,
-    _lock: Flock<File>,
+    _lock: StateLock,
     pub state: State,
 }
 
 impl Store {
     pub fn open(dir: &Path) -> Result<Self> {
-        fs::DirBuilder::new()
-            .recursive(true)
-            .mode(0o700)
-            .create(dir)?;
-        ensure!(
-            dir.symlink_metadata()?.file_type().is_dir(),
-            "expected a state directory"
-        );
-        ensure!(
-            dir.metadata()?.permissions().mode() & 0o077 == 0,
-            "state directory must be private"
-        );
-        let lock = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .mode(0o600)
-            .open(dir.join("backend.lock"))?;
-        let lock = Flock::lock(lock, FlockArg::LockExclusiveNonblock)
-            .map_err(|(_, _)| anyhow::anyhow!("application state is already in use"))?;
+        let lock = platform::lock_state(dir)?;
         let path = dir.join("state.json");
         let state = match File::open(&path) {
             Ok(file) => read_file(file)?,
@@ -964,6 +941,7 @@ pub fn publish(file: tempfile::NamedTempFile, path: &Path) -> Result<()> {
 mod tests {
     use super::*;
     use crate::profile::parse;
+    use std::fs;
 
     #[test]
     fn refresh_parallelism_defaults_for_older_settings_and_validates() {

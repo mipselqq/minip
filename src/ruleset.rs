@@ -120,21 +120,19 @@ async fn load_one(
 }
 
 async fn run_decoder(decoder: &Path, args: &[&str], body: &[u8]) -> Result<Vec<u8>, Failure> {
+    let (stdout, reader) = crate::platform::reopenable_stdout()
+        .map_err(|_| invalid("could not open the sing-box ruleset output"))?;
     let mut child = Command::new(decoder)
         .arg("rule-set")
         .args(args)
         .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
+        .stdout(stdout)
         .stderr(Stdio::null())
         .kill_on_drop(true)
         .spawn()
         .map_err(|_| invalid("could not start the sing-box ruleset decoder"))?;
     let mut input = child.stdin.take().expect("piped decoder input");
-    let mut output = child
-        .stdout
-        .take()
-        .expect("piped decoder output")
-        .take(MAX_SOURCE as u64 + 1);
+    let mut output = reader.take(MAX_SOURCE as u64 + 1);
     let mut result = Vec::new();
     timeout(Duration::from_secs(12), async {
         let write = async move { input.write_all(body).await };

@@ -15,6 +15,7 @@ jobs:
     runs-on: ubuntu-24.04
     outputs:
       matrix: ${{ steps.commits.outputs.matrix }}
+      macos: ${{ steps.commits.outputs.macos }}
     steps:
       - uses: actions/checkout@v6
         with:
@@ -46,12 +47,14 @@ jobs:
                   continue
               matrix.append({
                   "sha": sha,
+                  "macos": bool(git("ls-tree", sha, "--", "install-macos.sh")),
                   "linux": bool(git("ls-tree", sha, "--", "frontend/CMakeLists.txt")),
               })
           if len(matrix) > 256:
               raise SystemExit("GitHub Actions allows 256 matrix jobs. Push commits in smaller batches.")
           with open(os.environ["GITHUB_OUTPUT"], "a") as out:
               print("matrix=" + json.dumps({"include": matrix}), file=out)
+              print("macos=" + json.dumps([item["sha"] for item in matrix if item["macos"]]), file=out)
           PY
 
   linux:
@@ -86,7 +89,7 @@ jobs:
             ~/.cache/minip/install/cores
             ~/.cargo/registry
             ~/.cargo/git
-          key: linux-${{ runner.arch }}-${{ hashFiles('Cargo.lock', 'install-linux.sh') }}
+          key: linux-${{ runner.arch }}-${{ hashFiles('Cargo.lock', 'install-linux.sh', 'packaging/cores.sh') }}
           restore-keys: linux-${{ runner.arch }}-
       - name: Build and verify installable archive
         if: matrix.linux
@@ -103,3 +106,14 @@ jobs:
           name: minip-linux-x86_64-${{ matrix.sha }}
           path: dist/*.tar.gz
           if-no-files-found: error
+
+  macos:
+    needs: commits
+    if: needs.commits.outputs.macos != '[]'
+    strategy:
+      fail-fast: false
+      matrix:
+        sha: ${{ fromJSON(needs.commits.outputs.macos) }}
+    uses: ./.github/workflows/macos.yml
+    with:
+      sha: ${{ matrix.sha }}

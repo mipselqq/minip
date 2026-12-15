@@ -252,8 +252,19 @@ bool Backend::openOutput()
     // QProcess reports finished when the child exits. Watch the pipe directly
     // so EOF invalidates the client's verification even if the child lingers.
     int descriptors[2];
+#ifdef Q_OS_MACOS
+    if (::pipe(descriptors) != 0)
+        return false;
+    if (::fcntl(descriptors[0], F_SETFD, FD_CLOEXEC) < 0
+        || ::fcntl(descriptors[1], F_SETFD, FD_CLOEXEC) < 0) {
+        ::close(descriptors[0]);
+        ::close(descriptors[1]);
+        return false;
+    }
+#else
     if (::pipe2(descriptors, O_CLOEXEC) != 0)
         return false;
+#endif
     m_readFd = descriptors[0];
     m_writeFd = descriptors[1];
     if (m_writeFd <= STDERR_FILENO) {

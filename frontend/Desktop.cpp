@@ -194,6 +194,13 @@ void Desktop::notify(const QString &title, const QString &message)
 
 bool Desktop::eventFilter(QObject *watched, QEvent *event)
 {
+#ifdef Q_OS_MACOS
+    if (watched == qApp && event->type() == QEvent::Quit && !m_backend.stopping()) {
+        event->ignore();
+        emit closeApplication(false);
+        return true;
+    }
+#endif
     if (watched == qApp && (event->type() == QEvent::ApplicationPaletteChange || event->type() == QEvent::ThemeChange)) {
         m_iconValid = false;
         updateTray();

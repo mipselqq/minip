@@ -16,21 +16,21 @@ use tokio::{
     sync::{mpsc, watch},
 };
 
-#[tokio::main]
-async fn main() {
-    if let Err(error) = run().await {
+fn main() {
+    if let Some(code) = platform::auxiliary_process() {
+        std::process::exit(code);
+    }
+    if let Err(error) = run() {
         eprintln!("minip-backend: {error:#}");
         std::process::exit(1);
     }
 }
 
+#[tokio::main]
 async fn run() -> Result<()> {
     let mut state_dir = platform::state_dir()?;
     let executable = std::env::current_exe()?;
-    let mut cores = executable
-        .parent()
-        .context("missing executable directory")?
-        .join("cores");
+    let mut cores = platform::core_dir(&executable);
     let mut proxy: SocketAddr = "127.0.0.1:10808".parse()?;
     let mut options = std::env::args_os().skip(1);
     while let Some(option) = options.next() {
@@ -57,10 +57,11 @@ async fn run() -> Result<()> {
         std::env::current_dir()?.join(cores)
     };
     let runner = Runner::new(cores)
+        .with_launcher(platform::CoreLauncher::for_backend(executable))
         .with_runtime(runtime)
         .with_proxy_port(proxy.port());
-    let initial = platform::snapshot().await;
-    let (network, monitor) = platform::monitor(initial.clone());
+    let (mut network, monitor) = platform::monitor().await;
+    let initial = network.borrow_and_update().clone();
     let (events, mut output) = mpsc::channel(32);
     let (command, requests) = mpsc::channel(16);
     let errors = events.downgrade();

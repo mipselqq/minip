@@ -1233,7 +1233,7 @@ mod tests {
         .unwrap();
         let local = &config["outbounds"][0];
         assert_eq!(local["server_ports"], json!(["20000:20000", "21000:21003"]));
-        assert_eq!(local["bind_interface"], "lo");
+        assert_eq!(local["bind_interface"], crate::platform::LOOPBACK_INTERFACE);
         assert_eq!(config["route"]["default_interface"], "eth0");
         assert!(config["outbounds"][1]["bind_interface"].is_null());
     }
@@ -1249,17 +1249,26 @@ mod tests {
             match core {
                 Core::Xray => {
                     let targets = &config["outbounds"];
-                    assert_eq!(targets[1]["streamSettings"]["sockopt"]["interface"], "lo");
+                    assert_eq!(
+                        targets[1]["streamSettings"]["sockopt"]["interface"],
+                        crate::platform::LOOPBACK_INTERFACE
+                    );
                     assert_eq!(targets[2]["streamSettings"]["sockopt"]["interface"], "eth0");
                 }
                 Core::SingBox => {
                     assert_eq!(config["route"]["default_interface"], "eth0");
-                    assert_eq!(config["outbounds"][0]["bind_interface"], "lo");
+                    assert_eq!(
+                        config["outbounds"][0]["bind_interface"],
+                        crate::platform::LOOPBACK_INTERFACE
+                    );
                     assert!(config["outbounds"][1]["bind_interface"].is_null());
                 }
                 Core::Mihomo => {
                     assert_eq!(config["interface-name"], "eth0");
-                    assert_eq!(config["proxies"][0]["interface-name"], "lo");
+                    assert_eq!(
+                        config["proxies"][0]["interface-name"],
+                        crate::platform::LOOPBACK_INTERFACE
+                    );
                     assert!(config["proxies"][1]["interface-name"].is_null());
                 }
             }

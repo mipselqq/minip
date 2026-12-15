@@ -1,0 +1,134 @@
+name: macOS
+
+on:
+  workflow_call:
+    inputs:
+      sha:
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  archive:
+    name: macOS ${{ matrix.arch }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: xcode-27
+            arch: arm64
+          - runner: macos-26-intel
+            arch: x86_64
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 40
+    env:
+      ARCH: ${{ matrix.arch }}
+      MACOSX_DEPLOYMENT_TARGET: '14.0'
+      QT_VERSION: '6.8.3'
+      MINIP_MACOS_QT_TESTS: 'ON'
+      MINIP_MACOS_PRODUCTS: ${{ github.workspace }}/target/products
+      CARGO_TARGET_DIR: ${{ github.workspace }}/target
+      MINIP_TEST_CORE_DIR: ${{ github.workspace }}/target/minip.app/Contents/Helpers
+      ARCHIVE: dist/minip-macos-${{ matrix.arch }}-${{ inputs.sha }}.tar.gz
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ inputs.sha }}
+          persist-credentials: false
+      - name: Check host and select stable Rust
+        run: |
+          test "$(uname -m)" = "$ARCH"
+          sw_vers
+          xcrun swift --version
+          rustup toolchain install stable --profile minimal
+          echo RUSTUP_TOOLCHAIN=stable >> "$GITHUB_ENV"
+          echo "$(brew --prefix openssl@3)/bin" >> "$GITHUB_PATH"
+          echo "RUST_VERSION=$(rustc +stable --version | cut -d ' ' -f 2)" >> "$GITHUB_ENV"
+          echo "SDK=$(xcrun --sdk macosx --show-sdk-build-version)-$(xcodebuild -version | tail -1 | awk '{print $NF}')" >> "$GITHUB_ENV"
+      - name: Install Qt for macOS
+        uses: jurplel/install-qt-action@b344308e4483fc892e0d27b3cd1b173ebdd95f06
+        with:
+          version: ${{ env.QT_VERSION }}
+          arch: clang_64
+          cache: true
+          cache-key-prefix: qt-macos-${{ matrix.arch }}
+      - name: Restore Qt client and GUI tests
+        id: gui
+        uses: actions/cache/restore@v6
+        with:
+          path: &gui-products |
+            target/products/minip
+            target/products/minip_frontend_test
+          key: gui-${{ matrix.arch }}-${{ env.SDK }}-qt${{ env.QT_VERSION }}-${{ hashFiles('frontend/**', 'install-macos.sh') }}
+      - name: Restore backend, network observer and Rust tests
+        id: backend
+        uses: actions/cache@v6
+        with:
+          path: |
+            target/products/minip-backend
+            target/products/minip-tun-helper
+            target/products/minip-network
+            target/backend-tests
+          key: backend-${{ matrix.arch }}-${{ env.SDK }}-${{ env.RUST_VERSION }}-${{ hashFiles('Cargo.*', 'build.rs', 'src/**', 'tests/**', 'test_subs.txt', 'macos/backend/**', 'install-macos.sh', '.github/test-macos-backend.sh') }}
+      - name: Restore downloaded cores
+        uses: actions/cache@v6
+        with:
+          path: ~/Library/Caches/org.minip.desktop/install/*/cores
+          key: cores-${{ matrix.arch }}-${{ hashFiles('packaging/cores.sh') }}
+      - uses: actions/cache/restore@v6
+        if: steps.backend.outputs.cache-hit != 'true'
+        id: cache
+        with:
+          path: &build-cache |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target/release/deps
+            target/release/build
+            target/release/.fingerprint
+          key: macos-${{ matrix.arch }}-${{ env.RUST_VERSION }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: macos-${{ matrix.arch }}-${{ env.RUST_VERSION }}-
+      - name: Build Qt and Rust in parallel and deploy Qt into the archive
+        run: |
+          mkdir -p dist target
+          export CMAKE_PREFIX_PATH="$QT_ROOT_DIR"
+          ./install-macos.sh --archive "$ARCHIVE"
+      - uses: actions/cache/save@v6
+        if: steps.gui.outputs.cache-hit != 'true'
+        with:
+          path: *gui-products
+          key: ${{ steps.gui.outputs.cache-primary-key }}
+      - uses: actions/cache/save@v6
+        if: >-
+          !cancelled() && steps.cache.outcome == 'success' &&
+          steps.cache.outputs.cache-hit != 'true' && hashFiles('target/release/minip-backend') != ''
+        with:
+          path: *build-cache
+          key: ${{ steps.cache.outputs.cache-primary-key }}
+      - name: Test the shared Qt client against the protocol fixture
+        run: |
+          QT_QPA_PLATFORM=offscreen QT_QUICK_BACKEND=software MINIP_BACKEND="$PWD/frontend/tests/mock_backend.py" \
+            target/products/minip_frontend_test incompatibleBackend stdoutClosure connectionTests columnFilters
+      - name: Verify installation, standalone Qt client and bundled cores
+        if: ${{ !cancelled() && hashFiles('dist/*.tar.gz') != '' }}
+        run: |
+          tar -xzf "$ARCHIVE" -C target minip.app/Contents/Helpers
+          mv "$QT_ROOT_DIR" "$QT_ROOT_DIR.disabled"
+          trap 'mv "$QT_ROOT_DIR.disabled" "$QT_ROOT_DIR"' EXIT
+          bash .github/check-macos-archive.sh "$ARCHIVE" &
+          installer=$!
+          status=0
+          bash .github/test-macos-backend.sh || status=1
+          wait "$installer" || status=1
+          exit "$status"
+      - name: Check utun forwarding and cancellation
+        if: ${{ !cancelled() && hashFiles('dist/*.tar.gz') != '' && hashFiles('target/backend-tests/lib-minip_backend') != '' }}
+        run: |
+          test -x /Library/PrivilegedHelperTools/org.minip.tun/sing-box
+          sudo -n target/backend-tests/lib-minip_backend --ignored --exact tun::macos::tests::utun_forwards_and_releases_test_routes
+      - uses: actions/upload-artifact@v7
+        with:
+          name: minip-macos-${{ matrix.arch }}-${{ inputs.sha }}
+          path: dist/*.tar.gz
+          if-no-files-found: error

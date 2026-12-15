@@ -837,8 +837,12 @@ async fn rulesets_block_startup_and_refresh_atomically() {
 #[tokio::test]
 async fn autostart_reconciles_legacy_entry_to_the_installed_gui() {
     let temp = tempfile::tempdir().unwrap();
-    let config = temp.path().join("config/autostart");
-    let entry = config.join("minip.desktop");
+    #[cfg(target_os = "linux")]
+    let entry = temp.path().join("config/autostart/minip.desktop");
+    #[cfg(target_os = "macos")]
+    let entry = temp
+        .path()
+        .join("Library/LaunchAgents/org.minip.login.plist");
     let mut wire = Wire::open(temp.path(), temp.path().as_os_str()).await;
     let mut settings = wire.command(json!({"command":"snapshot"})).await["settings"].clone();
     assert!(!entry.exists());
@@ -849,7 +853,13 @@ async fn autostart_reconciles_legacy_entry_to_the_installed_gui() {
     let gui = std::fs::canonicalize(env!("CARGO_BIN_EXE_minip-backend"))
         .unwrap()
         .with_file_name("minip");
+    #[cfg(target_os = "linux")]
     let expected = format!("Exec=\"{}\" --tray", gui.display());
+    #[cfg(target_os = "macos")]
+    let expected = format!(
+        "<key>ProgramArguments</key><array><string>{}</string><string>--tray</string></array>",
+        gui.display()
+    );
     let check_entry = || {
         let contents = std::fs::read_to_string(&entry).unwrap();
         assert!(contents.lines().any(|line| line == expected), "{contents}");
@@ -1771,6 +1781,7 @@ async fn speedtest_confirms_on_slow_and_fast_links_and_keeps_results_on_cancel()
     }
     wire.command(json!({"command":"paste","group":group,"text":additional.join("\n")}))
         .await;
+    settings["deadline_multipliers"] = json!({"headers":10.0, "body":10.0});
     wire.command(json!({"command":"apply_settings","settings":settings}))
         .await;
     let state = wire.command(json!({"command":"snapshot"})).await;
@@ -2170,6 +2181,7 @@ impl Wire {
             .arg(cores)
             .args(["--proxy", &proxy.to_string()])
             .env("XDG_CONFIG_HOME", temp.join("config"))
+            .env("HOME", temp)
             .env("SSL_CERT_FILE", temp.join("cert.pem"))
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -2381,9 +2393,12 @@ impl Fixture {
                         for chunk in bytes.chunks(32_000) {
                             sent += chunk.len();
                             let wait = Duration::from_secs_f64(sent as f64 / rate as f64);
-                            tokio::select! {
-                                _ = socket.read_u8() => break,
-                                _ = tokio::time::sleep_until(start + wait) => {}
+                            let deadline = start + wait;
+                            if deadline > tokio::time::Instant::now() {
+                                tokio::select! {
+                                    _ = socket.read_u8() => break,
+                                    _ = tokio::time::sleep_until(deadline) => {}
+                                }
                             }
                             if socket.write_all(chunk).await.is_err() {
                                 break;
@@ -2512,4 +2527,51 @@ fn certificate(temp: &Path) -> TlsAcceptor {
         )
         .unwrap();
     TlsAcceptor::from(Arc::new(config))
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn closing_the_supervisor_lease_reaps_only_its_core() {
+    use nix::{errno::Errno, sys::signal::kill, unistd::Pid};
+
+    async fn start() -> (tokio::process::Child, Pid) {
+        let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_minip-backend"))
+            .args([
+                "--supervise-core",
+                "/bin/sh",
+                "-c",
+                "echo $$; exec /bin/sleep 15",
+            ])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut line = String::new();
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            BufReader::new(child.stdout.take().unwrap()).read_line(&mut line),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let pid = Pid::from_raw(line.trim().parse().unwrap());
+        let supervisor = Pid::from_raw(child.id().unwrap().try_into().unwrap());
+        assert_eq!(nix::unistd::getsid(Some(pid)).unwrap(), supervisor);
+        assert_eq!(nix::unistd::getpgid(Some(pid)).unwrap(), supervisor);
+        (child, pid)
+    }
+    async fn stop((mut child, pid): (tokio::process::Child, Pid)) {
+        drop(child.stdin.take());
+        let status = tokio::time::timeout(Duration::from_secs(3), child.wait())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(status.success());
+        assert_eq!(kill(pid, None), Err(Errno::ESRCH));
+    }
+    let first = start().await;
+    let second = start().await;
+    stop(first).await;
+    assert_eq!(kill(second.1, None), Ok(()));
+    stop(second).await;
 }

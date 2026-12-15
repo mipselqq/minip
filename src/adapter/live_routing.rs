@@ -3,13 +3,12 @@ use super::{
 };
 use crate::{
     failure::{Cause, Failure, Scope, Stage},
+    platform::ControllerSocket,
     profile::Profile,
     routing::Policy,
 };
 use serde_json::{Value, json};
 use std::{
-    fs::File,
-    os::fd::AsRawFd,
     path::{Path, PathBuf},
     process::Stdio,
     time::Duration,
@@ -17,11 +16,11 @@ use std::{
 use tokio::{io::AsyncWriteExt, process::Command, time::timeout};
 use uuid::Uuid;
 
-const CORE_SOCKET: &str = "/proc/self/cwd/routing.sock";
 const APPLY_LIMIT: Duration = Duration::from_secs(5);
 
 pub(crate) struct LiveReload {
     driver: Driver,
+    socket: ControllerSocket,
     interface: Option<String>,
     can_replace_outbound: bool,
 }
@@ -34,7 +33,6 @@ enum Driver {
     },
     Mihomo {
         client: reqwest::Client,
-        _directory: File,
     },
 }
 
@@ -66,11 +64,16 @@ impl LiveReload {
         config: &mut Value,
         interface: Option<&str>,
     ) -> Option<(Self, NativeConfig)> {
+        if core == Core::SingBox {
+            return None;
+        }
+        let socket = ControllerSocket::open(directory).ok()?;
+        let listen = socket.listen_path();
         let (driver, can_replace_outbound) = match core {
             Core::Xray => {
                 config["api"] = json!({
                     "tag":"minip-api",
-                    "listen":CORE_SOCKET,
+                    "listen":listen,
                     "services":["RoutingService","HandlerService"]
                 });
                 let can_replace = config.get("observatory").is_none()
@@ -89,32 +92,22 @@ impl LiveReload {
             }
             // Reloading a WireGuard outbound can leave two devices competing for its peer.
             Core::Mihomo if config["proxies"][0]["type"] != "wireguard" => {
-                let directory = File::open(directory).ok()?;
-                let socket = PathBuf::from(format!(
-                    "/proc/self/fd/{}/routing.sock",
-                    directory.as_raw_fd()
-                ));
                 let client = reqwest::Client::builder()
-                    .unix_socket(socket)
+                    .unix_socket(socket.client_path())
                     .no_proxy()
                     .redirect(reqwest::redirect::Policy::none())
                     .timeout(APPLY_LIMIT)
                     .build()
                     .ok()?;
-                config["external-controller-unix"] = json!(CORE_SOCKET);
-                (
-                    Driver::Mihomo {
-                        client,
-                        _directory: directory,
-                    },
-                    true,
-                )
+                config["external-controller-unix"] = json!(listen);
+                (Driver::Mihomo { client }, true)
             }
             Core::Mihomo | Core::SingBox => return None,
         };
         Some((
             Self {
                 driver,
+                socket,
                 interface: interface.map(str::to_owned),
                 can_replace_outbound,
             },
@@ -221,6 +214,7 @@ impl LiveReload {
             let result = xray_command(
                 binary,
                 directory,
+                self.socket.listen_path(),
                 "ado",
                 Some(json!({"outbounds":[outbound]})),
                 None,
@@ -271,9 +265,16 @@ impl LiveReload {
         } = &self.driver
             && removed.proxy_tag != kept.proxy_tag
         {
-            xray_command(binary, directory, "rmo", None, Some(&removed.proxy_tag))
-                .await
-                .map_err(|_| unconfirmed(Core::Xray))?;
+            xray_command(
+                binary,
+                directory,
+                self.socket.listen_path(),
+                "rmo",
+                None,
+                Some(&removed.proxy_tag),
+            )
+            .await
+            .map_err(|_| unconfirmed(Core::Xray))?;
         }
         Ok(())
     }
@@ -286,6 +287,7 @@ impl LiveReload {
                 xray_command(
                     binary,
                     directory,
+                    self.socket.listen_path(),
                     "adrules",
                     Some(json!({"routing":config.config["routing"]})),
                     None,
@@ -319,6 +321,7 @@ impl LiveReload {
 async fn xray_command(
     binary: &Path,
     directory: &Path,
+    socket: &Path,
     command: &str,
     config: Option<Value>,
     tag: Option<&str>,
@@ -329,7 +332,7 @@ async fn xray_command(
         .args([
             "api",
             command,
-            &format!("--server=unix:{CORE_SOCKET}"),
+            &format!("--server=unix:{}", socket.display()),
             "--timeout=3",
         ])
         .args(tag)

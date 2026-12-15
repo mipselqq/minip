@@ -9,12 +9,10 @@ I'm tired of other clients. Here's a desktop client that doesn't suck balls.
 - **Reliable connections.** Recover after sleep, network changes, and temporary outages.
 - **A stable app.** A VPN core crash should leave the app open and able to recover.
 - **No lies** Coherent state management and connection checks. Connected means a real request made it through the VPN.
-- **Native UI.** Use desktop Qt controls and follow the system theme.
+- **Native UI.** Share one Qt Quick interface across Linux and macOS, following the system theme and desktop conventions.
 - **Save battery.** Keep background work light and stop redrawing the interface when the window is hidden.
 - **A small, maintainable codebase.** Keep the code easy to read and change.
 - **Independent components.** Keep the interface, connection logic, and VPN cores separate so each can evolve on its own.
-
-**Linux only today.** Vibe-coded and tested on my Linux machine. The design leaves room for ports to other desktop systems.
 
 ## Features
 
@@ -29,3 +27,9 @@ I'm tired of other clients. Here's a desktop client that doesn't suck balls.
 ## Install on Linux
 
 From an extracted Linux bundle or the source checkout, run `./install-linux.sh`. For a system-wide install with TUN support, run `./install-linux.sh --system`. See the [installation and build notes](docs/backend-protocol.md#linux-installation-paths).
+
+## Install on macOS
+
+From a source checkout or an extracted macOS bundle, run `./install-macos.sh` and open `~/Applications/minip.app`. For TUN, run `./install-macos.sh --system` and open `/Applications/minip.app`. The first TUN connection asks for administrator approval. TUN changes routing for the whole Mac.
+
+[GitHub Actions](https://github.com/mipselqq/minip/actions/workflows/build.yml) builds separate archives for Apple Silicon (`arm64`) and Intel (`x86_64`). The current bundled cores require macOS 26 or later. These builds use ad hoc signatures and have no Apple notarization. See the [macOS build and installation notes](macos/README.md) for prerequisites, older systems and diagnostics.

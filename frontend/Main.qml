@@ -421,6 +421,12 @@ ApplicationWindow {
     }
 
     Shortcut {
+        sequence: "Ctrl+,"
+        enabled: Qt.platform.os === "osx" && window.canUseTableShortcut && backend.ready && window.loadedUi
+        onActivated: window.editSettings()
+    }
+
+    Shortcut {
         id: filterShortcut
         sequence: "Ctrl+F"
         autoRepeat: false

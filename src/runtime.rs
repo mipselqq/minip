@@ -5,18 +5,14 @@ use crate::{
     connections::{Connections, Direction, Ingress, Observer, RELAY_LIMIT},
     core_log::{self, LogHub, Origin},
     failure::{Cause, Failure, Scope, Stage},
+    platform::{self, CoreLauncher},
     profile::Profile,
     redaction::Redactor,
     routing::Policy,
 };
-use nix::{
-    sys::{prctl, signal::Signal},
-    unistd::{getpid, getppid},
-};
 use std::{
     io,
     net::{Ipv4Addr, SocketAddr, TcpListener as StdListener},
-    os::unix::{fs::OpenOptionsExt, process::CommandExt},
     path::{Path, PathBuf},
     process::Stdio,
     sync::{
@@ -28,7 +24,6 @@ use std::{
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpStream},
-    process::Command,
     sync::{Mutex as AsyncMutex, OwnedMutexGuard, Semaphore, watch},
     time::{Instant, sleep, timeout},
 };
@@ -69,6 +64,7 @@ pub(crate) enum ConfiguredCore {
 #[derive(Clone)]
 pub struct Runner {
     dir: PathBuf,
+    launcher: CoreLauncher,
     slots: Arc<Semaphore>,
     test_traffic: Arc<AsyncMutex<()>>,
     runtime: Option<PathBuf>,
@@ -81,6 +77,7 @@ impl Runner {
     pub fn new(dir: PathBuf) -> Self {
         Self {
             dir,
+            launcher: Default::default(),
             slots: Arc::new(Semaphore::new(12)),
             test_traffic: Arc::new(AsyncMutex::new(())),
             runtime: None,
@@ -88,6 +85,11 @@ impl Runner {
             proxy_port: 0,
             background_balancing: false,
         }
+    }
+
+    pub fn with_launcher(mut self, launcher: CoreLauncher) -> Self {
+        self.launcher = launcher;
+        self
     }
 
     pub fn with_runtime(mut self, runtime: PathBuf) -> Self {
@@ -285,10 +287,11 @@ impl Runner {
         write_config(directory.path(), &config)
             .map_err(|_| startup("could not write core configuration"))?;
         drop(reserved);
-        let mut child = owned_command(&binary)
+        let mut child = self
+            .launcher
+            .command(&binary)
             .current_dir(directory.path())
             .args(core.arguments(false))
-            .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
@@ -302,11 +305,12 @@ impl Runner {
         let (done_sender, done_receiver) = watch::channel(None);
         let process_stop = stop.clone();
         let pid = child.id();
+        let mut child = platform::CoreChild::new(child);
         tokio::spawn(async move {
             let failure = tokio::select! {
                 biased;
                 _ = process_stop.cancelled() => {
-                    let _ = child.kill().await;
+                    child.stop().await;
                     Failure::interrupted()
                 }
                 status = child.wait() => {
@@ -391,30 +395,8 @@ fn startup(message: impl Into<String>) -> Failure {
 }
 
 pub fn write_config(dir: &Path, config: &serde_json::Value) -> io::Result<()> {
-    let file = std::fs::OpenOptions::new()
-        .create_new(true)
-        .write(true)
-        .mode(0o600)
-        .open(dir.join("config.json"))?;
+    let file = platform::create_private_file(dir.join("config.json"))?;
     serde_json::to_writer(file, config).map_err(io::Error::other)
-}
-
-pub fn owned_command(path: &Path) -> Command {
-    let mut command = std::process::Command::new(path);
-    let parent = getpid();
-    // Only async-signal-safe syscalls run here between fork and exec.
-    unsafe {
-        command.pre_exec(move || {
-            prctl::set_pdeathsig(Signal::SIGKILL)?;
-            if getppid() != parent {
-                return Err(io::Error::from_raw_os_error(nix::libc::ESRCH));
-            }
-            Ok(())
-        });
-    }
-    let mut command = Command::from(command);
-    command.kill_on_drop(true);
-    command
 }
 
 async fn socks_ready(address: SocketAddr) -> bool {

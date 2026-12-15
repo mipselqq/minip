@@ -2,7 +2,7 @@
 
 Protocol **1** uses newline-delimited UTF-8 JSON over a single child process's standard input and output. Start `minip-backend` as a child process, read stdout continuously, and keep stderr separate. A state directory has one backend owner. Send requests with an unsigned integer `id`; replies carry the same number in `reply`. Backend-issued operation and session numbers belong to that process. Events can arrive before their command's reply.
 
-The first line is a `hello` event with `protocol:1`, `proxy:null`, `max_request_bytes`, a `capabilities` array and a static `catalog`. The current capabilities are `core_logs`, `connection_modes`, `session_traffic`, `speedtest`, `defaults` and `settings_context`. The GUI and backend ship together. The Qt client requires the limit and the catalog at startup and rejects older handshakes that lack them. Use the catalog for the lifetime of that backend process.
+The first line is a `hello` event with `protocol:1`, `proxy:null`, `max_request_bytes`, a `capabilities` array and a static `catalog`. The current capabilities are `core_logs`, `connection_modes`, `session_traffic`, `speedtest`, `defaults` and `settings_context`. The GUI and backend ship together. Both desktop clients require the limit and the catalog at startup and reject older handshakes that lack them. Use the catalog for the lifetime of that backend process.
 
 - `cores` lists the adapters in preference-menu order. Each has a stable `value` used in settings, sessions and logs, a display `name` and a plain-text `description`. The adapter decision for a profile comes from its snapshot row.
 - `routes` lists read-only built-ins with `id`, `name` and `text`. Append the snapshot’s custom `rules` to this list. Initialize new drafts with `new_route_text`.
@@ -75,7 +75,7 @@ Check the serialized UTF-8 request including its newline against `max_request_by
 
 `snapshot` includes `revision`, `connection`, `settings`, `groups`, `sources`, `profiles`, `routing`, `rules`, `ui`, the effective subscription `user_agent`, and the scan fields below. Profiles and groups arrive in stored order. Profile rows carry `id`, `group`, nullable `source`, `name`, `protocol`, `has_profile_url`, `missing`, `adapter` (core and explanation), `rx` and `tx`. An active row uses the actual core from the connection event. A `state_changed` event carries the committed revision and a domain. A client can coalesce those events into a request for the latest snapshot.
 
-`select` updates persisted selection while disconnected. Qt keeps transient table selection independently and can call `connect` on any row. `connection` events and snapshots share these fields.
+`select` updates persisted selection while disconnected. Each client keeps transient table selection independently and can call `connect` on any row. `connection` events and snapshots share these fields.
 
 - `intent` contains `selected` (ID or null), `requested` and `modes` (the `proxy` and `tun` booleans). `phase` is `disconnected`, `waiting_for_network`, `starting`, `active` or `recovering`. `pending` is an operation ID during a switch and `pending_intent` contains its desired intent. Both fields are null when no connection change is pending. `cleanup` counts resources still closing in the background. `failure` and `retry_in_ms` are nullable.
 - `can_connect` indicates whether a profile may be activated with the desired entry points. `can_disconnect` includes pending connections and recovery. Use the same values for menus, tray and toolbar.
@@ -120,7 +120,7 @@ Each distinct ruleset URL is fetched once per operation. Manual refresh and star
 
 Subscription fetches choose their route at operation start. An active session routes the complete GET and redirects through its forced-profile gateway, using proxy-side name resolution. Without an active session the host resolves and dials. Session interruption ends the fetch. The Happ preset uses a pinned 4.8.3 identity with UTC+3 day parity. Device headers and URL basic auth stay within the original origin. Parser diagnostics carry a one-based `entry`, a redacted `reason` and an optional `link` containing only the scheme and safely parsed endpoint. The original link, URL credentials, path, query and fragment are excluded from diagnostics.
 
-A refresh commits only the affected source, marking an omitted active profile missing and removing all other omitted entries. A newer refresh supersedes a pending refresh of that source. An exact configuration match or an unambiguous same-name, same-protocol, same-endpoint update retains the existing profile ID. A fresh profile-scoped GET failure on a missing active entry can emit `notification` with `kind:missing_profile_verification_failed`, the failed profile's `profile` ID and `name`, and optional `replacement` with ID and name. Qt displays the desktop notification. Client, network and service failures alone cannot trigger that switch. The replacement is selected from eligible profiles by current-network measurement or by random choice. A profile-scoped failure from a matching committed Connection Test excludes a candidate even when its previous Site Rank is retained.
+A refresh commits only the affected source, marking an omitted active profile missing and removing all other omitted entries. A newer refresh supersedes a pending refresh of that source. An exact configuration match or an unambiguous same-name, same-protocol, same-endpoint update retains the existing profile ID. A fresh profile-scoped GET failure on a missing active entry can emit `notification` with `kind:missing_profile_verification_failed`, the failed profile's `profile` ID and `name`, and optional `replacement` with ID and name. The client displays the desktop notification. Client, network and service failures alone cannot trigger that switch. The replacement is selected from eligible profiles by current-network measurement or by random choice. A profile-scoped failure from a matching committed Connection Test excludes a candidate even when its previous Site Rank is retained.
 
 An explicit disconnect or a successful switch removes a departing missing profile and its measurements in the same revision as the connection change. The backend emits `state_changed` so clients can refresh the profile list and group counts.
 
@@ -178,6 +178,14 @@ The `core_logs` capability advertises opt-in replay and live updates through the
 
 Logging tests use synthetic credentials and fixtures based on output from the three supported releases. Coverage includes stdout/stderr and instance metadata, concurrent capture with and without a subscriber, replay and loss, TUN forwarding before readiness, and real-core active and test events over stdio. The installed PolicyKit authorization path is separate from the helper relay tests.
 
+## macOS installation paths
+
+The [macOS installer](../macos/README.md) packages the GUI, backend, network observer and TUN helper in `minip.app/Contents/MacOS`. The three bundled cores live in `Contents/Helpers`. The protocol and command-line overrides match Linux. The backend owns `~/Library/Application Support/minip` and reconciles `~/Library/LaunchAgents/org.minip.login.plist` with the autostart setting.
+
+The network observer sends changes to the backend over a private pipe. Sleep and wake invalidate verification and measurements in the same way as a network change. Each launched core has a supervisor that terminates the child when the backend closes its lease, including on a crash. Xray and Mihomo use private short Unix socket paths to stay within the Darwin socket path limit.
+
+A system install registers `/Library/LaunchDaemons/org.minip.tun.plist`. The daemon accepts a local stream on `/var/run/org.minip.tun.sock`. The helper checks peer credentials, active console ownership and the root-owned per-user authorization. The only setup fields are the relay port and physical interface. The socket leases the system-wide tunnel. Closing it releases capture. The Linux Docker bridge integration is specific to the Linux host.
+
 ## Linux installation paths
 
 Run `./install-linux.sh` from an extracted Linux bundle or a source checkout. The installer uses a complete bundle when present. From source it builds the Rust and Qt applications and downloads the latest stable x86-64 core binaries from the public GitHub release pages, verifying the SHA-256 digest listed for each asset. Source builds require Rust with Cargo, CMake 3.21 or newer, a C++17 toolchain and the [Qt development and runtime modules](../frontend/README.md). Core downloads require curl, awk, grep, sha256sum, unzip, tar and gzip. Set `MINIP_CORE_DIR` to a directory with executable `xray`, `sing-box` and `mihomo` files to use local cores.
@@ -206,7 +214,7 @@ The tested release executables were Xray 26.11.9, sing-box 1.14.9 and Mihomo 1.1
 cargo test --locked
 MINIP_TEST_CORE_DIR=/absolute/path/to/cores cargo test --locked
 MINIP_TEST_TUN_NETWORK=isolated MINIP_TEST_CORE_DIR=/absolute/path/to/cores \
-  unshare -Urn cargo test --locked tun::tests::namespace_capture_routes_and_cleans_up
+  unshare -Urn cargo test --locked tun::linux::tests::namespace_capture_routes_and_cleans_up
 ```
 
 Cargo marks tests with missing opt-in variables as ignored. The namespace test requires both variables and a fresh network namespace. The optional HTTPS regression generates a loopback-only certificate with `openssl` and installs its CA only for the test backend process. Real-core checks exercise ordered routing and forced gateways, core termination with an unrelated session alive, request validation, archive atomicity, and recovery after killing the backend during a subscription refresh. They also cover cancellation and missing-profile failover, including a service-scoped failure that leaves the active profile in place. The namespace test verifies the privileged capture engine and owned route cleanup independent of desktop authorization. Run it in fresh namespaces with `net.ipv6.conf.default.disable_ipv6` set to 0 and to 1 to verify both routing modes.

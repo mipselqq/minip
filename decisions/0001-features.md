@@ -2,7 +2,7 @@
 
 ## Desktop and cores
 
-Linux with Qt Quick is the first desktop target. Keep presentation and OS integration replaceable so a SwiftUI, WinUI or GTK client can use the same [backend protocol](../docs/backend-protocol.md). The backend owns lifecycle, available actions, defaults, import, adapter selection, [routing](0003-routing.md) and [measurements](0002-speed-testing.md). Clients follow [native desktop conventions](0004-ui.md).
+Linux and macOS share one Qt Quick client and [backend protocol](../docs/backend-protocol.md). Keep presentation and OS integration replaceable. The backend owns lifecycle, available actions, defaults, import, adapter selection, [routing](0003-routing.md) and [measurements](0002-speed-testing.md). The client follows [native desktop conventions](0004-ui.md).
 
 Xray, sing-box and Mihomo share one connection lifecycle. Isolate native formats, capabilities, configuration and runtime controls in adapters. Bundle one current stable version per core at each release, without a rollback mechanism. Verify mappings against that version's documentation.
 
@@ -13,6 +13,12 @@ Publish a tested Linux archive for every pushed commit on every branch, includin
 Use one executable `install-linux.sh` for bundles and source checkouts. Build missing components before installation, reuse local builds and verify cached core archives against current release checksums. Install resources persistently so the desktop entry, autostart and core lookup survive removal of the checkout. Preserve user state on reinstall.
 
 System installation provisions the privileged TUN helper and PolicyKit action. A user-local reinstall refreshes existing system components only when supplied files differ, requesting authorization for that update. First-time provisioning requires system installation.
+
+## macOS builds and installation
+
+Build an application archive per pushed commit and architecture, including the shared Qt client, its Qt frameworks, plugins and QML modules, Rust backend, network observer, TUN helper and three cores. Support Apple Silicon and Intel. Use the current SDK on each architecture and let the highest deployment requirement in the bundle determine its minimum OS.
+
+Keep user data outside the application. One `install-macos.sh` handles local installs, system installs and archives from source. Only system installation provisions the launchd service. A local reinstall can update existing TUN components. Authorize the console user through the system dialog and scope the tunnel to the backend’s live socket. Explain that TUN affects system-wide routing.
 
 ## Connection lifecycle
 

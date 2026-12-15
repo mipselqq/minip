@@ -129,7 +129,7 @@ async fn real_cores_apply_destination_ip_rules_in_order() {
                 &profile,
                 core,
                 &policy,
-                Some("lo"),
+                Some(minip_backend::platform::LOOPBACK_INTERFACE),
                 minip_backend::core_log::Context {
                     source: Source::Active,
                     session: None,

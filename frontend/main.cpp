@@ -6,6 +6,7 @@
 
 #include <QApplication>
 #include <QDeadlineTimer>
+#include <QDir>
 #include <QFile>
 #include <QLocalServer>
 #include <QLocalSocket>
@@ -24,6 +25,7 @@ static constexpr int maxActivationBytes = 4096;
 
 static void chooseQtPlatform(const QStringList &arguments)
 {
+#ifdef Q_OS_LINUX
     if (qEnvironmentVariableIsSet("QT_QPA_PLATFORM") || arguments.contains("-platform")
         || arguments.contains("--platform"))
         return;
@@ -33,6 +35,9 @@ static void chooseQtPlatform(const QStringList &arguments)
         qputenv("QT_QPA_PLATFORM", "wayland");
     else if (session == "x11")
         qputenv("QT_QPA_PLATFORM", "xcb");
+#else
+    Q_UNUSED(arguments);
+#endif
 }
 
 static bool forwardActivation(const QString &address, const QByteArray &token, QDeadlineTimer deadline)
@@ -145,6 +150,7 @@ static int runApplication(QApplication &app, QLocalServer &activation, bool &res
     backend.start();
 
     QQmlApplicationEngine engine;
+#ifdef Q_OS_LINUX
     if (qEnvironmentVariableIsEmpty("QT_QUICK_CONTROLS_STYLE")) {
         const bool kde = qEnvironmentVariable("XDG_CURRENT_DESKTOP").split(':').contains("KDE");
         if (kde) {
@@ -159,6 +165,7 @@ static int runApplication(QApplication &app, QLocalServer &activation, bool &res
         if (QQuickStyle::name().isEmpty())
             QQuickStyle::setStyle("Fusion");
     }
+#endif
 
     engine.addImageProvider("status", new StatusIcon);
     engine.rootContext()->setContextProperty("backend", &backend);
@@ -173,6 +180,16 @@ static int runApplication(QApplication &app, QLocalServer &activation, bool &res
     engine.load(QUrl("qrc:/Main.qml"));
     if (engine.rootObjects().isEmpty())
         return 1;
+#ifdef Q_OS_MACOS
+    auto *mainWindow = qobject_cast<QQuickWindow *>(engine.rootObjects().first());
+    QObject::connect(&app, &QGuiApplication::applicationStateChanged, mainWindow,
+                     [&, mainWindow, initial = startInTray](Qt::ApplicationState state) mutable {
+        if (state == Qt::ApplicationActive && !initial && !backend.stopping()
+            && mainWindow && !mainWindow->isVisible())
+            emit desktop.showWindow();
+        initial = false;
+    });
+#endif
     WaylandResizeFilter resizeFilter;
     if (QGuiApplication::platformName().startsWith("wayland")) {
         if (auto *window = qobject_cast<QQuickWindow *>(engine.rootObjects().first()))
@@ -196,7 +213,7 @@ int main(int argc, char **argv)
     app.setQuitOnLastWindowClosed(false);
 
     const QString runtime = QStandardPaths::writableLocation(QStandardPaths::RuntimeLocation);
-    if (runtime.isEmpty()) {
+    if (runtime.isEmpty() || !QDir().mkpath(runtime)) {
         qCritical("Cannot locate the runtime directory for minip.");
         return 1;
     }

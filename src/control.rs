@@ -4277,7 +4277,7 @@ while True:
         let proxy_addr = occupied.local_addr().unwrap();
         drop(occupied);
         let network = Network {
-            interface: Some("lo".into()),
+            interface: Some(platform::LOOPBACK_INTERFACE.into()),
             ..Network::default()
         };
         let (events, _output) = mpsc::channel(128);
