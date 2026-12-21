@@ -94,8 +94,8 @@ pub async fn snapshot() -> Network {
     let v6 = ip_json(&["-j", "-6", "route", "show", "table", "main", "default"]);
     let addr = ip_json(&["-j", "address", "show", "scope", "global"]);
     let (v4, v6, addr) = tokio::join!(v4, v6, addr);
-    let interface = preferred_interface(&v4, &addr, allows_asymmetric_ipv4)
-        .or_else(|| preferred_interface(&v6, &addr, |_| true))
+    let interface = default_interface(&v4, &addr)
+        .or_else(|| default_interface(&v6, &addr))
         .map(str::to_owned);
     let path: Vec<_> = v4
         .iter()
@@ -141,46 +141,7 @@ fn has_flag(item: &Value, flag: &str) -> bool {
         .is_some_and(|flags| flags.iter().any(|value| value == flag))
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum LinkKind {
-    Ethernet,
-    Wifi,
-    Other,
-}
-
-fn link_kind(dev: &str, link: Option<&Value>) -> LinkKind {
-    // Wi-Fi also reports link_type "ether". Check Linux wireless markers
-    // before treating a physical device (including a USB adapter) as wired.
-    let path = Path::new("/sys/class/net").join(dev);
-    if path.join("phy80211").exists() || path.join("wireless").exists() || dev.starts_with("wl") {
-        LinkKind::Wifi
-    } else if link.is_some_and(|link| link["link_type"] == "ether")
-        && (path.join("device").exists() || dev.starts_with("en") || dev.starts_with("eth"))
-    {
-        LinkKind::Ethernet
-    } else {
-        LinkKind::Other
-    }
-}
-
-fn allows_asymmetric_ipv4(dev: &str) -> bool {
-    // Strict reverse-path filtering drops replies on Ethernet when Linux
-    // would route back to the sender over Wi-Fi. Respect the host setting.
-    let mode = |name| {
-        std::fs::read_to_string(format!("/proc/sys/net/ipv4/conf/{name}/rp_filter"))
-            .ok()?
-            .trim()
-            .parse::<u8>()
-            .ok()
-    };
-    mode("all").max(mode(dev)) != Some(1)
-}
-
-fn preferred_interface<'a>(
-    routes: &'a [Value],
-    links: &[Value],
-    can_override: impl Fn(&str) -> bool,
-) -> Option<&'a str> {
+fn default_interface<'a>(routes: &'a [Value], links: &[Value]) -> Option<&'a str> {
     let candidates = routes.iter().filter_map(|route| {
         let dev = route["dev"].as_str()?;
         if dev == LOOPBACK_INTERFACE
@@ -194,20 +155,11 @@ fn preferred_interface<'a>(
         if link.is_some_and(|link| link["operstate"] == "DOWN" || has_flag(link, "NO-CARRIER")) {
             return None;
         }
-        Some((route["metric"].as_u64().unwrap_or(0), dev, link))
+        Some((route["metric"].as_u64().unwrap_or(0), dev))
     });
-    let (_, default, link) = candidates.clone().min_by_key(|&(metric, ..)| metric)?;
-    // Only override a Wi-Fi default. Leave other host routing choices intact.
-    if link_kind(default, link) == LinkKind::Wifi
-        && let Some((_, wired, _)) = candidates
-            .filter(|&(_, dev, link)| {
-                link_kind(dev, link) == LinkKind::Ethernet && can_override(dev)
-            })
-            .min_by_key(|&(metric, ..)| metric)
-    {
-        return Some(wired);
-    }
-    Some(default)
+    candidates
+        .min_by_key(|&(metric, _)| metric)
+        .map(|(_, dev)| dev)
 }
 
 async fn network_details(interface: &str) -> (String, String, bool) {
@@ -397,29 +349,25 @@ mod tests {
     use serde_json::json;
 
     #[test]
-    fn ethernet_beats_wifi_but_respects_metrics_between_wired_routes() {
+    fn default_route_follows_host_metrics_regardless_of_link_type() {
         let links =
             ["wlp1s0", "enp2s0", "enx123"].map(|dev| json!({"ifname":dev,"link_type":"ether"}));
         let mut routes = [
-            json!({"dev":"wlp1s0","metric":10}),
+            json!({"dev":"wlp1s0","metric":600}),
             json!({"dev":"enp2s0","metric":200}),
             json!({"dev":"enx123","metric":100}),
         ];
-        assert_eq!(
-            preferred_interface(&routes, &links, |_| true),
-            Some("enx123")
-        );
-        assert_eq!(
-            preferred_interface(&routes, &links, |_| false),
-            Some("wlp1s0")
-        );
+        assert_eq!(default_interface(&routes, &links), Some("enx123"));
+        routes[0]["metric"] = json!(10);
+        assert_eq!(default_interface(&routes, &links), Some("wlp1s0"));
         routes.reverse();
-        assert_eq!(
-            preferred_interface(&routes, &links, |_| true),
-            Some("enx123")
-        );
+        assert_eq!(default_interface(&routes, &links), Some("wlp1s0"));
+        routes[2]["metric"] = json!(100);
+        assert_eq!(default_interface(&routes, &links), Some("enx123"));
+        routes.reverse();
+        assert_eq!(default_interface(&routes, &links), Some("wlp1s0"));
         routes[2] = json!({"dev":"wg0"});
-        assert_eq!(preferred_interface(&routes, &links, |_| true), Some("wg0"));
+        assert_eq!(default_interface(&routes, &links), Some("wg0"));
     }
 
     #[test]
@@ -437,11 +385,8 @@ mod tests {
             json!({"dev":"eth2","flags":["linkdown"]}),
             json!({"dev":"wlan0","metric":600}),
         ];
-        assert_eq!(
-            preferred_interface(&routes, &links, |_| true),
-            Some("wlan0")
-        );
-        assert_eq!(preferred_interface(&routes[..5], &links, |_| true), None);
+        assert_eq!(default_interface(&routes, &links), Some("wlan0"));
+        assert_eq!(default_interface(&routes[..5], &links), None);
     }
 
     #[tokio::test]
