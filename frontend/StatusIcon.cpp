@@ -42,7 +42,29 @@ QPixmap StatusIcon::draw(const QString &state, int pixels)
 
 QPixmap StatusIcon::requestPixmap(const QString &name, QSize *size, const QSize &requested)
 {
-    const auto pixmap = draw(name, requested.isValid() ? qMin(requested.width(), requested.height()) : 16);
+    const int pixels = requested.isValid() ? qMin(requested.width(), requested.height()) : 16;
+#ifdef Q_OS_WIN
+    static const QHash<QString, ushort> glyphs {
+        {"list-add", 0xe710}, {"view-list-tree", 0xe8b7}, {"view-list-details", 0xe8fd},
+        {"network-disconnect", 0xe71a}, {"network-connect", 0xe768}, {"dialog-warning", 0xe7ba},
+        {"network-workgroup", 0xe9d9}, {"view-refresh", 0xe72c}, {"view-filter", 0xe71c},
+        {"edit-clear", 0xe894}, {"network-vpn", 0xe705}, {"settings-configure", 0xe713},
+        {"application-menu", 0xe700}, {"window-close", 0xe711}, {"edit-copy", 0xe8c8}
+    };
+    if (const auto glyph = glyphs.value(name)) {
+        QPixmap icon(pixels, pixels);
+        icon.fill(Qt::transparent);
+        QPainter painter(&icon);
+        QFont font({"Segoe Fluent Icons", "Segoe MDL2 Assets"});
+        font.setPixelSize(pixels);
+        painter.setFont(font);
+        painter.drawText(icon.rect(), Qt::AlignCenter, QString(QChar(glyph)));
+        if (size)
+            *size = icon.size();
+        return icon;
+    }
+#endif
+    const auto pixmap = draw(name, pixels);
     if (size)
         *size = pixmap.size();
     return pixmap;

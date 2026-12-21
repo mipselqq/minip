@@ -78,10 +78,13 @@ ApplicationWindow {
     function modeTip(key) {
         if (active.profile && modeChecked(key) !== !!(active.modes || {})[key])
             return modeChecked(key) ? qsTr("Enabling…") : qsTr("Disabling…")
+        if (key === "tun" && Qt.platform.os === "windows")
+            return qsTr("TUN changes routing for the entire PC. Windows requests administrator approval on first use.")
         return canConnect ? "" : enableModeHint
     }
 
     component ModeCheckBox: CheckBox {
+        id: mode
         required property string modeKey
         enabled: backend.ready && !!window.intent.modes
         checked: window.modeChecked(modeKey)
@@ -93,6 +96,12 @@ ApplicationWindow {
         ToolTip.visible: hovered && ToolTip.text !== ""
         ToolTip.delay: 450
         ToolTip.text: Accessible.description
+
+        Binding {
+            target: Qt.platform.os === "windows" && mode.indicator?.border ? mode.indicator : null
+            property: "border.color"
+            value: mode.visualFocus || mode.hovered ? mode.palette.highlight : mode.palette.placeholderText
+        }
     }
 
     function applySettings(patch) {
@@ -460,6 +469,7 @@ ApplicationWindow {
     component ToolbarAction: ToolButton {
         id: action
         required property string label
+        required property string iconName
         property string counter: ""
         property int compactAt: 1
         property bool showLabel: true
@@ -472,6 +482,9 @@ ApplicationWindow {
         }
 
         text: compact && counter ? counter : label
+        icon.name: iconName
+        icon.source: Qt.platform.os === "windows" ? "image://status/" + iconName : ""
+        icon.color: Qt.platform.os === "windows" ? palette.buttonText : "transparent"
         display: compact ? compactDisplay : fullDisplay
         Accessible.name: label
         ToolTip.visible: hovered && compact
@@ -484,6 +497,7 @@ ApplicationWindow {
             display: action.fullDisplay
             font: action.font
             icon.name: action.icon.name
+            icon.source: action.icon.source
         }
         ToolButton {
             id: compactSize
@@ -492,6 +506,7 @@ ApplicationWindow {
             display: action.compactDisplay
             font: action.font
             icon.name: action.icon.name
+            icon.source: action.icon.source
         }
     }
 
@@ -514,7 +529,7 @@ ApplicationWindow {
             ToolbarAction {
                 label: qsTr("Add")
                 compactAt: 3
-                icon.name: "list-add"
+                iconName: "list-add"
                 enabled: backend.ready
                 onClicked: addMenu.open()
                 Menu {
@@ -528,7 +543,7 @@ ApplicationWindow {
             ToolbarAction {
                 label: profileTable.grouped ? qsTr("Group View") : qsTr("List View")
                 compactAt: 3
-                icon.name: profileTable.grouped ? "view-list-tree" : "view-list-details"
+                iconName: profileTable.grouped ? "view-list-tree" : "view-list-details"
                 onClicked: profileTable.grouped = !profileTable.grouped
             }
             ToolSeparator {}
@@ -546,7 +561,7 @@ ApplicationWindow {
                 objectName: "connectionButton"
                 label: window.canDisconnect ? qsTr("Disconnect") : qsTr("Connect")
                 compactAt: 4
-                icon.name: window.canDisconnect ? "network-disconnect" : "network-connect"
+                iconName: window.canDisconnect ? "network-disconnect" : "network-connect"
                 enabled: backend.ready && (window.canDisconnect || (window.canConnect && !!window.selectedProfile))
                 onClicked: {
                     if (window.canDisconnect)
@@ -565,7 +580,7 @@ ApplicationWindow {
                 readonly property string runningStatus: running === 1 ? qsTr("1 operation running")
                     : running > 1 ? qsTr("%1 operations running").arg(running) : ""
                 compactAt: 2
-                icon.name: attention ? "dialog-warning" : "network-workgroup"
+                iconName: attention ? "dialog-warning" : "network-workgroup"
                 checkable: true
                 checked: profiles.trafficOpen
                 Accessible.description: attention ? qsTr("Connection or operation details need attention") : runningStatus
@@ -591,7 +606,7 @@ ApplicationWindow {
                 objectName: "verifyButton"
                 label: qsTr("Verify now")
                 compactAt: 2
-                icon.name: "view-refresh"
+                iconName: "view-refresh"
                 enabled: backend.ready && !!window.active.profile && !window.active.checking
                 onClicked: backend.request("verify")
             }
@@ -601,7 +616,7 @@ ApplicationWindow {
                 counter: profiles.filterCount ? String(profiles.filterCount) : ""
                 compactAt: 2
                 showLabel: profiles.filterCount > 0
-                icon.name: "view-filter"
+                iconName: "view-filter"
                 checkable: true
                 checked: profiles.filtersVisible
                 onClicked: {
@@ -618,6 +633,8 @@ ApplicationWindow {
                 visible: profiles.filtersVisible && profiles.filterCount > 0
                 text: qsTr("Clear Filters")
                 icon.name: "edit-clear"
+                icon.source: Qt.platform.os === "windows" ? "image://status/edit-clear" : ""
+                icon.color: Qt.platform.os === "windows" ? palette.buttonText : "transparent"
                 display: AbstractButton.IconOnly
                 onClicked: profiles.clearFilters()
                 ToolTip.visible: hovered
@@ -625,7 +642,7 @@ ApplicationWindow {
             }
             ToolbarAction {
                 label: qsTr("Routing")
-                icon.name: "network-vpn"
+                iconName: "network-vpn"
                 enabled: backend.ready
                 onClicked: routingMenu.open()
                 Menu {
@@ -653,7 +670,7 @@ ApplicationWindow {
             }
             ToolbarAction {
                 label: qsTr("Quick Settings")
-                icon.name: "settings-configure"
+                iconName: "settings-configure"
                 enabled: backend.ready
                 onClicked: quickMenu.open()
                 Menu {
@@ -676,6 +693,8 @@ ApplicationWindow {
             ToolButton {
                 text: qsTr("Application")
                 icon.name: "application-menu"
+                icon.source: Qt.platform.os === "windows" ? "image://status/application-menu" : ""
+                icon.color: Qt.platform.os === "windows" ? palette.buttonText : "transparent"
                 display: AbstractButton.IconOnly
                 onClicked: applicationMenu.open()
                 ToolTip.visible: hovered

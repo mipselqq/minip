@@ -16,6 +16,7 @@ jobs:
     outputs:
       matrix: ${{ steps.commits.outputs.matrix }}
       macos: ${{ steps.commits.outputs.macos }}
+      windows: ${{ steps.commits.outputs.windows }}
     steps:
       - uses: actions/checkout@v6
         with:
@@ -48,6 +49,7 @@ jobs:
               matrix.append({
                   "sha": sha,
                   "macos": bool(git("ls-tree", sha, "--", "install-macos.sh")),
+                  "windows": bool(git("ls-tree", sha, "--", "build-windows.ps1")),
                   "linux": bool(git("ls-tree", sha, "--", "frontend/CMakeLists.txt")),
               })
           if len(matrix) > 256:
@@ -55,6 +57,7 @@ jobs:
           with open(os.environ["GITHUB_OUTPUT"], "a") as out:
               print("matrix=" + json.dumps({"include": matrix}), file=out)
               print("macos=" + json.dumps([item["sha"] for item in matrix if item["macos"]]), file=out)
+              print("windows=" + json.dumps([item["sha"] for item in matrix if item["windows"]]), file=out)
           PY
 
   linux:
@@ -115,5 +118,16 @@ jobs:
       matrix:
         sha: ${{ fromJSON(needs.commits.outputs.macos) }}
     uses: ./.github/workflows/macos.yml
+    with:
+      sha: ${{ matrix.sha }}
+
+  windows:
+    needs: commits
+    if: needs.commits.outputs.windows != '[]'
+    strategy:
+      fail-fast: false
+      matrix:
+        sha: ${{ fromJSON(needs.commits.outputs.windows) }}
+    uses: ./.github/workflows/windows.yml
     with:
       sha: ${{ matrix.sha }}

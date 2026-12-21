@@ -154,7 +154,7 @@ Pane {
         Layout.fillWidth: true
 
         Binding {
-            target: stats.background?.radius !== undefined ? stats.background : null
+            target: Qt.platform.os !== "windows" && stats.background?.radius !== undefined ? stats.background : null
             property: "radius"
             value: 4
         }
@@ -178,6 +178,8 @@ Pane {
                 ToolButton {
                     text: qsTr("Copy IP")
                     icon.name: "edit-copy"
+                    icon.source: Qt.platform.os === "windows" ? "image://status/edit-copy" : ""
+                    icon.color: Qt.platform.os === "windows" ? palette.buttonText : "transparent"
                     display: AbstractButton.IconOnly
                     visible: !!stats.address
                     onClicked: backend.copy(stats.address)
@@ -242,6 +244,8 @@ Pane {
                     visible: drawer.showOperationsButton
                     text: qsTr("Active operations")
                     icon.name: "view-list-details"
+                    icon.source: Qt.platform.os === "windows" ? "image://status/view-list-details" : ""
+                    icon.color: Qt.platform.os === "windows" ? palette.buttonText : "transparent"
                     display: AbstractButton.IconOnly
                     ToolTip.visible: hovered
                     ToolTip.text: text
@@ -252,6 +256,8 @@ Pane {
                 id: closeTab
                 text: qsTr("Close panel")
                 icon.name: "window-close"
+                icon.source: Qt.platform.os === "windows" ? "image://status/window-close" : ""
+                icon.color: Qt.platform.os === "windows" ? palette.buttonText : "transparent"
                 display: AbstractButton.IconOnly
                 enabled: !speedtestPage.engaged
                 onClicked: drawer.opened = false

@@ -16,9 +16,10 @@ use std::{
     sync::Arc,
     time::Duration,
 };
+#[cfg(any(unix, test))]
+use tokio::process::Command;
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
-    process::Command,
     sync::{Semaphore, watch},
     time::{sleep, timeout},
 };
@@ -32,6 +33,10 @@ use linux as driver;
 mod macos;
 #[cfg(target_os = "macos")]
 use macos as driver;
+#[cfg(windows)]
+mod windows;
+#[cfg(windows)]
+use windows as driver;
 
 // Linux forwards exit status through pkexec, macOS sends the same code
 // over the leased socket. Only fixed diagnostics cross this boundary.
@@ -44,16 +49,24 @@ enum HelperFailure {
     CaptureStartup = 23,
     Routes = 24,
     AuthorizationRule = 25,
+    #[cfg(windows)]
+    IncompatibleUplink = 26,
+    #[cfg(windows)]
+    RouteConflict = 27,
 }
 
 impl HelperFailure {
-    const ALL: [Self; 6] = [
+    const ALL: &[Self] = &[
         Self::CaptureBinary,
         Self::NetworkPath,
         Self::RouteOwnership,
         Self::CaptureStartup,
         Self::Routes,
         Self::AuthorizationRule,
+        #[cfg(windows)]
+        Self::IncompatibleUplink,
+        #[cfg(windows)]
+        Self::RouteConflict,
     ];
 }
 
@@ -66,6 +79,10 @@ impl std::fmt::Display for HelperFailure {
             Self::CaptureStartup => "sing-box could not bring up the TUN interface",
             Self::Routes => "the system refused to install the TUN routes",
             Self::AuthorizationRule => "could not save authorization for unattended TUN recovery",
+            #[cfg(windows)]
+            Self::IncompatibleUplink => "TUN cannot bypass an uplink with IP forwarding or WeakHostSend enabled. Check Mobile Hotspot and Internet Connection Sharing.",
+            #[cfg(windows)]
+            Self::RouteConflict => "A more specific network route bypasses TUN. Check other VPNs and static routes.",
         })
     }
 }
@@ -84,7 +101,8 @@ fn helper_start_failure(code: Option<i32>) -> Failure {
         Some(127) => authorization(driver::AUTHORIZATION_ERROR),
         _ => {
             let failure = HelperFailure::ALL
-                .into_iter()
+                .iter()
+                .copied()
                 .find(|failure| Some(*failure as i32) == code);
             match failure {
                 Some(HelperFailure::CaptureBinary) => Failure::new(
@@ -110,6 +128,14 @@ struct Setup {
 pub struct Tun {
     stop: CancellationToken,
     done: watch::Receiver<Option<Failure>>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Phase {
+    AuthorizingTun,
+    #[cfg(windows)]
+    SettingUpTun,
 }
 
 #[derive(Clone)]
@@ -153,22 +179,31 @@ impl Channel {
 }
 
 impl Launcher {
-    async fn open(&self) -> Result<Channel, Failure> {
+    async fn open<Progress: Future<Output = ()>>(
+        &self,
+        progress: impl Fn(Phase) -> Progress,
+    ) -> Result<Channel, Failure> {
         #[cfg(test)]
         if let Some(helper) = &self.helper {
             return Channel::spawn(Command::new(helper));
         }
-        driver::open().await
+        #[cfg(windows)]
+        return driver::open(progress).await;
+        #[cfg(unix)]
+        {
+            progress(Phase::AuthorizingTun).await;
+            driver::open().await
+        }
     }
 
-    pub async fn start(
+    pub async fn start<Progress: Future<Output = ()>>(
         &self,
         proxy: SocketAddr,
         interface: String,
         logs: LogHub,
         context: core_log::Context,
         sender: watch::Sender<Option<Failure>>,
-        authorizing: impl AsyncFnOnce(),
+        progress: impl Fn(Phase) -> Progress,
     ) -> Result<Tun, Failure> {
         if proxy.ip() != Ipv4Addr::LOCALHOST {
             return Err(tun_failure("TUN requires an IPv4 loopback SOCKS endpoint"));
@@ -179,12 +214,11 @@ impl Launcher {
             .acquire_owned()
             .await
             .expect("open TUN slot");
-        authorizing().await;
         let Channel {
             mut input,
             output,
             child,
-        } = self.open().await?;
+        } = self.open(progress).await?;
         let setup = Setup {
             port: proxy.port(),
             interface,
@@ -209,16 +243,21 @@ impl Launcher {
                 result = timeout(Duration::from_secs(120),setup) => matches!(result, Ok(Ok(()))),
             };
             let _ = ready.send(started);
+            let mut code = None;
             let finished = if started {
                 tokio::select! {
                     _ = process_stop.cancelled() => false,
-                    _ = &mut reader => true,
+                    result = &mut reader => {
+                        code = result.ok().and_then(Result::ok).flatten();
+                        true
+                    },
                 }
             } else {
                 false
             };
+            #[cfg(windows)]
+            let _ = timeout(Duration::from_secs(1), input.write_u8(0)).await;
             drop(input);
-            let mut code = None;
             if let Some(mut child) = child {
                 match timeout(Duration::from_secs(3), child.wait()).await {
                     Ok(Ok(status)) => code = status.code(),
@@ -230,13 +269,18 @@ impl Launcher {
                 }
             }
             if !finished {
-                match timeout(Duration::from_secs(3), &mut reader).await {
+                let drain = Duration::from_secs(if cfg!(windows) { 6 } else { 3 });
+                match timeout(drain, &mut reader).await {
                     Ok(Ok(Ok(Some(status)))) => code = Some(status),
                     Err(_) => reader.abort(),
                     _ => (),
                 }
             }
-            let failure = if started {
+            let failure = if started
+                && !HelperFailure::ALL
+                    .iter()
+                    .any(|failure| Some(*failure as i32) == code)
+            {
                 Failure::new(
                     Scope::Client,
                     Stage::TunSetup,
@@ -365,22 +409,14 @@ fn exit_code(result: &Result<()>) -> i32 {
 }
 
 pub async fn helper_exit_code() -> i32 {
+    #[cfg(unix)]
     if !platform::is_privileged() {
         return 1;
     }
     exit_code(&driver::helper().await)
 }
 
-async fn serve(
-    uid: u32,
-    mut input: impl tokio::io::AsyncRead + Unpin,
-    output: &mut (impl tokio::io::AsyncWrite + Unpin),
-) -> Result<()> {
-    ensure!(uid != 0, "root cannot request a desktop tunnel");
-    let executable = Path::new(driver::CAPTURE_CORE);
-    if !platform::trusted_system_file(executable) {
-        anyhow::bail!(HelperFailure::CaptureBinary);
-    }
+async fn read_setup(input: &mut (impl tokio::io::AsyncRead + Unpin)) -> Result<Setup> {
     let mut line = Vec::new();
     tokio::time::timeout(Duration::from_secs(5), async {
         loop {
@@ -395,9 +431,26 @@ async fn serve(
     .await??;
     let setup: Setup = serde_json::from_slice(&line)?;
     ensure!(
-        setup.port != 0
-            && !setup.interface.is_empty()
-            && setup.interface.len() <= 15
+        setup.port != 0 && !setup.interface.is_empty(),
+        HelperFailure::NetworkPath
+    );
+    Ok(setup)
+}
+
+#[cfg(unix)]
+async fn serve(
+    uid: u32,
+    mut input: impl tokio::io::AsyncRead + Unpin,
+    output: &mut (impl tokio::io::AsyncWrite + Unpin),
+) -> Result<()> {
+    ensure!(uid != 0, "root cannot request a desktop tunnel");
+    let executable = Path::new(driver::CAPTURE_CORE);
+    if !platform::trusted_system_file(executable) {
+        anyhow::bail!(HelperFailure::CaptureBinary);
+    }
+    let setup = read_setup(&mut input).await?;
+    ensure!(
+        setup.interface.len() <= 15
             && setup.interface != platform::LOOPBACK_INTERFACE
             && !setup.interface.starts_with('-')
             && setup
@@ -411,19 +464,28 @@ async fn serve(
         HelperFailure::NetworkPath
     );
     let _lock = platform::lock_file(driver::LOCK).context(HelperFailure::RouteOwnership)?;
+    supervise(
+        input,
+        output,
+        |capture| driver::capture(setup, uid, executable, capture),
+        platform::termination_signal()?,
+    )
+    .await
+}
+
+async fn supervise<Run: Future<Output = Result<()>>>(
+    mut input: impl tokio::io::AsyncRead + Unpin,
+    output: &mut (impl tokio::io::AsyncWrite + Unpin),
+    capture: impl FnOnce(CaptureOutput) -> Run,
+    term: impl Future<Output = ()>,
+) -> Result<()> {
     let logs = LogHub::default();
     let (ready, status) = tokio::sync::oneshot::channel();
-    let run = driver::capture(
-        setup,
-        uid,
-        executable,
-        CaptureOutput {
-            logs: logs.clone(),
-            ready,
-        },
-    );
+    let run = capture(CaptureOutput {
+        logs: logs.clone(),
+        ready,
+    });
     tokio::pin!(run);
-    let term = platform::termination_signal()?;
     // The capture engine and routing never wait for the backend to consume helper stdout.
     let output = write_capture_logs(logs, status, output);
     tokio::pin!(output);
@@ -471,21 +533,21 @@ struct CaptureOutput {
     ready: tokio::sync::oneshot::Sender<()>,
 }
 
-fn start_core(
-    executable: &Path,
-    mut config: Value,
-    logs: &LogHub,
-) -> Result<(
+type CaptureProcess = (
     tempfile::TempDir,
     tokio::process::Child,
     core_log::Output,
     Origin,
-)> {
+);
+
+fn start_core(executable: &Path, mut config: Value, logs: &LogHub) -> Result<CaptureProcess> {
     let dir = tempfile::tempdir().context(HelperFailure::CaptureStartup)?;
     Core::SingBox.enable_logs(&mut config);
     write_config(dir.path(), &config).context(HelperFailure::CaptureStartup)?;
-    let mut core = platform::owned_command(executable)
-        .env_clear()
+    let mut command = platform::owned_command(executable);
+    #[cfg(unix)]
+    command.env_clear();
+    let mut core = command
         .current_dir(dir.path())
         .args(["run", "-c", "config.json"])
         .stdin(Stdio::null())
@@ -514,8 +576,10 @@ fn start_core(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt;
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn launcher_distinguishes_authorization_from_helper_setup_failures() {
         let directory = tempfile::tempdir().unwrap();
@@ -562,7 +626,7 @@ mod tests {
                         profile: None,
                     },
                     sender,
-                    async || {},
+                    |_| async {},
                 )
                 .await;
             let Err(failure) = result else {
@@ -618,7 +682,7 @@ mod tests {
     #[cfg_attr(not(test_cores), ignore = "requires MINIP_TEST_CORE_DIR")]
     fn capture_configuration_passes_core_check() {
         let dir = std::env::var_os("MINIP_TEST_CORE_DIR").expect("set MINIP_TEST_CORE_DIR");
-        let bin = std::fs::canonicalize(Path::new(&dir).join("sing-box")).unwrap();
+        let bin = std::fs::canonicalize(Core::SingBox.executable(Path::new(&dir))).unwrap();
         for config in driver::test_configs() {
             let data = tempfile::tempdir().unwrap();
             write_config(data.path(), &config).unwrap();

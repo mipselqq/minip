@@ -5,6 +5,7 @@ use minip_backend::{
     routing::Policy,
     runtime::Runner,
 };
+#[cfg(unix)]
 use nix::{
     sys::signal::{Signal, kill},
     unistd::Pid,
@@ -60,11 +61,20 @@ async fn real_cores_route_traffic_and_report_process_exit() {
             .start(&profile, core, &config, None, context())
             .await
             .unwrap();
+        #[cfg(unix)]
         kill(
             Pid::from_raw(session.pid.unwrap().try_into().unwrap()),
             Signal::SIGKILL,
         )
         .unwrap();
+        #[cfg(windows)]
+        assert!(
+            std::process::Command::new("taskkill.exe")
+                .args(["/F", "/PID", &session.pid.unwrap().to_string()])
+                .status()
+                .unwrap()
+                .success()
+        );
         let failure = session.ended().await;
         assert_eq!(failure.cause, minip_backend::failure::Cause::ProcessExited);
         let other_gateway = minip_backend::http::client(Some(other.gateway), None).unwrap();
@@ -222,6 +232,7 @@ async fn hello_server(proxy: bool) -> SocketAddr {
     address
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn noisy_failed_startup_drains_both_pipes_without_a_log_subscriber() {
     use minip_backend::{

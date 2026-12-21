@@ -7,9 +7,16 @@
 #include <QMap>
 #include <QStringList>
 #include <QUrl>
+#ifdef Q_OS_WIN
+#include <QLocalServer>
+#include <QLocalSocket>
+#include <QUuid>
+#include <qt_windows.h>
+#else
 #include <cerrno>
 #include <fcntl.h>
 #include <unistd.h>
+#endif
 #include <utility>
 
 QString Backend::activityLabel(const QString &command) const
@@ -48,6 +55,7 @@ QString operationPhase(const QString &phase)
 {
     static const QHash<QString, const char *> phases {
         {"authorizing_tun", QT_TRANSLATE_NOOP("Backend", "Requesting TUN authorization")},
+        {"setting_up_tun", QT_TRANSLATE_NOOP("Backend", "Setting up TUN")},
         {"verifying", QT_TRANSLATE_NOOP("Backend", "Checking connectivity")},
         {"completed", QT_TRANSLATE_NOOP("Backend", "Completed")},
         {"failed", QT_TRANSLATE_NOOP("Backend", "Failed")},
@@ -69,7 +77,9 @@ Backend::Backend(QObject *parent) : QObject(parent)
             loseBackend(tr("The VPN backend did not start."));
         m_process.kill();
     });
+#ifndef Q_OS_WIN
     connect(&m_output, &QSocketNotifier::activated, this, &Backend::readOutput);
+#endif
     connect(&m_process, &QProcess::started, this, &Backend::closeWriter);
     connect(&m_process, &QProcess::readyReadStandardError, this, [this] {
         m_process.readAllStandardError();
@@ -118,9 +128,18 @@ void Backend::start()
         loseBackend(tr("Could not open the VPN backend communication channel."));
         return;
     }
-    const QString sibling = QCoreApplication::applicationDirPath() + "/minip-backend";
+    QString sibling = QCoreApplication::applicationDirPath() + "/minip-backend";
+#ifdef Q_OS_WIN
+    sibling += ".exe";
+#endif
     const QString program = qEnvironmentVariable("MINIP_BACKEND", sibling);
     m_deadline.start(5000);
+#ifdef Q_OS_WIN
+    if (program.endsWith(".py")) {
+        m_process.start("python", {"-u", program});
+        return;
+    }
+#endif
     m_process.start(program, {});
 }
 
@@ -247,6 +266,62 @@ QString Backend::localPath(const QUrl &url) const
     return url.toLocalFile();
 }
 
+#ifdef Q_OS_WIN
+bool Backend::openOutput()
+{
+    QLocalServer server;
+    server.setSocketOptions(QLocalServer::UserAccessOption);
+    if (!server.listen("minip-output-" + QUuid::createUuid().toString(QUuid::Id128)))
+        return false;
+    SECURITY_ATTRIBUTES security{sizeof(SECURITY_ATTRIBUTES), nullptr, TRUE};
+    HANDLE writer = CreateFileW(server.fullServerName().toStdWString().c_str(), GENERIC_WRITE,
+                                0, &security, OPEN_EXISTING, 0, nullptr);
+    if (writer == INVALID_HANDLE_VALUE)
+        return false;
+    if (!server.waitForNewConnection(1000) || !(m_output = server.nextPendingConnection())) {
+        CloseHandle(writer);
+        return false;
+    }
+    m_output->setParent(this);
+    connect(m_output, &QLocalSocket::readyRead, this, &Backend::readOutput);
+    connect(m_output, &QLocalSocket::disconnected, this, [this] {
+        readOutput();
+        closeOutput();
+        m_process.closeWriteChannel();
+        loseBackend(tr("The VPN backend closed its output."));
+    });
+    m_writer = writer;
+    m_process.setStandardOutputFile(QProcess::nullDevice());
+    m_process.setCreateProcessArgumentsModifier([writer](QProcess::CreateProcessArguments *args) {
+        args->startupInfo->hStdOutput = writer;
+        args->flags |= CREATE_NO_WINDOW;
+    });
+    return true;
+}
+
+void Backend::closeOutput()
+{
+    if (!m_output)
+        return;
+    m_output->disconnect(this);
+    m_output->deleteLater();
+    m_output = nullptr;
+}
+
+void Backend::closeWriter()
+{
+    if (m_writer)
+        CloseHandle(std::exchange(m_writer, nullptr));
+}
+
+void Backend::readOutput()
+{
+    if (!m_output)
+        return;
+    m_buffer.append(m_output->readAll());
+    parseOutput();
+}
+#else
 bool Backend::openOutput()
 {
     // QProcess reports finished when the child exits. Watch the pipe directly
@@ -330,6 +405,8 @@ void Backend::readOutput()
         loseBackend(tr("The VPN backend closed its output."));
     }
 }
+
+#endif
 
 void Backend::parseOutput()
 {

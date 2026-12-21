@@ -195,7 +195,7 @@ fn installed_cores_validate_translated_configs_offline() {
         for core in Core::ALL {
             let config = configuration(profile, core);
             std::fs::write(temp.path().join("config.json"), config.to_string()).unwrap();
-            let output = std::process::Command::new(dir.join(core.binary()))
+            let output = std::process::Command::new(core.executable(&dir))
                 .args(core.arguments(true))
                 .current_dir(&temp)
                 .output()

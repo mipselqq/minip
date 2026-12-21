@@ -8,7 +8,7 @@ use crate::{
     core_log::{self, Source},
     failure::{Cause, Failure, Scope, Stage},
     http::{self, Verified},
-    platform::{self, Network},
+    platform::Network,
     profile::{Import, parse},
     refresh::ChunkedLoader,
     routing::{self, Action, Document, Matcher, RulesetRef, Rulesets},
@@ -355,7 +355,7 @@ struct RulesetRefresh {
 }
 
 enum Completion {
-    AuthorizingTun(u64),
+    TunProgress(u64, crate::tun::Phase),
     PreparingSession {
         operation: u64,
         phase: &'static str,
@@ -568,7 +568,11 @@ impl Control {
             }
         }))
             .await;
-        if platform::autostart(self.store.state.settings.autostart).is_err() {
+        if self
+            .store
+            .set_autostart(self.store.state.settings.autostart)
+            .is_err()
+        {
             self.emit(json!({"event":"diagnostic","failure":io_failure(Stage::Setup, "could not reconcile desktop autostart")})).await;
         }
         self.connection().await;
@@ -1220,7 +1224,7 @@ impl Control {
                 let autostart_changed = settings.autostart != state.settings.autostart;
                 let preferred_changed = settings.preferred_core != state.settings.preferred_core;
                 if autostart_changed {
-                    platform::autostart(settings.autostart).map_err(|_| {
+                    self.store.set_autostart(settings.autostart).map_err(|_| {
                         io_failure(Stage::Setup, "could not update desktop autostart")
                     })?;
                 }
@@ -1230,7 +1234,9 @@ impl Control {
                 }
                 if let Err(error) = self.store.commit(state) {
                     if autostart_changed {
-                        let _ = platform::autostart(self.store.state.settings.autostart);
+                        let _ = self
+                            .store
+                            .set_autostart(self.store.state.settings.autostart);
                     }
                     return Err(error);
                 }
@@ -1852,8 +1858,11 @@ impl Control {
                                 ..log_context
                             },
                             capture_end,
-                            async || {
-                                let _ = tx.send(Completion::AuthorizingTun(id)).await;
+                            |phase| {
+                                let sender = tx.clone();
+                                async move {
+                                    let _ = sender.send(Completion::TunProgress(id, phase)).await;
+                                }
                             },
                         )
                         .await?;
@@ -3163,7 +3172,7 @@ impl Control {
         self.connection_error = None;
         self.authorization = None;
         self.recover = Some(Instant::now());
-        if platform::autostart(enabled).is_err() {
+        if self.store.set_autostart(enabled).is_err() {
             self.emit(json!({"event":"diagnostic","failure":io_failure(Stage::Setup,"could not restore desktop autostart")})).await;
         }
         self.changed("all").await;
@@ -3254,15 +3263,13 @@ impl Control {
                     }
                 }
             }
-            Completion::AuthorizingTun(id) => {
+            Completion::TunProgress(id, phase) => {
                 if let Some(pending) = &mut self.transition
                     && pending.task.id == id
                 {
                     pending.announce = true;
-                    self.emit(
-                        json!({"event":"operation","operation":id,"phase":"authorizing_tun"}),
-                    )
-                    .await;
+                    self.emit(json!({"event":"operation","operation":id,"phase":phase}))
+                        .await;
                 }
             }
             Completion::ScanProgress(id, generation, progress) => {
@@ -3546,8 +3553,11 @@ pub fn network_failure(changed: bool) -> Failure {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::{fs, os::unix::fs::PermissionsExt, path::Path};
+    use std::fs;
+    #[cfg(unix)]
+    use std::{os::unix::fs::PermissionsExt, path::Path};
     use tokio::time::advance;
+    #[cfg(unix)]
     use tokio::{
         io::{AsyncReadExt, AsyncWriteExt},
         net::{TcpListener, TcpStream},
@@ -3746,7 +3756,7 @@ mod tests {
             let best = &samples[1];
             // Selection requires the executable to be present. The test stops
             // at the notification, before the replacement session starts.
-            fs::write(temp.path().join(best.core.binary()), []).unwrap();
+            fs::write(best.core.executable(temp.path()), []).unwrap();
             let mut outcome = probe_failure(best);
             match mismatch {
                 "none" => (),
@@ -4245,11 +4255,13 @@ mod tests {
         assert_eq!(reopened.state.ui, geometry);
     }
 
+    #[cfg(unix)]
     fn executable(path: &Path, script: &str) {
         fs::write(path, script).unwrap();
         fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
     }
 
+    #[cfg(unix)]
     async fn finish_transition(control: &mut Control) {
         tokio::time::timeout(Duration::from_secs(5), async {
             while control.transition.is_some() {
@@ -4261,6 +4273,7 @@ mod tests {
         .unwrap();
     }
 
+    #[cfg(unix)]
     async fn socks_client(proxy: &Proxy, active: &Active) -> TcpStream {
         let mut client = TcpStream::connect(proxy.endpoint).await.unwrap();
         proxy.forward(
@@ -4279,6 +4292,7 @@ mod tests {
         client
     }
 
+    #[cfg(unix)]
     async fn connected_proxy(temp: &tempfile::TempDir) -> Control {
         let mut store = Store::open(&temp.path().join("state")).unwrap();
         let mut state = store.state.clone();
@@ -4319,7 +4333,7 @@ while True:
         let proxy_addr = occupied.local_addr().unwrap();
         drop(occupied);
         let network = Network {
-            interface: Some(platform::LOOPBACK_INTERFACE.into()),
+            interface: Some(crate::platform::LOOPBACK_INTERFACE.into()),
             ..Network::default()
         };
         let (events, _output) = mpsc::channel(128);
@@ -4339,6 +4353,7 @@ while True:
         control
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn changing_entrypoints_preserves_the_applied_session_on_failure_and_cancel() {
         let temp = tempfile::tempdir().unwrap();
@@ -4543,6 +4558,7 @@ while True:
         assert!(TcpStream::connect(proxy_addr).await.is_err());
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn verification_delay_schedule_reaches_cap_and_restarts_after_success() {
         let temp = tempfile::tempdir().unwrap();

@@ -25,6 +25,7 @@ Item {
         case "starting_core": return qsTr("Starting VPN core")
         case "applying_modes": return qsTr("Applying connection modes")
         case "authorizing_tun": return qsTr("Requesting system authorization for TUN")
+        case "setting_up_tun": return qsTr("Setting up TUN")
         case "verifying": return qsTr("Verifying connection over HTTPS")
         case "scanning": return qsTr("Scanning profiles")
         case "queued": return qsTr("Waiting for a refresh slot")

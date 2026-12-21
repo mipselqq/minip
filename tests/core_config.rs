@@ -111,7 +111,7 @@ fn real_core_config_checks() {
                 serde_json::to_vec(&config).unwrap(),
             )
             .unwrap();
-            let output = Command::new(dir.join(core.binary()))
+            let output = Command::new(core.executable(&dir))
                 .args(core.arguments(true))
                 .current_dir(data.path())
                 .stdin(Stdio::null())

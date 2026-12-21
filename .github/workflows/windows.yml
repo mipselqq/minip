@@ -1,0 +1,56 @@
+name: Windows
+
+on:
+  workflow_call:
+    inputs:
+      sha:
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  installer:
+    name: Windows x86-64 (${{ inputs.sha }})
+    runs-on: windows-2025
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ inputs.sha }}
+          persist-credentials: false
+      - uses: jurplel/install-qt-action@b344308e4483fc892e0d27b3cd1b173ebdd95f06
+        with:
+          version: '6.9.3'
+          arch: win64_msvc2022_64
+          archives: qtbase qtdeclarative qtsvg qttools qttranslations
+          cache: true
+          cache-key-prefix: qt-windows-x64
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            target/core-archives
+          key: windows-x64-${{ hashFiles('Cargo.lock', 'build-windows.ps1') }}
+          restore-keys: windows-x64-
+      - name: Install Inno Setup
+        run: |
+          $setup = "$env:RUNNER_TEMP\innosetup.exe"
+          Invoke-WebRequest 'https://github.com/jrsoftware/issrc/releases/download/is-6_7_4/innosetup-6.7.4.exe' -OutFile $setup
+          if ((Get-FileHash $setup).Hash -ne 'a549929319f9120716677c685535ca4671e4b937b5fdc87e2585f32d8eb30e8c') { throw 'Inno Setup checksum mismatch' }
+          $process = Start-Process $setup "/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /CURRENTUSER /DIR=`"$env:RUNNER_TEMP\inno`"" -Wait -PassThru
+          if ($process.ExitCode) { throw 'Inno Setup installation failed' }
+      - name: Build, test and install from source
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          rustup default stable
+          ./install_windows.ps1 -Test -Iscc "$env:RUNNER_TEMP\inno\ISCC.exe"
+      - name: Check installed client, service and cores
+        run: ./.github/check-windows.ps1
+      - uses: actions/upload-artifact@v6
+        with:
+          name: minip-windows-x86_64-${{ inputs.sha }}
+          path: dist/minip-windows-x86_64.exe
+          if-no-files-found: error

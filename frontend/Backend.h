@@ -9,6 +9,8 @@
 #include <QTimer>
 #include <QVariantMap>
 
+class QLocalSocket;
+
 class Backend final : public QObject
 {
     Q_OBJECT
@@ -103,9 +105,14 @@ private:
     QString m_coreLogProblem;
     bool m_coreLogsEnabled = false;
     QProcess m_process;
+#ifdef Q_OS_WIN
+    QLocalSocket *m_output = nullptr;
+    void *m_writer = nullptr;
+#else
     QSocketNotifier m_output{QSocketNotifier::Read};
     int m_readFd = -1;
     int m_writeFd = -1;
+#endif
     QTimer m_snapshotTimer;
     QTimer m_deadline;
     QByteArray m_buffer;

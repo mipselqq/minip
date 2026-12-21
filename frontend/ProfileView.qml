@@ -38,11 +38,12 @@ Item {
     readonly property var columns: [qsTr("No."), qsTr("Type"), qsTr("Core"), qsTr("Name"),
                                     qsTr("Connection time"), qsTr("Rx speed"), qsTr("Site Rank"),
                                     qsTr("Rx traffic"), qsTr("Tx traffic")]
-    readonly property var widths: [56, 88, 85, 235, 145, 105, 86, 100, 100]
+    readonly property var widths: [56, 88, 85, Qt.platform.os === "windows" ? 200 : 235, 145, 105, 86, 100, 100]
     readonly property int baseWidth: widths.reduce((total, width) => total + width, 0)
     readonly property int scrollbarGutter: table.contentHeight > table.height
                                              ? Math.ceil(tableScroll.implicitWidth) : 0
-    readonly property int rowHeight: Math.max(26, Math.ceil(tableMetrics.height + 8))
+    readonly property int rowHeight: Qt.platform.os === "windows"
+        ? Math.max(23, Math.ceil(tableMetrics.height + 7)) : Math.max(26, Math.ceil(tableMetrics.height + 8))
 
     signal rowMenu(string profile, var ids)
     signal groupMenu(var ids)

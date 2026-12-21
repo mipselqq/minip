@@ -116,7 +116,7 @@ impl Runner {
     }
 
     pub fn require(&self, core: Core) -> Result<PathBuf, Failure> {
-        let path = self.dir.join(core.binary());
+        let path = core.executable(&self.dir);
         if !path.is_file() {
             return Err(Failure::new(
                 Scope::Client,

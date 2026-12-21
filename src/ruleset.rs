@@ -13,7 +13,6 @@ use std::{
 };
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
-    process::Command,
     time::timeout,
 };
 use url::Url;
@@ -87,12 +86,7 @@ async fn load_one(
     if !body.starts_with(b"SRS") {
         return Err(invalid("expected a binary sing-box ruleset"));
     }
-    let json = run_decoder(
-        decoder,
-        &["decompile", "stdin", "--output", "/dev/stdout"],
-        &body,
-    )
-    .await?;
+    let json = run_decoder(decoder, &["decompile", "stdin"], &body).await?;
     let rules = tokio::task::spawn_blocking(move || translate(&json))
         .await
         .map_err(|_| invalid("could not translate the sing-box ruleset"))??;
@@ -120,18 +114,34 @@ async fn load_one(
 }
 
 async fn run_decoder(decoder: &Path, args: &[&str], body: &[u8]) -> Result<Vec<u8>, Failure> {
+    let mut command = crate::platform::owned_command(decoder);
+    command.arg("rule-set").args(args);
+    #[cfg(unix)]
     let (stdout, reader) = crate::platform::reopenable_stdout()
         .map_err(|_| invalid("could not open the sing-box ruleset output"))?;
-    let mut child = Command::new(decoder)
-        .arg("rule-set")
-        .args(args)
+    #[cfg(unix)]
+    if args[0] == "decompile" {
+        command.args(["--output", "/dev/stdout"]);
+    }
+    #[cfg(windows)]
+    let directory =
+        tempfile::tempdir().map_err(|_| invalid("could not create ruleset directory"))?;
+    #[cfg(windows)]
+    let stdout = {
+        command.current_dir(directory.path());
+        Stdio::piped()
+    };
+    let mut child = command
         .stdin(Stdio::piped())
         .stdout(stdout)
         .stderr(Stdio::null())
         .kill_on_drop(true)
         .spawn()
         .map_err(|_| invalid("could not start the sing-box ruleset decoder"))?;
+    drop(command);
     let mut input = child.stdin.take().expect("piped decoder input");
+    #[cfg(windows)]
+    let reader = child.stdout.take().expect("piped decoder output");
     let mut output = reader.take(MAX_SOURCE as u64 + 1);
     let mut result = Vec::new();
     timeout(Duration::from_secs(12), async {
@@ -143,6 +153,20 @@ async fn run_decoder(decoder: &Path, args: &[&str], body: &[u8]) -> Result<Vec<u
         }
         if !child.wait().await.is_ok_and(|status| status.success()) {
             return Err(invalid("invalid or unsupported sing-box ruleset"));
+        }
+        #[cfg(windows)]
+        if args[0] == "decompile" {
+            let file = std::fs::File::open(directory.path().join("stdin.json"))
+                .map_err(|_| invalid("missing decoded ruleset"))?;
+            result.clear();
+            std::io::Read::read_to_end(
+                &mut std::io::Read::take(file, MAX_SOURCE as u64 + 1),
+                &mut result,
+            )
+            .map_err(|_| invalid("could not read decoded ruleset"))?;
+            if result.len() > MAX_SOURCE {
+                return Err(invalid("decoded ruleset exceeds the size limit"));
+            }
         }
         Ok(result)
     })

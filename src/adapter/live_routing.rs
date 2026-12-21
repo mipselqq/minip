@@ -14,7 +14,7 @@ use std::{
     process::Stdio,
     time::Duration,
 };
-use tokio::{io::AsyncWriteExt, process::Command, time::timeout};
+use tokio::{io::AsyncWriteExt, time::timeout};
 use uuid::Uuid;
 
 const APPLY_LIMIT: Duration = Duration::from_secs(5);
@@ -32,9 +32,7 @@ enum Driver {
         directory: PathBuf,
         sniffing: bool,
     },
-    Mihomo {
-        client: reqwest::Client,
-    },
+    Mihomo,
 }
 
 pub(crate) struct Update {
@@ -68,7 +66,11 @@ impl LiveReload {
         if core == Core::SingBox {
             return None;
         }
-        let socket = ControllerSocket::open(directory).ok()?;
+        let socket = match core {
+            #[cfg(windows)]
+            Core::Mihomo => ControllerSocket::named_pipe(),
+            _ => ControllerSocket::open(directory).ok()?,
+        };
         let listen = socket.listen_path();
         let (driver, can_replace_outbound) = match core {
             Core::Xray => {
@@ -93,15 +95,15 @@ impl LiveReload {
             }
             // Reloading a WireGuard outbound can leave two devices competing for its peer.
             Core::Mihomo if config["proxies"][0]["type"] != "wireguard" => {
-                let client = reqwest::Client::builder()
-                    .unix_socket(socket.client_path())
-                    .no_proxy()
-                    .redirect(reqwest::redirect::Policy::none())
-                    .timeout(APPLY_LIMIT)
-                    .build()
-                    .ok()?;
-                config["external-controller-unix"] = json!(listen);
-                (Driver::Mihomo { client }, true)
+                #[cfg(unix)]
+                {
+                    config["external-controller-unix"] = json!(listen);
+                }
+                #[cfg(windows)]
+                {
+                    config["external-controller-pipe"] = json!(socket.client_path());
+                }
+                (Driver::Mihomo, true)
             }
             Core::Mihomo | Core::SingBox => return None,
         };
@@ -132,7 +134,7 @@ impl LiveReload {
                 }
                 Core::Xray
             }
-            Driver::Mihomo { .. } => Core::Mihomo,
+            Driver::Mihomo => Core::Mihomo,
         };
         let outbound = if let Some(profile) = replacement {
             if !self.can_replace_outbound
@@ -179,7 +181,7 @@ impl LiveReload {
                 config["routing"]["rules"] =
                     json!(xray_rules(&update.policy, &proxy_tag, balanced));
             }
-            Driver::Mihomo { .. } => {
+            Driver::Mihomo => {
                 if let Some(outbound) = &update.outbound {
                     config["proxies"][0] = outbound.clone();
                 }
@@ -295,27 +297,39 @@ impl LiveReload {
                 )
                 .await
             }
-            Driver::Mihomo { client, .. } => {
-                let response = client
-                    .put("http://localhost/configs")
-                    .header(reqwest::header::CONTENT_TYPE, "application/json")
-                    .body(json!({"payload":config.config.to_string()}).to_string())
-                    .send()
-                    .await
-                    .map_err(|error| {
-                        if error.is_connect() {
-                            unavailable(Core::Mihomo)
-                        } else {
-                            unconfirmed(Core::Mihomo)
-                        }
-                    })?;
-                match response.status() {
-                    reqwest::StatusCode::NO_CONTENT => Ok(()),
-                    reqwest::StatusCode::BAD_REQUEST => Err(rejected(Core::Mihomo)),
-                    _ => Err(unconfirmed(Core::Mihomo)),
-                }
-            }
+            Driver::Mihomo => timeout(APPLY_LIMIT, mihomo_reload(&self.socket, &config.config))
+                .await
+                .map_err(|_| unconfirmed(Core::Mihomo))?,
         }
+    }
+}
+
+async fn mihomo_reload(socket: &ControllerSocket, config: &Value) -> Result<(), ApplyError> {
+    use hyper::{Request, StatusCode, body::Bytes, client::conn::http1};
+    #[cfg(unix)]
+    let stream = tokio::net::UnixStream::connect(socket.client_path()).await;
+    #[cfg(windows)]
+    let stream = tokio::net::windows::named_pipe::ClientOptions::new().open(socket.client_path());
+    let stream = stream.map_err(|_| unavailable(Core::Mihomo))?;
+    let (mut client, connection) = http1::handshake(hyper_util::rt::TokioIo::new(stream))
+        .await
+        .map_err(|_| unavailable(Core::Mihomo))?;
+    let body = json!({"payload":config.to_string()}).to_string();
+    let request = Request::put("/configs")
+        .header("Host", "localhost")
+        .header("Content-Type", "application/json")
+        .body(http_body_util::Full::new(Bytes::from(body)))
+        .expect("fixed controller request");
+    let response = tokio::select! {
+        biased;
+        reply = client.send_request(request) => reply,
+        _ = connection => return Err(unconfirmed(Core::Mihomo)),
+    }
+    .map_err(|_| unconfirmed(Core::Mihomo))?;
+    match response.status() {
+        StatusCode::NO_CONTENT => Ok(()),
+        StatusCode::BAD_REQUEST => Err(rejected(Core::Mihomo)),
+        _ => Err(unconfirmed(Core::Mihomo)),
     }
 }
 
@@ -328,7 +342,7 @@ async fn xray_command(
     tag: Option<&str>,
 ) -> Result<(), ApplyError> {
     let core = Core::Xray;
-    let mut child = Command::new(binary)
+    let mut child = crate::platform::owned_command(binary)
         .current_dir(directory)
         .args([
             "api",

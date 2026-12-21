@@ -832,6 +832,14 @@ pub struct Store {
 }
 
 impl Store {
+    pub(crate) fn set_autostart(&self, enabled: bool) -> std::io::Result<()> {
+        #[cfg(windows)]
+        if self.path.parent() != Some(platform::state_dir()?.as_path()) {
+            return Ok(());
+        }
+        platform::autostart(enabled)
+    }
+
     pub fn open(dir: &Path) -> Result<Self> {
         let lock = platform::lock_state(dir)?;
         let path = dir.join("state.json");

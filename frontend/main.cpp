@@ -19,9 +19,83 @@
 #include <QThread>
 #include <QTimer>
 #include <memory>
+#ifdef Q_OS_WIN
+#include <QAbstractNativeEventFilter>
+#include <QCryptographicHash>
+#include <QPalette>
+#include <QStyleHints>
+#include <qt_windows.h>
+#endif
 
 static constexpr int activationTimeoutMs = 5000;
 static constexpr int maxActivationBytes = 4096;
+
+#ifdef Q_OS_WIN
+static QPalette breezePalette(Qt::ColorScheme scheme)
+{
+    HIGHCONTRASTW contrast{};
+    contrast.cbSize = sizeof(contrast);
+    if (SystemParametersInfoW(SPI_GETHIGHCONTRAST, contrast.cbSize, &contrast, 0)
+        && (contrast.dwFlags & HCF_HIGHCONTRASTON))
+        return {};
+
+    const bool dark = scheme == Qt::ColorScheme::Dark;
+    QPalette palette;
+    auto set = [&](QPalette::ColorRole role, QRgb light, QRgb lightDisabled, QRgb darkColor, QRgb darkDisabled) {
+        palette.setColor(role, QColor::fromRgb(dark ? darkColor : light));
+        palette.setColor(QPalette::Disabled, role, QColor::fromRgb(dark ? darkDisabled : lightDisabled));
+    };
+    set(QPalette::WindowText, 0x232629, 0xa0a1a3, 0xfcfcfc, 0x686a6c);
+    set(QPalette::Window, 0xeff0f1, 0xe3e5e7, 0x202326, 0x1f2124);
+    set(QPalette::Button, 0xfcfcfc, 0xf0f0f0, 0x292c30, 0x272a2e);
+    set(QPalette::ButtonText, 0x232629, 0xa8a9aa, 0xfcfcfc, 0x6d6f72);
+    set(QPalette::Base, 0xffffff, 0xf3f3f3, 0x141618, 0x131517);
+    set(QPalette::AlternateBase, 0xf7f7f7, 0xebebeb, 0x1d1f22, 0x1c1e20);
+    set(QPalette::Text, 0x232629, 0xaaabac, 0xfcfcfc, 0x606263);
+    set(QPalette::PlaceholderText, 0x707d8a, 0xc2c8ce, 0xa1a9b1, 0x42464a);
+    set(QPalette::Light, 0xffffff, 0xffffff, 0x393e43, 0x383d42);
+    set(QPalette::Midlight, 0xf6f7f7, 0xebedee, 0x2e3337, 0x2d3136);
+    set(QPalette::Mid, 0xc4c8cc, 0xbbc0c5, 0x1c1f21, 0x1b1d20);
+    set(QPalette::Dark, 0x888e93, 0x82878c, 0x131516, 0x121415);
+    set(QPalette::Shadow, 0x474a4c, 0x474a4c, 0x0e0f10, 0x0d0e0f);
+    set(QPalette::Link, 0x2980b9, 0xa3cae2, 0x1d99f3, 0x164160);
+    set(QPalette::LinkVisited, 0x9b59b6, 0xd6bae1, 0x9b59b6, 0x402b4c);
+    palette.setColor(QPalette::BrightText, Qt::white);
+    palette.setColor(QPalette::ToolTipBase, QColor::fromRgb(dark ? 0x292c30 : 0xf7f7f7));
+    palette.setColor(QPalette::ToolTipText, palette.color(QPalette::WindowText));
+    for (auto role : {QPalette::Highlight, QPalette::Accent}) {
+        set(role, 0x3daee9, 0xe3e5e7, 0x3daee9, 0x1f2124);
+        palette.setColor(QPalette::Inactive, role, QColor::fromRgb(dark ? 0x1b4155 : 0xc2e0f5));
+    }
+    set(QPalette::HighlightedText, 0xffffff, 0xa0a1a3, 0xfcfcfc, 0x686a6c);
+    palette.setColor(QPalette::Inactive, QPalette::HighlightedText, palette.color(QPalette::WindowText));
+    return palette;
+}
+
+class WindowsThemeFilter final : public QAbstractNativeEventFilter
+{
+public:
+    WindowsThemeFilter()
+    {
+        refresh.setSingleShot(true);
+        QObject::connect(&refresh, &QTimer::timeout, [] {
+            QApplication::setPalette(breezePalette(QApplication::styleHints()->colorScheme()));
+        });
+    }
+
+    bool nativeEventFilter(const QByteArray &, void *message, qintptr *) override
+    {
+        const auto *event = static_cast<MSG *>(message);
+        if (event->message == WM_THEMECHANGED || event->message == WM_SYSCOLORCHANGE
+            || (event->message == WM_SETTINGCHANGE && event->wParam == SPI_SETHIGHCONTRAST))
+            refresh.start(0);
+        return false;
+    }
+
+private:
+    QTimer refresh;
+};
+#endif
 
 static void chooseQtPlatform(const QStringList &arguments)
 {
@@ -150,7 +224,10 @@ static int runApplication(QApplication &app, QLocalServer &activation, bool &res
     backend.start();
 
     QQmlApplicationEngine engine;
-#ifdef Q_OS_LINUX
+#ifdef Q_OS_WIN
+    if (qEnvironmentVariableIsEmpty("QT_QUICK_CONTROLS_STYLE"))
+        QQuickStyle::setStyle("Fusion");
+#elif defined(Q_OS_LINUX)
     if (qEnvironmentVariableIsEmpty("QT_QUICK_CONTROLS_STYLE")) {
         const bool kde = qEnvironmentVariable("XDG_CURRENT_DESKTOP").split(':').contains("KDE");
         if (kde) {
@@ -180,7 +257,14 @@ static int runApplication(QApplication &app, QLocalServer &activation, bool &res
     engine.load(QUrl("qrc:/Main.qml"));
     if (engine.rootObjects().isEmpty())
         return 1;
-#ifdef Q_OS_MACOS
+#ifdef Q_OS_WIN
+    WindowsThemeFilter themeFilter;
+    app.installNativeEventFilter(&themeFilter);
+    app.setPalette(breezePalette(app.styleHints()->colorScheme()));
+    QObject::connect(app.styleHints(), &QStyleHints::colorSchemeChanged, &app, [](Qt::ColorScheme scheme) {
+        QApplication::setPalette(breezePalette(scheme));
+    });
+#elif defined(Q_OS_MACOS)
     auto *mainWindow = qobject_cast<QQuickWindow *>(engine.rootObjects().first());
     QObject::connect(&app, &QGuiApplication::applicationStateChanged, mainWindow,
                      [&, mainWindow, initial = startInTray](Qt::ApplicationState state) mutable {
@@ -212,12 +296,17 @@ int main(int argc, char **argv)
     app.setWindowIcon(StatusIcon::tray({}));
     app.setQuitOnLastWindowClosed(false);
 
+#ifdef Q_OS_WIN
+    const QString runtime = QStandardPaths::writableLocation(QStandardPaths::AppLocalDataLocation);
+    const QString address = "minip-" + QCryptographicHash::hash(runtime.toUtf8(), QCryptographicHash::Sha256).toHex();
+#else
     const QString runtime = QStandardPaths::writableLocation(QStandardPaths::RuntimeLocation);
+    const QString address = runtime + "/minip.sock";
+#endif
     if (runtime.isEmpty() || !QDir().mkpath(runtime)) {
         qCritical("Cannot locate the runtime directory for minip.");
         return 1;
     }
-    const QString address = runtime + "/minip.sock";
     QLockFile lock(runtime + "/minip.lock");
     lock.setStaleLockTime(0);
     QDeadlineTimer deadline(activationTimeoutMs);
@@ -226,7 +315,14 @@ int main(int argc, char **argv)
             qCritical("Cannot reach the running instance of minip or acquire its lock.");
             return 1;
         }
-        if (launchArguments.contains("--tray") || forwardActivation(address, token, deadline))
+        if (launchArguments.contains("--tray"))
+            return 0;
+#ifdef Q_OS_WIN
+        qint64 owner = 0;
+        if (lock.getLockInfo(&owner, nullptr, nullptr))
+            AllowSetForegroundWindow(static_cast<DWORD>(owner));
+#endif
+        if (forwardActivation(address, token, deadline))
             return 0;
         QThread::msleep(25);
     }

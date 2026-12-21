@@ -2,7 +2,7 @@
 
 ## Desktop and cores
 
-Linux and macOS share one Qt Quick client and [backend protocol](../docs/backend-protocol.md). Keep presentation and OS integration replaceable. The backend owns lifecycle, available actions, defaults, import, adapter selection, [routing](0003-routing.md) and [measurements](0002-speed-testing.md). The client follows [native desktop conventions](0004-ui.md).
+Linux, Windows and macOS share one Qt Quick client and [backend protocol](../docs/backend-protocol.md). Keep presentation and OS integration replaceable. The backend owns lifecycle, available actions, defaults, import, adapter selection, [routing](0003-routing.md) and [measurements](0002-speed-testing.md). The client follows [native desktop conventions](0004-ui.md).
 
 Xray, sing-box and Mihomo share one connection lifecycle. Isolate native formats, capabilities, configuration and runtime controls in adapters. Bundle one current stable version per core at each release, without a rollback mechanism. Verify mappings against that version's documentation.
 
@@ -13,6 +13,12 @@ Publish a tested Linux archive for every pushed commit on every branch, includin
 Use one executable `install-linux.sh` for bundles and source checkouts. Build missing components before installation, reuse local builds and verify cached core archives against current release checksums. Install resources persistently so the desktop entry, autostart and core lookup survive removal of the checkout. Preserve user state on reinstall.
 
 System installation provisions the privileged TUN helper and PolicyKit action. A user-local reinstall refreshes existing system components only when supplied files differ, requesting authorization for that update. First-time provisioning requires system installation.
+
+## Windows builds and installation
+
+`install_windows.ps1` builds minip from the current checkout and installs it with desktop and Start menu shortcuts. Never substitute a downloaded minip release for the local source.
+
+Publish an x86-64 installer per pushed commit. Install Qt, the client, backend, three cores and TUN service under Program Files. Keep state and startup preferences per user. Only the installer and first TUN authorization require elevation. Grant access by Windows SID and lease system-wide capture to one local backend connection at a time. Stop capture on disconnect, backend loss or service shutdown.
 
 ## macOS builds and installation
 

@@ -17,6 +17,11 @@ use tokio::{
 };
 
 fn main() {
+    #[cfg(windows)]
+    if let Err(error) = platform::own_children() {
+        eprintln!("minip-backend: cannot supervise cores: {error}");
+        std::process::exit(1);
+    }
     if let Some(code) = platform::auxiliary_process() {
         std::process::exit(code);
     }

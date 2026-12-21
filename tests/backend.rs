@@ -124,11 +124,14 @@ async fn routing_changes_keep_open_streams_when_the_core_supports_live_reload() 
         let temp = tempfile::tempdir().unwrap();
         // Keep controller socket access working with long state paths.
         let state = temp.path().join("long-name-".repeat(12));
+        #[cfg(unix)]
         let core_dir = if core == "xray" {
             delayed_xray_cli(&cores, temp.path())
         } else {
             cores.clone()
         };
+        #[cfg(windows)]
+        let core_dir = &cores;
         let mut wire = Wire::open(&state, core_dir.as_os_str()).await;
         let group = wire
             .command(json!({"command":"create_group","name":"Routing"}))
@@ -249,7 +252,9 @@ async fn routing_changes_keep_open_streams_when_the_core_supports_live_reload() 
                 echo_reply(&mut open_echo(proxy, destination).await).await,
                 b'd'
             );
-
+        }
+        #[cfg(unix)]
+        if core == "xray" {
             std::fs::write(temp.path().join("pause"), []).unwrap();
             let id = wire
                 .command(json!({"command":"remove_routing","route":route}))
@@ -393,7 +398,11 @@ async fn switch_profiles_and_preferred_core_with_the_applied_routing_policy() {
     let cores = std::env::var_os("MINIP_TEST_CORE_DIR").expect("set MINIP_TEST_CORE_DIR");
     let cores = std::fs::canonicalize(cores).unwrap();
     let temp = tempfile::tempdir().unwrap();
+    #[cfg(windows)]
+    let core_dir = cores;
+    #[cfg(unix)]
     let core_dir = delayed_xray_cli(&cores, temp.path());
+    #[cfg(unix)]
     for name in ["mihomo", "sing-box"] {
         std::os::unix::fs::symlink(cores.join(name), core_dir.join(name)).unwrap();
     }
@@ -438,21 +447,24 @@ async fn switch_profiles_and_preferred_core_with_the_applied_routing_policy() {
     assert_eq!(echo_reply(&mut original).await, b'a');
     let process = core_directory(temp.path()).await;
 
-    // Pause the command after Xray accepted the routing table that names B.
     let before = started["data"]["session"].clone();
-    std::fs::write(temp.path().join("pause"), []).unwrap();
-    let pending = wire.command(json!({"command":"connect","profile":b})).await["operation"]
-        .as_u64()
-        .unwrap();
-    wait_for_xray_submission(temp.path()).await;
-    wire.command(json!({"command":"cancel","operation":pending}))
-        .await;
-    assert_eq!(wire.operation(pending).await["phase"], "cancelled");
-    assert_eq!(
-        wire.command(json!({"command":"snapshot"})).await["connection"]["active"]["profile"],
-        a
-    );
-    std::fs::write(temp.path().join("release"), []).unwrap();
+    #[cfg(unix)]
+    {
+        // Pause the command after Xray accepted the routing table that names B.
+        std::fs::write(temp.path().join("pause"), []).unwrap();
+        let pending = wire.command(json!({"command":"connect","profile":b})).await["operation"]
+            .as_u64()
+            .unwrap();
+        wait_for_xray_submission(temp.path()).await;
+        wire.command(json!({"command":"cancel","operation":pending}))
+            .await;
+        assert_eq!(wire.operation(pending).await["phase"], "cancelled");
+        assert_eq!(
+            wire.command(json!({"command":"snapshot"})).await["connection"]["active"]["profile"],
+            a
+        );
+        std::fs::write(temp.path().join("release"), []).unwrap();
+    }
     let latest = wire.command(json!({"command":"connect","profile":b})).await["operation"]
         .as_u64()
         .unwrap();
@@ -468,21 +480,31 @@ async fn switch_profiles_and_preferred_core_with_the_applied_routing_policy() {
     assert_eq!(routed["data"]["session"], switched["data"]["session"]);
     assert_eq!(echo_reply(&mut open_echo(proxy, address).await).await, b'd');
 
-    std::fs::remove_file(temp.path().join("submitted")).unwrap();
-    std::fs::remove_file(temp.path().join("release")).unwrap();
-    std::fs::write(temp.path().join("pause"), []).unwrap();
-    let pending_route = wire
-        .command(json!({"command":"apply_routing","route":"proxy_all"}))
-        .await["operation"]
-        .as_u64()
-        .unwrap();
-    wait_for_xray_submission(temp.path()).await;
+    #[cfg(unix)]
+    let pending_route = {
+        std::fs::remove_file(temp.path().join("submitted")).unwrap();
+        std::fs::remove_file(temp.path().join("release")).unwrap();
+        std::fs::write(temp.path().join("pause"), []).unwrap();
+        let pending_route = wire
+            .command(json!({"command":"apply_routing","route":"proxy_all"}))
+            .await["operation"]
+            .as_u64()
+            .unwrap();
+        wait_for_xray_submission(temp.path()).await;
+        pending_route
+    };
+    #[cfg(windows)]
+    assert_eq!(
+        apply_route(&mut wire, json!("proxy_all")).await["phase"],
+        "completed"
+    );
 
     for (core, profile) in [("mihomo", &a), ("sing_box", &b)] {
         settings["preferred_core"] = json!(core);
         let change = wire
             .command(json!({"command":"apply_settings","settings":settings}))
             .await;
+        #[cfg(unix)]
         if core == "mihomo" {
             std::fs::write(temp.path().join("release"), []).unwrap();
             assert_eq!(wire.operation(pending_route).await["phase"], "cancelled");
@@ -530,6 +552,7 @@ async fn switch_profiles_and_preferred_core_with_the_applied_routing_policy() {
     }
 }
 
+#[cfg(unix)]
 async fn wait_for_xray_submission(temp: &Path) {
     tokio::time::timeout(Duration::from_secs(3), async {
         while !temp.join("submitted").is_file() {
@@ -568,6 +591,95 @@ async fn apply_route(wire: &mut Wire, route: Value) -> Value {
     wire.operation(result["operation"].as_u64().unwrap()).await
 }
 
+#[cfg(windows)]
+#[tokio::test]
+#[ignore = "changes system routing; requires an isolated Windows VM with the installed TUN service"]
+async fn windows_tun_routes_through_each_adapter_and_releases_the_lease() {
+    let cores = std::env::var_os("MINIP_TEST_CORE_DIR").unwrap();
+    let target: SocketAddr = "192.0.2.1:19090".parse().unwrap();
+    let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let link = format!("socks5://{}", upstream.local_addr().unwrap());
+    tokio::spawn(routing_echo(upstream, Some(target), b'p'));
+    let temp = tempfile::tempdir().unwrap();
+    let mut wire = Wire::open(temp.path(), &cores).await;
+    wire.deadline = Duration::from_secs(120);
+    wire.command(json!({"command":"subscribe_core_logs","enabled":true}))
+        .await;
+    let group = wire
+        .command(json!({"command":"create_group","name":"Local"}))
+        .await;
+    wire.command(json!({"command":"paste","group":group["group"],"text":link}))
+        .await;
+    let snapshot = wire.command(json!({"command":"snapshot"})).await;
+    let profile = &snapshot["profiles"][0]["id"];
+    let mut settings = snapshot["settings"].clone();
+    settings["probes"] = json!([{"url":"https://127.0.0.1:1/probe","expect":{"type":"ip"}}]);
+    for core in ["xray", "sing_box", "mihomo"] {
+        eprintln!("Testing {core}");
+        settings["preferred_core"] = json!(core);
+        wire.command(json!({"command":"apply_settings","settings":settings}))
+            .await;
+        let request = json!({"command":"connect","mode":"tun","profile":profile});
+        if core == "sing_box" {
+            let pending = wire.command(request.clone()).await["operation"]
+                .as_u64()
+                .unwrap();
+            wire.wait(|event| event["operation"] == pending && event["phase"] == "setting_up_tun")
+                .await;
+            wire.command(json!({"command":"cancel","operation":pending}))
+                .await;
+            assert_eq!(wire.operation(pending).await["phase"], "cancelled");
+        }
+        let connect = wire.command(request).await;
+        let result = wire.operation(connect["operation"].as_u64().unwrap()).await;
+        assert_eq!(result["phase"], "completed", "{core}: {result}");
+        let snapshot = wire.command(json!({"command":"snapshot"})).await;
+        let active = &snapshot["connection"]["active"];
+        assert_eq!(active["core"], core);
+        assert!(active["proxy"].is_null());
+        let mut connection =
+            match tokio::time::timeout(Duration::from_secs(5), TcpStream::connect(target)).await {
+                Ok(Ok(stream)) => stream,
+                result => {
+                    wire.command(json!({"command":"snapshot"})).await;
+                    for event in &wire.pending {
+                        if event["event"] == "core_logs" {
+                            eprintln!("{event}");
+                        }
+                    }
+                    panic!("{core}: {result:?}");
+                }
+            };
+        assert_eq!(echo_reply(&mut connection).await, b'p');
+        drop(connection);
+        if core == "mihomo" {
+            wire.child.kill().await.unwrap();
+            wire = Wire::open(temp.path(), &cores).await;
+            wire.wait(|event| {
+                event["event"] == "connection" && event["connection"]["active"]["core"] == core
+            })
+            .await;
+            let mut restored =
+                tokio::time::timeout(Duration::from_secs(5), TcpStream::connect(target))
+                    .await
+                    .unwrap()
+                    .unwrap();
+            assert_eq!(echo_reply(&mut restored).await, b'p');
+        }
+        wire.pending.clear();
+        wire.command(json!({"command":"disconnect"})).await;
+        wire.wait(|event| {
+            event["event"] == "connection"
+                && event["connection"]["cleanup"] == 0
+                && !event["connection"]["intent"]["requested"]
+                    .as_bool()
+                    .unwrap_or(true)
+        })
+        .await;
+    }
+    wire.command(json!({"command":"quit"})).await;
+}
+
 async fn routing_echo(listener: TcpListener, destination: Option<SocketAddr>, reply: u8) {
     while let Ok((mut stream, _)) = listener.accept().await {
         tokio::spawn(async move {
@@ -577,7 +689,12 @@ async fn routing_echo(listener: TcpListener, destination: Option<SocketAddr>, re
                 stream.write_all(&[5, 0]).await?;
                 let mut request = [0; 10];
                 stream.read_exact(&mut request).await?;
-                if request[..8] != [5, 1, 0, 1, 127, 0, 0, 1]
+                if request[..4] != [5, 1, 0, 1]
+                    || request[4..8]
+                        != match destination.ip() {
+                            std::net::IpAddr::V4(ip) => ip.octets(),
+                            _ => unreachable!(),
+                        }
                     || request[8..] != destination.port().to_be_bytes()
                 {
                     return stream.write_all(&[5, 4, 0, 1, 0, 0, 0, 0, 0, 0]).await;
@@ -622,6 +739,7 @@ async fn echo_reply(stream: &mut TcpStream) -> u8 {
     .unwrap()
 }
 
+#[cfg(unix)]
 fn delayed_xray_cli(cores: &Path, temp: &Path) -> PathBuf {
     use std::os::unix::fs::PermissionsExt;
     let dir = temp.join("cores");
@@ -919,6 +1037,7 @@ async fn rulesets_block_startup_and_refresh_atomically() {
     assert_eq!(hits.load(Ordering::SeqCst), 10);
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn autostart_reconciles_legacy_entry_to_the_installed_gui() {
     let temp = tempfile::tempdir().unwrap();
@@ -1665,9 +1784,24 @@ async fn disconnected_modes_are_gated_persisted_and_restored_from_archive() {
     assert!(TcpStream::connect(address).await.is_err());
 }
 
-#[tokio::test]
+#[cfg(windows)]
+struct MillisecondTimer;
+
+#[cfg(windows)]
+impl Drop for MillisecondTimer {
+    fn drop(&mut self) {
+        unsafe { windows::Win32::Media::timeEndPeriod(1) };
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[cfg_attr(not(test_cores), ignore = "requires MINIP_TEST_CORE_DIR")]
 async fn speedtest_confirms_on_slow_and_fast_links_and_keeps_results_on_cancel() {
+    #[cfg(windows)]
+    let _timer = {
+        assert_eq!(unsafe { windows::Win32::Media::timeBeginPeriod(1) }, 0);
+        MillisecondTimer
+    };
     let cores = std::env::var_os("MINIP_TEST_CORE_DIR").expect("set MINIP_TEST_CORE_DIR");
     let temp = tempfile::tempdir().unwrap();
     let fixture = Fixture::new(temp.path()).await;
@@ -1851,6 +1985,7 @@ async fn speedtest_confirms_on_slow_and_fast_links_and_keeps_results_on_cancel()
     );
 
     fixture.download_status.store(200, Ordering::Relaxed);
+    fixture.download_rate.store(30 * 125_000, Ordering::Relaxed);
     let mut additional = Vec::new();
     for index in 0..5 {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -2246,6 +2381,7 @@ async fn frontend_protocol_with_real_core_and_local_https() {
 }
 
 struct Wire {
+    deadline: Duration,
     child: Child,
     input: ChildStdin,
     output: Lines<BufReader<ChildStdout>>,
@@ -2276,6 +2412,7 @@ impl Wire {
         let input = child.stdin.take().unwrap();
         let output = BufReader::new(child.stdout.take().unwrap()).lines();
         let mut wire = Self {
+            deadline: Duration::from_secs(15),
             child,
             input,
             output,
@@ -2338,7 +2475,7 @@ impl Wire {
         if let Some(position) = self.pending.iter().position(&predicate) {
             return self.pending.remove(position).unwrap();
         }
-        tokio::time::timeout(Duration::from_secs(15), async {
+        tokio::time::timeout(self.deadline, async {
             loop {
                 let line = self
                     .output
@@ -2410,6 +2547,7 @@ impl Fixture {
         let in_flight = fixture.active_downloads.clone();
         tokio::spawn(async move {
             while let Ok((socket, _)) = https.accept().await {
+                socket.set_nodelay(true).unwrap();
                 let (accept, probes, lists, delay_list) = (
                     accept.clone(),
                     probes.clone(),
@@ -2520,6 +2658,7 @@ impl Fixture {
 }
 
 async fn forward(mut socket: TcpStream, target: SocketAddr) -> std::io::Result<()> {
+    socket.set_nodelay(true)?;
     assert_eq!(socket.read_u8().await?, 5);
     let methods = socket.read_u8().await?;
     socket
@@ -2531,8 +2670,9 @@ async fn forward(mut socket: TcpStream, target: SocketAddr) -> std::io::Result<(
     assert_eq!(connect[..8], [5, 1, 0, 1, 127, 0, 0, 1]);
     assert_eq!(u16::from_be_bytes([connect[8], connect[9]]), target.port());
     let mut server = TcpStream::connect(target).await?;
+    server.set_nodelay(true)?;
     socket.write_all(&[5, 0, 0, 1, 127, 0, 0, 1, 0, 0]).await?;
-    tokio::io::copy_bidirectional(&mut socket, &mut server).await?;
+    tokio::io::copy_bidirectional_with_sizes(&mut socket, &mut server, 65536, 65536).await?;
     Ok(())
 }
 

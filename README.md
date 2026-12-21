@@ -9,7 +9,7 @@ I'm tired of other clients. Here's a desktop client that doesn't suck balls.
 - **Reliable connections.** Recover after sleep, network changes, and temporary outages.
 - **A stable app.** A VPN core crash should leave the app open and able to recover.
 - **No lies** Coherent state management and connection checks. Connected means a real request made it through the VPN.
-- **Native UI.** Share one Qt Quick interface across Linux and macOS, following the system theme and desktop conventions.
+- **Native UI.** Share one Qt Quick interface across Linux, Windows and macOS, following the system theme and desktop conventions.
 - **Save battery.** Keep background work light and stop redrawing the interface when the window is hidden.
 - **A small, maintainable codebase.** Keep the code easy to read and change.
 - **Independent components.** Keep the interface, connection logic, and VPN cores separate so each can evolve on its own.
@@ -27,6 +27,12 @@ I'm tired of other clients. Here's a desktop client that doesn't suck balls.
 ## Install on Linux
 
 From an extracted Linux bundle or the source checkout, run `./install-linux.sh`. For a system-wide install with TUN support, run `./install-linux.sh --system`. See the [installation and build notes](docs/backend-protocol.md#linux-installation-paths).
+
+## Install on Windows
+
+From a source checkout, run `./install_windows.ps1` in PowerShell 7.4+ with the [build prerequisites](packaging/windows/README.md#build-from-source). It always builds the current checkout. The installer needs administrator approval. Open **minip** from the desktop or Start menu as a normal user.
+
+Proxy mode needs no further elevation. **TUN changes routing for the entire PC**, including other signed-in users. The first TUN connection requests administrator approval for your Windows account. See the [Windows build and service notes](packaging/windows/README.md).
 
 ## Install on macOS
 

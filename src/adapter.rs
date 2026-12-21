@@ -62,6 +62,12 @@ impl Core {
         }
     }
 
+    pub fn executable(self, directory: &std::path::Path) -> std::path::PathBuf {
+        directory
+            .join(self.binary())
+            .with_extension(std::env::consts::EXE_EXTENSION)
+    }
+
     pub(crate) fn enable_logs(self, config: &mut Value) {
         match self {
             Self::Xray => config["log"] = json!({"loglevel":"info","access":"none"}),
