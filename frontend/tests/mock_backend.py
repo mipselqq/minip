@@ -44,7 +44,7 @@ network = {"generation": 1, "key": "controlled"}
 conn = dict(phase="disconnected", network=network,
             intent=dict(requested=False, modes=dict(proxy=False, tun=False), selected=None))
 groups = [dict(id="a", name="Manual"), dict(id="b", name="Imported", managed_by="src")]
-settings = dict(preferred_core="xray", autostart=False, auto_refresh=False, background_balancing=False,
+settings = dict(preferred_core="xray", autostart=False, auto_refresh=False, background_balancing=False, block_quic=False,
     refresh_parallelism=20, honor_source_interval=True, refresh_interval_secs=3600, auto_refresh_rulesets=False,
     ruleset_refresh_interval_secs=3600,
     deadline_multipliers=dict(headers=2, body=2),

@@ -25,6 +25,91 @@ use tokio_rustls::{
 
 #[tokio::test]
 #[cfg_attr(not(test_cores), ignore = "requires MINIP_TEST_CORE_DIR")]
+async fn block_quic_applies_to_the_current_session_only_after_acknowledgement() {
+    let cores = std::fs::canonicalize(std::env::var_os("MINIP_TEST_CORE_DIR").unwrap()).unwrap();
+    for core in ["xray", "sing_box", "mihomo"] {
+        let temp = tempfile::tempdir().unwrap();
+        #[cfg(unix)]
+        let dir = if core == "xray" {
+            delayed_xray_cli(&cores, temp.path())
+        } else {
+            let dir = temp.path().join("cores");
+            std::os::unix::fs::symlink(&cores, &dir).unwrap();
+            dir
+        };
+        #[cfg(windows)]
+        let dir = &cores;
+        let mut wire = Wire::open(temp.path(), dir.as_os_str()).await;
+        let group = wire
+            .command(json!({"command":"create_group","name":"QUIC"}))
+            .await["group"]
+            .clone();
+        wire.command(json!({"command":"paste","group":group,"text":"socks5://127.0.0.1:1"}))
+            .await;
+        let initial = wire.command(json!({"command":"snapshot"})).await;
+        let mut settings = initial["settings"].clone();
+        assert_eq!(settings["block_quic"], false);
+        settings["preferred_core"] = json!(core);
+        settings["block_quic"] = json!(true);
+        let idle = wire
+            .command(json!({"command":"apply_settings","settings":settings}))
+            .await;
+        assert!(idle.is_null());
+        let connect = wire
+            .command(
+                json!({"command":"connect","mode":"proxy","profile":initial["profiles"][0]["id"]}),
+            )
+            .await;
+        let connected = wire.operation(connect["operation"].as_u64().unwrap()).await;
+        assert_eq!(connected["phase"], "completed", "{connected}");
+        let mut session = connected["data"]["session"].clone();
+        settings["block_quic"] = json!(false);
+        #[cfg(unix)]
+        if core == "xray" {
+            std::fs::write(temp.path().join("pause"), []).unwrap();
+            let request = wire
+                .command(json!({"command":"apply_settings","settings":settings}))
+                .await;
+            let operation = request["operation"].as_u64().unwrap();
+            wait_for_xray_submission(temp.path()).await;
+            wire.command(json!({"command":"cancel","operation":operation}))
+                .await;
+            assert_eq!(wire.operation(operation).await["phase"], "cancelled");
+            let current = wire.command(json!({"command":"snapshot"})).await;
+            assert_eq!(current["settings"]["block_quic"], true);
+            std::fs::write(temp.path().join("release"), []).unwrap();
+        } else if core == "sing_box" {
+            std::fs::remove_file(&dir).unwrap();
+            let request = wire
+                .command(json!({"command":"apply_settings","settings":settings}))
+                .await;
+            let failed = wire.operation(request["operation"].as_u64().unwrap()).await;
+            assert_eq!(failed["failure"]["cause"], "missing_core", "{failed}");
+            let current = wire.command(json!({"command":"snapshot"})).await;
+            assert_eq!(current["settings"]["block_quic"], true);
+            assert_eq!(current["connection"]["active"]["session"], session);
+            std::os::unix::fs::symlink(&cores, &dir).unwrap();
+        }
+        for enabled in [false, true] {
+            settings["block_quic"] = json!(enabled);
+            let request = wire
+                .command(json!({"command":"apply_settings","settings":settings}))
+                .await;
+            let applied = wire.operation(request["operation"].as_u64().unwrap()).await;
+            assert_eq!(applied["phase"], "completed", "{core}: {applied}");
+            let current = wire.command(json!({"command":"snapshot"})).await;
+            assert_eq!(current["settings"]["block_quic"], enabled);
+            let active = &current["connection"]["active"];
+            assert_eq!(active["core"], core);
+            assert_eq!(active["routing"], initial["routing"]);
+            assert_eq!(active["session"] == session, core != "sing_box");
+            session = active["session"].clone();
+        }
+    }
+}
+
+#[tokio::test]
+#[cfg_attr(not(test_cores), ignore = "requires MINIP_TEST_CORE_DIR")]
 async fn routing_changes_keep_open_streams_when_the_core_supports_live_reload() {
     let cores = std::env::var_os("MINIP_TEST_CORE_DIR").expect("set MINIP_TEST_CORE_DIR");
     let cores = std::fs::canonicalize(cores).unwrap();

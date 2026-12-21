@@ -10,6 +10,8 @@ Match hostnames supplied by the inbound or DNS mapping. Exact, substring, suffix
 
 Apply user policy to Proxy and TUN traffic. Keep core transport outside its own tunnel. Verification, subscriptions and scans retain their dedicated gateways.
 
+Block QUIC is an opt-in advanced setting. Reject UDP destination port 443 only when the first matching rule or the default selects Proxy. Direct traffic is unaffected. Apply changes through the same adapter reload or replacement as a policy change. This allows HTTP/3 clients to retry over TCP but cannot require HTTP/2.
+
 On Linux, apply the same TUN policy to outbound connections from local Docker bridges. Keep localhost callbacks, same-bridge traffic and replies to published ports on their original paths.
 
 ## Copy Help

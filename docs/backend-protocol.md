@@ -69,6 +69,8 @@ Check the serialized UTF-8 request including its newline against `max_request_by
 
 `settings.background_balancing` defaults to false. When false, an Xray pool uses its configured fallback outbound for connections and tests. When true, Xray runs the pool's balancer and its observatory. Changing the setting restarts an active pool and cancels any in-progress scan containing a pool.
 
+`settings.block_quic` defaults to false. When enabled, only Proxy destinations in the applied policy reject UDP/443, including a Proxy default. Direct destinations and the private gateway are unaffected. On an active connection, `apply_settings` stages this flag with routing and returns an operation. Read the committed value from `snapshot` after completion. Cancellation or failure retains the previous flag.
+
 ## State, events and cancellation
 
 `groups[].profile_count` is the number of stored profiles in that group, including retained profiles marked missing.

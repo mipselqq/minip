@@ -220,7 +220,7 @@ struct Active {
     epoch: u64,
     profile: Id,
     profile_revision: String,
-    routing: Id,
+    routing: RoutingTarget,
     rulesets: Rulesets,
     fixed_route: Option<Action>,
     session: Session,
@@ -292,11 +292,17 @@ impl Drop for Task {
     }
 }
 
+#[derive(Clone, PartialEq, Eq)]
+struct RoutingTarget {
+    route: Id,
+    block_quic: bool,
+}
+
 struct Transition {
     task: Task,
     intent: Intent,
     previous: Option<Intent>,
-    routing: Id,
+    routing: RoutingTarget,
     remove_routing: Option<Id>,
     core: Core,
     announce: bool,
@@ -692,7 +698,7 @@ impl Control {
             let proxy = self.proxy.as_ref().map(|proxy| proxy.endpoint);
             let modes = Modes { proxy: proxy.is_some(), tun: active.capture.is_some() };
             json!({"session":active.epoch,"profile":active.profile,"core":active.session.core,"modes":modes,"proxy":proxy,
-                "routing":active.routing,"health":active.health,"checking":self.checking.is_some(),"check_in_ms":until,
+                "routing":active.routing.route,"health":active.health,"checking":self.checking.is_some(),"check_in_ms":until,
                 "rx":active.traffic.rx.load(Ordering::Relaxed),"tx":active.traffic.tx.load(Ordering::Relaxed)})
         });
         let phase = if self.transition.is_some() {
@@ -923,8 +929,7 @@ impl Control {
                     requested: true,
                     modes,
                 };
-                let routing = self.desired_routing().clone();
-                let id = self.connect(intent, routing).await?;
+                let id = self.connect(intent, self.desired_routing()).await?;
                 return Ok(json!({"operation":id}));
             }
             Command::SetModes { proxy, tun } => {
@@ -942,18 +947,16 @@ impl Control {
                     intent.requested = false;
                     self.disconnect(intent).await?;
                 } else if self.active.is_none() && self.transition.is_none() {
-                    let id = self
-                        .connect(intent, self.store.state.routing.clone())
-                        .await?;
+                    let id = self.connect(intent, self.desired_routing()).await?;
                     return Ok(json!({"operation":id}));
                 } else {
-                    let routing = self.desired_routing().clone();
-                    self.validate_launch(&intent, &routing)?;
+                    let routing = self.desired_routing();
+                    self.validate_launch(&intent, &routing.route)?;
                     self.stop_transition(true).await?;
                     self.recovery_attempts = 0;
                     if self.active.as_ref().is_some_and(Active::usable)
                         && self.store.state.intent == intent
-                        && self.store.state.routing == routing
+                        && self.committed_routing() == routing
                     {
                         self.connection_error = None;
                         self.connection().await;
@@ -964,11 +967,19 @@ impl Control {
                 }
             }
             Command::AuthorizeTun => {
-                let (intent, routing) = self
+                let (intent, route) = self
                     .authorization
                     .clone()
                     .context("no TUN authorization to retry")?;
-                let id = self.connect(intent, routing).await?;
+                let id = self
+                    .connect(
+                        intent,
+                        RoutingTarget {
+                            route,
+                            ..self.committed_routing()
+                        },
+                    )
+                    .await?;
                 return Ok(json!({"operation":id}));
             }
             Command::Disconnect => {
@@ -1126,7 +1137,7 @@ impl Control {
                             && !self
                                 .transition
                                 .as_ref()
-                                .is_some_and(|pending| pending.routing == key),
+                                .is_some_and(|pending| pending.routing.route == key),
                         "save edits to an applied policy under a new ID"
                     );
                     item.name = name;
@@ -1152,7 +1163,11 @@ impl Control {
                 }
             }
             Command::ApplyRouting { route } => {
-                if let Some(operation) = self.apply_routing(route).await? {
+                let routing = RoutingTarget {
+                    route,
+                    ..self.desired_routing()
+                };
+                if let Some(operation) = self.apply_routing(routing).await? {
                     return Ok(json!({"operation":operation}));
                 }
             }
@@ -1161,7 +1176,7 @@ impl Control {
                 let applied = self
                     .active
                     .as_ref()
-                    .filter(|active| Some(&active.routing) == route.as_ref());
+                    .filter(|active| Some(&active.routing.route) == route.as_ref());
                 let rulesets: Vec<_> = document
                     .sources()
                     .map(|source| {
@@ -1195,6 +1210,10 @@ impl Control {
             Command::ApplySettings { settings } => {
                 settings.validate()?;
                 let mut state = self.store.state.clone();
+                let mut routing = self.desired_routing();
+                let stage_quic = (self.active.is_some() || self.transition.is_some())
+                    && settings.block_quic != routing.block_quic;
+                routing.block_quic = settings.block_quic;
                 let verify_changed = settings.probes != state.settings.probes;
                 let balancing_changed =
                     settings.background_balancing != state.settings.background_balancing;
@@ -1206,6 +1225,9 @@ impl Control {
                     })?;
                 }
                 state.settings = settings;
+                if self.active.is_some() || self.transition.is_some() {
+                    state.settings.block_quic = self.store.state.settings.block_quic;
+                }
                 if let Err(error) = self.store.commit(state) {
                     if autostart_changed {
                         let _ = platform::autostart(self.store.state.settings.autostart);
@@ -1229,7 +1251,10 @@ impl Control {
                     {
                         self.stop_scan(Failure::cancelled()).await;
                     }
-                    operation = self.restart_balancing_session().await?;
+                    operation = self.restart_balancing_session(&routing).await?;
+                }
+                if stage_quic && operation.is_none() {
+                    operation = self.apply_routing(routing).await?;
                 }
                 if preferred_changed && operation.is_none() {
                     operation = self.apply_preferred_core().await?;
@@ -1319,10 +1344,18 @@ impl Control {
             .map_or(&self.store.state.intent, |pending| &pending.intent)
     }
 
-    fn desired_routing(&self) -> &Id {
-        self.transition
-            .as_ref()
-            .map_or(&self.store.state.routing, |pending| &pending.routing)
+    fn committed_routing(&self) -> RoutingTarget {
+        RoutingTarget {
+            route: self.store.state.routing.clone(),
+            block_quic: self.store.state.settings.block_quic,
+        }
+    }
+
+    fn desired_routing(&self) -> RoutingTarget {
+        self.transition.as_ref().map_or_else(
+            || self.committed_routing(),
+            |pending| pending.routing.clone(),
+        )
     }
 
     async fn apply_preferred_core(&mut self) -> Result<Option<u64>> {
@@ -1351,11 +1384,10 @@ impl Control {
         if applying == Some(desired) {
             return Ok(None);
         }
-        let route = self.desired_routing().clone();
-        self.connect(intent, route).await.map(Some)
+        self.connect(intent, self.desired_routing()).await.map(Some)
     }
 
-    async fn restart_balancing_session(&mut self) -> Result<Option<u64>> {
+    async fn restart_balancing_session(&mut self, routing: &RoutingTarget) -> Result<Option<u64>> {
         let is_pool = |id: &str| {
             self.store
                 .state
@@ -1372,7 +1404,6 @@ impl Control {
         if !active_pool && !pending_pool {
             return Ok(None);
         }
-        let routing = self.desired_routing().clone();
         let previous = self
             .transition
             .as_ref()
@@ -1384,14 +1415,17 @@ impl Control {
             self.drop_active();
         }
         if intent.requested {
-            return self.launch(intent, previous, routing, true).await.map(Some);
+            return self
+                .launch(intent, previous, routing.clone(), true)
+                .await
+                .map(Some);
         }
         self.connection().await;
         Ok(None)
     }
 
-    async fn connect(&mut self, intent: Intent, routing: Id) -> Result<u64> {
-        self.validate_launch(&intent, &routing)?;
+    async fn connect(&mut self, intent: Intent, routing: RoutingTarget) -> Result<u64> {
+        self.validate_launch(&intent, &routing.route)?;
         let previous = if self.active.is_none() {
             let previous = self
                 .transition
@@ -1494,8 +1528,8 @@ impl Control {
         Ok(())
     }
 
-    async fn apply_routing(&mut self, route: Id) -> Result<Option<u64>> {
-        self.store.state.routing_document(&route)?;
+    async fn apply_routing(&mut self, routing: RoutingTarget) -> Result<Option<u64>> {
+        self.store.state.routing_document(&routing.route)?;
         let intent = self.desired_intent().clone();
         if intent.requested {
             let id = if self.active.as_ref().is_some_and(Active::usable)
@@ -1505,18 +1539,19 @@ impl Control {
                     .is_none_or(|pending| pending.routing_only)
             {
                 self.stop_transition(false).await?;
-                self.launch_with_rulesets(intent, None, route, true, SessionChange::Routing)
+                self.launch_with_rulesets(intent, None, routing, true, SessionChange::Routing)
                     .await?
             } else {
-                self.connect(intent, route).await?
+                self.connect(intent, routing).await?
             };
             return Ok(Some(id));
         }
         let mut state = self.store.state.clone();
-        state.routing.clone_from(&route);
+        state.routing.clone_from(&routing.route);
+        state.settings.block_quic = routing.block_quic;
         self.store.commit(state)?;
         if let Some((_, retry_route)) = &mut self.authorization {
-            *retry_route = route;
+            *retry_route = routing.route;
         }
         self.changed("routing").await;
         Ok(None)
@@ -1540,7 +1575,10 @@ impl Control {
         let selected = self.store.state.routing == route;
         if selected && self.active.as_ref().is_some_and(Active::usable) {
             let operation = self
-                .apply_routing(routing::DEFAULT_ROUTE.into())
+                .apply_routing(RoutingTarget {
+                    route: routing::DEFAULT_ROUTE.into(),
+                    ..self.desired_routing()
+                })
                 .await?
                 .expect("an active connection applies routing through a transition");
             self.transition
@@ -1553,7 +1591,7 @@ impl Control {
         let pending = self
             .transition
             .as_ref()
-            .filter(|pending| pending.routing == route);
+            .filter(|pending| pending.routing.route == route);
         let cancel_pending = pending.is_some();
         let mut state = self.store.state.clone();
         if let Some(previous) = pending.and_then(|pending| pending.previous.as_ref()) {
@@ -1585,7 +1623,7 @@ impl Control {
         &mut self,
         intent: Intent,
         previous: Option<Intent>,
-        routing: Id,
+        routing: RoutingTarget,
         announce: bool,
     ) -> Result<u64> {
         self.launch_with_rulesets(
@@ -1602,10 +1640,11 @@ impl Control {
         &mut self,
         intent: Intent,
         previous: Option<Intent>,
-        routing: Id,
+        routing: RoutingTarget,
         announce: bool,
         change: SessionChange,
     ) -> Result<u64> {
+        let block_quic = routing.block_quic;
         let routing_only = !matches!(change, SessionChange::Connection);
         let running = self.active.as_ref().filter(|active| active.usable());
         let profile_id = running
@@ -1661,7 +1700,7 @@ impl Control {
                 Some((reload, RoutingCleanup { cancel, done }))
             })
             .unzip();
-        let document = self.store.state.routing_document(&routing)?;
+        let document = self.store.state.routing_document(&routing.route)?;
         self.recover = None;
         self.connection_error = None;
         self.authorization = None;
@@ -1754,7 +1793,7 @@ impl Control {
                     cached.extend(loaded.clone());
                     ruleset_updates.extend(loaded);
                 }
-                let policy = document.resolve(&cached).map_err(|error| {
+                let mut policy = document.resolve(&cached).map_err(|error| {
                     Failure::new(
                         Scope::Operation,
                         Stage::Validation,
@@ -1762,7 +1801,9 @@ impl Control {
                         error.to_string(),
                     )
                 })?;
-                let fixed_route = policy.rules.is_empty().then_some(policy.fallback);
+                policy.block_quic = block_quic;
+                let fixed_route = (policy.rules.is_empty() && !policy.blocks_quic(policy.fallback))
+                    .then_some(policy.fallback);
                 let progress_tx = &tx;
                 let progress = |next_phase: &'static str| async move {
                     if announce && next_phase != phase {
@@ -1863,7 +1904,7 @@ impl Control {
                 .launch(
                     self.store.state.intent.clone(),
                     None,
-                    self.store.state.routing.clone(),
+                    self.committed_routing(),
                     false,
                 )
                 .await
@@ -2040,7 +2081,8 @@ impl Control {
             if !pending.routing_only {
                 state.intent = pending.intent.clone();
             }
-            state.routing.clone_from(&pending.routing);
+            state.routing.clone_from(&pending.routing.route);
+            state.settings.block_quic = pending.routing.block_quic;
             if let Some(route) = &pending.remove_routing {
                 state.rules.retain(|item| &item.id != route);
             }
@@ -2354,7 +2396,7 @@ impl Control {
                 modes,
             };
             let _ = self
-                .launch(intent, None, self.store.state.routing.clone(), true)
+                .launch(intent, None, self.committed_routing(), true)
                 .await;
         }
     }
@@ -2687,7 +2729,7 @@ impl Control {
                 .launch_with_rulesets(
                     self.store.state.intent.clone(),
                     None,
-                    self.store.state.routing.clone(),
+                    self.committed_routing(),
                     true,
                     SessionChange::Refresh(id, updates),
                 )
@@ -3312,7 +3354,7 @@ impl Control {
                 }
                 if let Err(error) = &result {
                     if error.cause == Cause::AuthorizationRequired {
-                        self.authorization = Some((pending.intent, pending.routing));
+                        self.authorization = Some((pending.intent, pending.routing.route));
                         if let Some(previous) = pending.previous
                             && self.store.state.intent != previous
                         {

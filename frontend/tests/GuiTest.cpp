@@ -429,21 +429,27 @@ void GuiTest::dialogConfirmation()
     const auto midpoint = [](QQuickItem *item) {
         return item->mapToScene(QPointF(item->width() / 2, item->height() / 2)).toPoint();
     };
-    QTest::mouseClick(advanced, Qt::LeftButton, Qt::NoModifier, midpoint(preferredCore));
-    QTRY_VERIFY(evaluate(preferredCore, "popup.opened").toBool());
     QTRY_COMPARE(advanced->property("happAgent").toString(), "Happ/mock-preview");
     auto *parallelism = advanced->findChild<QObject *>("refreshParallelism");
     auto *restoreGeneral = advanced->findChild<QObject *>("restoreGeneralDefaults");
-    QVERIFY(parallelism && restoreGeneral);
+    auto *blockQuic = advanced->findChild<QObject *>("blockQuic");
+    QVERIFY(parallelism && restoreGeneral && blockQuic);
+    QVERIFY(!blockQuic->property("checked").toBool());
+    QVERIFY(QMetaObject::invokeMethod(blockQuic, "click"));
+    QVERIFY(blockQuic->property("checked").toBool());
     QCOMPARE(parallelism->property("value").toInt(), 20);
     QCOMPARE(parallelism->property("from").toInt(), 1);
     QCOMPARE(parallelism->property("to").toInt(), 64);
     parallelism->setProperty("value", 7);
     QVERIFY(QMetaObject::invokeMethod(parallelism, "valueModified"));
     QVERIFY(QMetaObject::invokeMethod(restoreGeneral, "clicked"));
+    QVERIFY(!blockQuic->property("checked").toBool());
+    QVERIFY(QMetaObject::invokeMethod(blockQuic, "click"));
     QCOMPARE(parallelism->property("value").toInt(), 20);
     parallelism->setProperty("value", 3);
     QVERIFY(QMetaObject::invokeMethod(parallelism, "valueModified"));
+    QTest::mouseClick(advanced, Qt::LeftButton, Qt::NoModifier, midpoint(preferredCore));
+    QTRY_VERIFY(evaluate(preferredCore, "popup.opened").toBool());
     const QStringList expectedTips = {"Choose for XHTTP", "Choose for Hysteria 2", "Choose for Snell"};
     QObject *previousTip = nullptr;
     QQuickItem *singBox = nullptr;
@@ -494,6 +500,7 @@ void GuiTest::dialogConfirmation()
     QTRY_COMPARE(QGuiApplication::focusWindow(), window);
     window->setWidth(initialWidth);
     QTRY_COMPARE(backend.state().value("settings").toMap().value("preferred_core").toString(), "sing_box");
+    QVERIFY(backend.state().value("settings").toMap().value("block_quic").toBool());
     QCOMPARE(backend.state().value("settings").toMap().value("refresh_parallelism").toInt(), 3);
     QVERIFY(backend.state().value("settings").toMap().value("auto_refresh_rulesets").toBool());
     QCOMPARE(backend.state().value("settings").toMap().value("ruleset_refresh_interval_secs").toInt(), 1800);

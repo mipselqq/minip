@@ -130,6 +130,7 @@ impl Matcher {
 pub struct Policy {
     pub fallback: Action,
     pub rules: Vec<(Matcher, Action)>,
+    pub block_quic: bool,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -177,6 +178,17 @@ impl fmt::Display for SyntaxError {
 impl std::error::Error for SyntaxError {}
 
 impl Policy {
+    pub(crate) fn blocks_quic(&self, action: Action) -> bool {
+        self.block_quic && action == Action::Proxy
+    }
+
+    pub(crate) fn destinations(&self) -> impl Iterator<Item = (Option<&Matcher>, Action)> {
+        self.rules
+            .iter()
+            .map(|(matcher, action)| (Some(matcher), *action))
+            .chain(std::iter::once((None, self.fallback)))
+    }
+
     pub fn parse(text: &str) -> Result<Self, SyntaxError> {
         Document::parse(text)?.resolve(&Rulesets::new())
     }
@@ -284,6 +296,7 @@ impl Document {
         Ok(Policy {
             fallback: self.fallback,
             rules,
+            block_quic: false,
         })
     }
 }

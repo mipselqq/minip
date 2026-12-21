@@ -224,6 +224,7 @@ impl Default for DeadlineMultipliers {
 pub struct Settings {
     pub preferred_core: Core,
     pub background_balancing: bool,
+    pub block_quic: bool,
     pub probes: Vec<Probe>,
     pub refresh_parallelism: usize,
     pub auto_refresh: bool,
@@ -242,6 +243,7 @@ impl Default for Settings {
         Self {
             preferred_core: Core::default(),
             background_balancing: false,
+            block_quic: false,
             probes: vec![
                 Probe {
                     url: "https://api64.ipify.org/".into(),

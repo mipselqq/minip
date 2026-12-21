@@ -352,7 +352,7 @@ ApplicationWindow {
                 }
             }
             if (id === window.settingsRequest) {
-                if (ok) window.acceptedSettings = window.pendingSettings
+                if (ok && !data?.operation) window.acceptedSettings = window.pendingSettings
                 window.pendingSettings = null
                 window.settingsRequest = 0
             }

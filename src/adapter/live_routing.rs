@@ -1,5 +1,6 @@
 use super::{
-    Core, bind_outbound, mihomo_rules, needs_sniffing, outbound, sniff_captured_traffic, xray_rules,
+    Core, bind_outbound, needs_sniffing, outbound, set_mihomo_rules, sniff_captured_traffic,
+    xray_rules,
 };
 use crate::{
     failure::{Cause, Failure, Scope, Stage},
@@ -182,7 +183,7 @@ impl LiveReload {
                 if let Some(outbound) = &update.outbound {
                     config["proxies"][0] = outbound.clone();
                 }
-                config["rules"] = json!(mihomo_rules(&update.policy));
+                set_mihomo_rules(&mut config, &update.policy);
                 if self.interface.is_some() && needs_sniffing(&update.policy) {
                     sniff_captured_traffic(&mut config, Core::Mihomo);
                 } else {

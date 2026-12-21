@@ -217,6 +217,16 @@ DialogWindow {
                             ToolTip.visible: hovered
                             ToolTip.text: qsTr("Probe servers in Xray pools. When off, use the pool’s configured fallback server. Applying this change reconnects an active pool.")
                         }
+                        CheckBox {
+                            objectName: "blockQuic"
+                            Layout.columnSpan: 2
+                            text: qsTr("Block QUIC")
+                            checked: !!dialog.draft.block_quic
+                            onToggled: dialog.update("block_quic", checked)
+                            Accessible.description: qsTr("Block UDP port 443 only for destinations routed through the proxy. Direct traffic is unaffected. Apps can fall back to HTTP/2 if supported.")
+                            ToolTip.visible: hovered
+                            ToolTip.text: Accessible.description
+                        }
                         Label { text: qsTr("Refresh parallelism"); wrapMode: Text.Wrap }
                         SpinBox {
                             objectName: "refreshParallelism"
@@ -236,7 +246,7 @@ DialogWindow {
                             Layout.columnSpan: 2
                             Layout.alignment: Qt.AlignLeft
                             text: qsTr("Restore General Defaults")
-                            keys: ["autostart", "preferred_core", "background_balancing", "refresh_parallelism"]
+                            keys: ["autostart", "preferred_core", "background_balancing", "block_quic", "refresh_parallelism"]
                         }
                         FormDivider { Layout.columnSpan: 2 }
                         CheckBox {

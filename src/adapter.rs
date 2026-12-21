@@ -911,15 +911,15 @@ pub fn render(
         return xray_pool_config(pool, policy, ports);
     }
     let proxy = outbound(profile, core)?;
-    let rules = &policy.rules;
     let fallback = policy.fallback.tag();
     let config = match core {
         Core::Xray => {
             let direct = json!({"protocol":"freedom","tag":"direct"});
+            let reject = json!({"protocol":"blackhole","tag":"reject"});
             let outbounds = if policy.fallback == Action::Direct {
-                [direct, proxy]
+                [direct, proxy, reject]
             } else {
-                [proxy, direct]
+                [proxy, direct, reject]
             };
             json!({
                 "log":{"loglevel":"none"},
@@ -931,17 +931,29 @@ pub fn render(
         Core::SingBox => {
             let mut route =
                 vec![json!({"inbound":["gateway"],"action":"route","outbound":"proxy"})];
-            route.extend(rules.iter().map(|(matcher, action)| {
-                let mut rule = json!({"action":"route","outbound":action.tag()});
-                match matcher {
-                    Matcher::Keyword(keyword) => rule["domain_keyword"] = json!([keyword]),
-                    Matcher::Domain(domain) => rule["domain"] = json!([domain]),
-                    Matcher::Suffix(suffix) => rule["domain_suffix"] = json!([suffix]),
-                    Matcher::Regex(pattern) => rule["domain_regex"] = json!([pattern]),
-                    Matcher::Ip(network) => rule["ip_cidr"] = json!([network.to_string()]),
+            for (matcher, action) in policy.destinations() {
+                let mut rule = match matcher {
+                    Some(Matcher::Keyword(keyword)) => json!({"domain_keyword":[keyword]}),
+                    Some(Matcher::Domain(domain)) => json!({"domain":[domain]}),
+                    Some(Matcher::Suffix(suffix)) => json!({"domain_suffix":[suffix]}),
+                    Some(Matcher::Regex(pattern)) => json!({"domain_regex":[pattern]}),
+                    Some(Matcher::Ip(network)) => json!({"ip_cidr":[network.to_string()]}),
+                    None => json!({}),
+                };
+                if policy.blocks_quic(action) {
+                    let mut reject = rule.clone();
+                    reject["inbound"] = json!(["traffic"]);
+                    reject["network"] = json!("udp");
+                    reject["port"] = json!(443);
+                    reject["action"] = json!("reject");
+                    route.push(reject);
                 }
-                rule
-            }));
+                if matcher.is_some() {
+                    rule["action"] = json!("route");
+                    rule["outbound"] = json!(action.tag());
+                    route.push(rule);
+                }
+            }
             json!({
                 "log":{"disabled":true},
                 "inbounds":[sing_inbound(ports.traffic,"traffic"),sing_inbound(ports.gateway,"gateway")],
@@ -950,21 +962,45 @@ pub fn render(
                 "route":{"rules":route,"final":fallback,"default_domain_resolver":"host"}
             })
         }
-        Core::Mihomo => json!({
-            "allow-lan":false,"mode":"rule","log-level":"silent","ipv6":true,
-            "listeners":[mihomo_inbound(ports.traffic,"traffic"),mihomo_inbound(ports.gateway,"gateway")],
-            "proxies":[proxy],"rules":mihomo_rules(policy)
-        }),
+        Core::Mihomo => {
+            let mut config = json!({
+                "allow-lan":false,"mode":"rule","log-level":"silent","ipv6":true,
+                "listeners":[mihomo_inbound(ports.traffic,"traffic"),mihomo_inbound(ports.gateway,"gateway")],
+                "proxies":[proxy]
+            });
+            set_mihomo_rules(&mut config, policy);
+            config
+        }
     };
     Ok(config)
 }
 
-fn mihomo_rules(policy: &Policy) -> Vec<String> {
+fn set_mihomo_rules(config: &mut Value, policy: &Policy) {
+    let mut rules = vec!["IN-NAME,gateway,proxy".to_owned()];
+    if policy
+        .destinations()
+        .any(|(_, action)| policy.blocks_quic(action))
+    {
+        rules.push(
+            "SUB-RULE,(AND,((IN-NAME,traffic),(NETWORK,UDP),(DST-PORT,443))),quic".to_owned(),
+        );
+        config["sub-rules"] = json!({"quic":mihomo_rules(policy, "REJECT")});
+    } else {
+        config
+            .as_object_mut()
+            .expect("Mihomo config")
+            .remove("sub-rules");
+    }
+    rules.extend(mihomo_rules(policy, "proxy"));
+    config["rules"] = json!(rules);
+}
+
+fn mihomo_rules(policy: &Policy, proxy: &str) -> Vec<String> {
     let target = |action| match action {
         Action::Direct => "DIRECT",
-        Action::Proxy => "proxy",
+        Action::Proxy => proxy,
     };
-    let mut rules = vec!["IN-NAME,gateway,proxy".to_owned()];
+    let mut rules = Vec::with_capacity(policy.rules.len() + 1);
     for (matcher, action) in &policy.rules {
         let target = target(*action);
         let rule = match matcher {
@@ -1003,15 +1039,18 @@ fn xray_rules(policy: &Policy, proxy: &str, balanced: bool) -> Vec<Value> {
         json!({"type":"field","inboundTag":["gateway"]}),
         Action::Proxy,
     )];
-    rules.extend(policy.rules.iter().map(|(matcher, action)| {
-        let mut rule = xray_matcher(matcher);
+    for (matcher, action) in policy.destinations() {
+        let mut rule = matcher.map_or_else(|| json!({"type":"field"}), xray_matcher);
         rule["inboundTag"] = json!(["traffic"]);
-        target(rule, *action)
-    }));
-    rules.push(target(
-        json!({"type":"field","inboundTag":["traffic"]}),
-        policy.fallback,
-    ));
+        if policy.blocks_quic(action) {
+            let mut reject = rule.clone();
+            reject["network"] = json!("udp");
+            reject["port"] = json!(443);
+            reject["outboundTag"] = json!("reject");
+            rules.push(reject);
+        }
+        rules.push(target(rule, action));
+    }
     rules
 }
 
